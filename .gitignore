@@ -1,0 +1,7 @@
+# Build output.
+/build/
+# Never commit firmware or VM state.
+*.raucb
+*.qcow2
+*.img
+*.bin
