@@ -9,3 +9,8 @@ This repository never contains Opengear firmware; you supply your own.
 Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owner.
 
 Work in progress.
+
+## Development
+
+`make build` builds `build/ogvm`, `make test` runs `go vet` and the tests with the race
+detector, and `make lint` runs golangci-lint. CI runs the same.
