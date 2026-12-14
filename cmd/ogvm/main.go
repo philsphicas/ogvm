@@ -3,8 +3,25 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/console"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/runner"
+	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
 // version is set at build time.
@@ -14,7 +31,27 @@ const usage = `ogvm runs an Opengear console server as a VM from its unmodified,
 firmware. A VM is a directory.
 
 Usage:
+  ogvm run [DIR]       Run the VM in DIR in the foreground. An empty DIR is
+                       first prepared from OGVM_MODEL and OGVM_FIRMWARE.
+  ogvm console [DIR]   Attach to the Opengear's console. Ctrl+] detaches.
+  ogvm show [DIR]      Show what the VM is and its last observed state.
   ogvm version         Print ogvm's version.
+
+DIR is OGVM_DIR if set, else /data in ogvm's container image, else the
+current directory.
+
+Environment:
+  OGVM_MODEL          The model, needed to prepare a VM: %s.
+  OGVM_FIRMWARE       The firmware bundle (.raucb), needed to prepare a VM.
+  OGVM_ROOT_PASSWORD  The root password first boot sets (default Opengear1).
+                      Set it empty to keep the factory state and provision
+                      nothing.
+  OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
+  OGVM_CPUS           vCPUs, instead of the model's.
+  OGVM_MEMORY         Memory in MiB, instead of the model's.
+  OGVM_DIR            The VM directory.
+  OGVM_CONSOLES       The directory for console.sock.
+  OGVM_ASSETS         The asset store (QEMU, BIOS).
 
 Not affiliated with Opengear.
 `
@@ -25,17 +62,235 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprint(os.Stderr, usage)
+		fmt.Fprintf(os.Stderr, usage, strings.Join(model.Names(), ", "))
 		return 2
 	}
-	switch args[0] {
+	command, rest := args[0], args[1:]
+	switch command {
 	case "help", "-h", "--help":
-		fmt.Print(usage)
+		fmt.Printf(usage, strings.Join(model.Names(), ", "))
 		return 0
 	case "version", "--version":
 		fmt.Println("ogvm", version)
 		return 0
+	case "run", "console", "show":
+	default:
+		fmt.Fprintf(os.Stderr, "ogvm: unknown command %q; see ogvm help\n", command)
+		return 2
 	}
-	fmt.Fprintf(os.Stderr, "ogvm: unknown command %q; see ogvm help\n", args[0])
-	return 2
+	if len(rest) > 1 || len(rest) == 1 && strings.HasPrefix(rest[0], "-") {
+		fmt.Fprintf(os.Stderr, "usage: ogvm %s [DIR]\n", command)
+		return 2
+	}
+	arg := ""
+	if len(rest) == 1 {
+		arg = rest[0]
+	}
+	env := config.Environ(os.Environ())
+	inContainer := config.InContainer()
+	dir, err := config.Dir(arg, env, inContainer)
+	if err == nil {
+		switch command {
+		case "run":
+			return runVM(dir, env, inContainer)
+		case "console":
+			err = attach(dir)
+		case "show":
+			err = show(os.Stdout, dir)
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ogvm: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runVM(dir string, env map[string]string, inContainer bool) int {
+	if os.Geteuid() == 0 {
+		fmt.Fprintln(os.Stderr, "ogvm: run ogvm as an ordinary user, not root")
+		return 1
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
+	defer stop()
+	err := runner.Run(ctx, runner.Options{Dir: dir, Env: env, InContainer: inContainer, Version: version, Log: os.Stderr})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ogvm: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+// attach connects the terminal to the VM's console.
+func attach(dir string) error {
+	status, err := vmdir.ReadStatus(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s has no running VM (start it with ogvm run)", dir)
+	}
+	if err != nil {
+		return err
+	}
+	if !status.Alive() {
+		if !checkable(status) {
+			return fmt.Errorf("the VM in %s was run in another PID namespace (a container?): attach from there, for example with docker exec -it CONTAINER ogvm console", dir)
+		}
+		return fmt.Errorf("the VM in %s is not running (last observed %s)", dir, status.State)
+	}
+	if status.Console == "" {
+		return fmt.Errorf("the VM in %s has no console yet", dir)
+	}
+	conn, err := net.DialTimeout("unix", status.Console, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("cannot attach to %s: %w", status.Console, err)
+	}
+	file, err := conn.(*net.UnixConn).File()
+	conn.Close()
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	// The socket must be served by this VM's runner, not by whatever now
+	// listens at the recorded path.
+	peer, err := unix.GetsockoptUcred(int(file.Fd()), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	if err != nil {
+		return err
+	}
+	if int(peer.Pid) != status.PID {
+		return fmt.Errorf("%s is not served by the runner of %s", status.Console, dir)
+	}
+	fmt.Fprintf(os.Stderr, "Attached to %s. Ctrl+] detaches.\r\n", status.Console)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
+	defer stop()
+	err = console.Attach(ctx, file, int(os.Stdin.Fd()), int(os.Stdout.Fd()))
+	fmt.Fprintf(os.Stderr, "\r\nDetached.\r\n")
+	return err
+}
+
+// show describes the VM and its last observed state.
+func show(out io.Writer, dir string) error {
+	vm, err := vmdir.Load(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if status, statusErr := vmdir.ReadStatus(dir); statusErr == nil && status.Alive() {
+			fmt.Fprintf(out, "Directory  %s\nState      %s since %s (runner PID %d)\n", dir, status.State, status.Updated.Local().Format(time.RFC3339), status.PID)
+			return nil
+		}
+		state, _, inspectErr := vmdir.Inspect(dir)
+		if inspectErr != nil {
+			return inspectErr
+		}
+		return fmt.Errorf("%s holds no VM (%s)", dir, state)
+	}
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	defer func() { _ = w.Flush() }()
+	row := func(key, format string, args ...any) {
+		fmt.Fprintf(w, "%s\t"+format+"\n", append([]any{key}, args...)...)
+	}
+	row("Directory", "%s", dir)
+	row("Model", "%s (%s)", vm.Model, vm.Platform)
+	row("Instance", "%s (serial number %s)", vm.ID, vm.Serial())
+	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
+	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
+	row("Assets", "QEMU %s, BIOS %s", vm.Assets.QEMU, short(vm.Assets.BIOSSHA256))
+	m, modelErr := model.Lookup(vm.Model)
+	if modelErr == nil {
+		for i, port := range m.Ports {
+			row(port.Name, "%s, MAC %s, not cabled", port.Description, vm.MAC(i))
+		}
+		row("Serial ports", "%d, not cabled", m.SerialPorts)
+	}
+	p := vm.Provisioning
+	switch {
+	case p.OptedOut:
+		row("Provisioning", "opted out (factory root password)")
+	case p.Complete:
+		row("Provisioning", "complete: root password set, hostname %s", p.Hostname)
+	default:
+		var done []string
+		if p.RootPassword != "" {
+			done = append(done, "root password set")
+		}
+		if p.Hostname != "" {
+			done = append(done, "hostname "+p.Hostname)
+		}
+		if len(done) == 0 {
+			done = append(done, "nothing done yet")
+		}
+		row("Provisioning", "pending: %s", strings.Join(done, ", "))
+	}
+	status, err := vmdir.ReadStatus(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		row("State", "never run")
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	label := "last observed "
+	if status.Alive() {
+		label = ""
+	}
+	state := status.State
+	if label != "" && (state == vmdir.StateRunning || state == vmdir.StateStarting || state == vmdir.StatePreparing) {
+		if checkable(status) {
+			state += " (the runner is gone)"
+		} else {
+			state += " (its runner is in another PID namespace: run ogvm show there to check it)"
+		}
+	}
+	row("State", "%s%s at %s", label, state, status.Updated.Local().Format(time.RFC3339))
+	if status.Error != "" {
+		row("Error", "%s", status.Error)
+	}
+	if status.CPUs != 0 && modelErr == nil {
+		spec := m.Spec()
+		resources := fmt.Sprintf("%d CPUs, %d MiB", status.CPUs, status.MemoryMiB)
+		var overrides []string
+		if status.CPUs != spec.DefaultCPUs {
+			overrides = append(overrides, fmt.Sprintf("%s; the model has %d", config.EnvCPUs, spec.DefaultCPUs))
+		}
+		if status.MemoryMiB != spec.DefaultMemory {
+			overrides = append(overrides, fmt.Sprintf("%s; the model has %d MiB", config.EnvMemory, spec.DefaultMemory))
+		}
+		if len(overrides) > 0 {
+			resources += " (" + strings.Join(overrides, "; ") + ")"
+		}
+		row("Resources", "%s", resources)
+	}
+	if status.Slot != "" {
+		row("Boot", "%s, firmware %s (boot %d of this run)", status.Slot, status.FirmwareVersion, status.Boots)
+	}
+	if status.Provisioning != "" {
+		row("This run", "provisioning %s", status.Provisioning)
+	}
+	if status.Console != "" {
+		row("Console", "%s", status.Console)
+	}
+	return nil
+}
+
+func short(sum string) string {
+	if len(sum) > 12 {
+		return sum[:12]
+	}
+	return sum
+}
+
+// checkable reports whether this process can tell whether the runner that
+// published status still runs: it ran since this boot, in this PID
+// namespace. A runner from an earlier boot is gone.
+func checkable(status *vmdir.Status) bool {
+	return status.BootID != vmdir.BootID() || status.PIDNamespace == vmdir.PIDNamespace()
+}
+
+// stopSignals are the signals that stop ogvm run: SIGHUP only if it was not
+// ignored when ogvm started (as with nohup).
+func stopSignals() []os.Signal {
+	signals := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	return signals
 }
