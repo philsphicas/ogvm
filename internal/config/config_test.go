@@ -1,0 +1,138 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestParseDefaults(t *testing.T) {
+	s, warnings, err := Parse(map[string]string{})
+	if err != nil || len(warnings) != 0 {
+		t.Fatal(err, warnings)
+	}
+	if s.RootPassword != DefaultRootPassword || s.OptOut || s.CPUs != 0 || s.MemoryMiB != 0 {
+		t.Fatalf("%+v", s)
+	}
+}
+
+func TestParse(t *testing.T) {
+	s, _, err := Parse(map[string]string{EnvModel: "OM2248-10G", EnvFirmware: "/fw.raucb", EnvRootPassword: "Secret123",
+		EnvHostname: "lab-og1", EnvCPUs: "2", EnvMemory: "4096"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := Settings{Model: "OM2248-10G", Firmware: "/fw.raucb", RootPassword: "Secret123", Hostname: "lab-og1", CPUs: 2, MemoryMiB: 4096}
+	if s != want {
+		t.Fatalf("got %+v, want %+v", s, want)
+	}
+}
+
+func TestEmptyPasswordOptsOut(t *testing.T) {
+	s, _, err := Parse(map[string]string{EnvRootPassword: ""})
+	if err != nil || !s.OptOut || s.RootPassword != "" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+}
+
+func TestCheckProvisioning(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"control character": {EnvRootPassword: "a\nb"},
+		"long password":     {EnvRootPassword: strings.Repeat("x", 129)},
+		"bad hostname":      {EnvHostname: "-og1"},
+		"dotted hostname":   {EnvHostname: "og1.lab"},
+	} {
+		s, _, err := Parse(env)
+		if err != nil {
+			t.Fatalf("%s: Parse: %v", name, err)
+		}
+		if s.CheckProvisioning() == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+	for _, env := range []map[string]string{{}, {EnvRootPassword: ""}, {EnvHostname: ""}, {EnvHostname: "og-1"},
+		{EnvRootPassword: "", EnvHostname: "og1.lab"}} {
+		s, _, _ := Parse(env)
+		if err := s.CheckProvisioning(); err != nil {
+			t.Errorf("%v: %v", env, err)
+		}
+	}
+}
+
+func TestParseRejects(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"zero CPUs":         {EnvCPUs: "0"},
+		"CPUs not a number": {EnvCPUs: "two"},
+		"memory with unit":  {EnvMemory: "4G"},
+		"leading zero":      {EnvMemory: "04096"},
+	} {
+		if _, _, err := Parse(env); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestCheckWarnings(t *testing.T) {
+	warnings := Check(map[string]string{
+		EnvModel: "x", "OGVM_MOD": "x", "OGVM_INITIAL_ROOT_PASSWORD": "x", "OGVM_NET1_ADDR": "x",
+		"OGVM_SOMETHING_ELSE": "x", "PATH": "/bin",
+	})
+	want := []string{
+		"OGVM_INITIAL_ROOT_PASSWORD is not used: use OGVM_ROOT_PASSWORD",
+		"OGVM_MOD is not an ogvm variable; did you mean OGVM_MODEL?",
+		"OGVM_NET1_ADDR is ignored: this version of ogvm does not configure network ports",
+		"OGVM_SOMETHING_ELSE is not an ogvm variable",
+	}
+	if strings.Join(warnings, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("got\n%s\nwant\n%s", strings.Join(warnings, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestDir(t *testing.T) {
+	wd, _ := os.Getwd()
+	for _, tc := range []struct {
+		arg         string
+		env         map[string]string
+		inContainer bool
+		want        string
+	}{
+		{"/vm/a", map[string]string{EnvDir: "/vm/b"}, true, "/vm/a"},
+		{"", map[string]string{EnvDir: "/vm/b"}, true, "/vm/b"},
+		{"", nil, true, "/data"},
+		{"", nil, false, wd},
+		{"rel", nil, false, filepath.Join(wd, "rel")},
+	} {
+		got, err := Dir(tc.arg, tc.env, tc.inContainer)
+		if err != nil || got != tc.want {
+			t.Errorf("Dir(%q, %v, %v) = %q, %v; want %q", tc.arg, tc.env, tc.inContainer, got, err, tc.want)
+		}
+	}
+	if _, err := Dir("/", nil, false); err == nil {
+		t.Error("/ accepted")
+	}
+}
+
+func TestNodeAndGuestHostname(t *testing.T) {
+	name, _ := NodeName(map[string]string{clabNodeName: "og1"}, true, "/data")
+	if name != "og1" {
+		t.Fatalf("containerlab node name: %q", name)
+	}
+	if name, _ := NodeName(nil, false, "/labs/og2"); name != "og2" {
+		t.Fatalf("native node name: %q", name)
+	}
+	for _, bad := range []string{"..", "../etc", "a/b"} {
+		if _, err := NodeName(map[string]string{clabNodeName: bad}, true, "/data"); err == nil {
+			t.Errorf("node name %q accepted", bad)
+		}
+	}
+	if h, err := (Settings{}).GuestHostname("og2"); err != nil || h != "og2" {
+		t.Fatal(h, err)
+	}
+	if h, err := (Settings{Hostname: "x1"}).GuestHostname("not valid"); err != nil || h != "x1" {
+		t.Fatal(h, err)
+	}
+	if _, err := (Settings{}).GuestHostname("my vm"); err == nil || !strings.Contains(err.Error(), EnvHostname) {
+		t.Fatalf("an invalid node name needs OGVM_HOSTNAME: %v", err)
+	}
+}
