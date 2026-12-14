@@ -1,0 +1,170 @@
+package vmdir
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/fsutil"
+	"github.com/philsphicas/ogvm/internal/model"
+)
+
+// Schema is the version of vm.json this ogvm reads and writes.
+const Schema = 1
+
+// VM is vm.json: state that ogvm writes, never configuration. It holds the
+// VM's permanent identity and pins, and its first-boot provisioning
+// progress; nothing about a single run.
+type VM struct {
+	Schema int `json:"schema"`
+	// ID is the instance ID, random at creation. It determines the SMBIOS
+	// serial number and the MAC addresses.
+	ID        string    `json:"instance_id"`
+	Created   time.Time `json:"created"`
+	CreatedBy string    `json:"created_by"`
+	Model     string    `json:"model"`
+	Platform  string    `json:"platform"`
+	Firmware  Firmware  `json:"firmware"`
+	Assets    Assets    `json:"assets"`
+	// Provisioning records first-boot provisioning.
+	Provisioning Provisioning `json:"provisioning"`
+}
+
+// Firmware identifies the bundle the VM was created from.
+type Firmware struct {
+	Version      string `json:"version"`
+	BundleSHA256 string `json:"bundle_sha256"`
+	// SignerSHA256 is the pinned fingerprint of the signing certificate,
+	// SignerCertificate the certificate (PEM), which the boot checks the
+	// kernel with and the BIOS publishes to the guest.
+	SignerSHA256      string `json:"signer_sha256"`
+	SignerCertificate string `json:"signer_certificate"`
+}
+
+// Assets pins the read-only assets the VM runs with.
+type Assets struct {
+	QEMU               string `json:"qemu"`
+	QEMUManifestSHA256 string `json:"qemu_manifest_sha256"`
+	BIOSSHA256         string `json:"bios_sha256,omitempty"`
+}
+
+// Provisioning is the progress of first-boot provisioning. Each step is
+// applied once; afterwards the guest owns its result.
+type Provisioning struct {
+	// OptedOut: OGVM_ROOT_PASSWORD was empty, so nothing is provisioned.
+	OptedOut bool `json:"opted_out,omitempty"`
+	// PendingRootPassword is the password being set, recorded before the
+	// guest is asked to take it, so an interrupted change can be resumed.
+	PendingRootPassword string `json:"pending_root_password,omitempty"`
+	// RootPassword is the password the root password step set, kept until
+	// provisioning is complete.
+	RootPassword string `json:"root_password,omitempty"`
+	// Hostname is the hostname the hostname step set.
+	Hostname string `json:"hostname,omitempty"`
+	// Complete: every step is done and the console was logged out.
+	Complete bool `json:"complete,omitempty"`
+}
+
+var (
+	idPattern     = regexp.MustCompile(`^[0-9a-f]{24}$`)
+	buildPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
+	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
+
+// NewID returns a random instance ID.
+func NewID() (string, error) {
+	b := make([]byte, 12)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+// Serial is the SMBIOS serial number.
+func (vm *VM) Serial() string { return "VM-LAB-" + vm.ID }
+
+// MAC is the MAC address of network port i (0 for net1): locally
+// administered and unicast (0x52), then 32 bits of the instance ID, then
+// the port.
+func (vm *VM) MAC(i int) string {
+	return fmt.Sprintf("52:%s:%s:%s:%s:%02x", vm.ID[0:2], vm.ID[2:4], vm.ID[4:6], vm.ID[6:8], i)
+}
+
+// Load reads dir's vm.json.
+func Load(dir string) (*VM, error) {
+	path := filepath.Join(dir, VMFile)
+	data, err := fsutil.ReadRegular(path, maxVMFile)
+	if err != nil {
+		return nil, err
+	}
+	var vm VM
+	if err := json.Unmarshal(data, &vm); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	if vm.Schema != Schema {
+		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d)", path, vm.Schema, Schema)
+	}
+	if err := vm.validate(); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return &vm, nil
+}
+
+func (vm *VM) validate() error {
+	switch {
+	case vm.Schema != Schema:
+		return fmt.Errorf("schema %d is not %d", vm.Schema, Schema)
+	case !idPattern.MatchString(vm.ID):
+		return errors.New("invalid instance ID")
+	case vm.Model == "" || vm.Platform == "":
+		return errors.New("no model or platform")
+	case vm.Firmware.Version == "" || !sha256Pattern.MatchString(vm.Firmware.BundleSHA256) ||
+		!sha256Pattern.MatchString(vm.Firmware.SignerSHA256) || vm.Firmware.SignerCertificate == "":
+		return errors.New("invalid firmware identity")
+	case !buildPattern.MatchString(vm.Assets.QEMU) || !sha256Pattern.MatchString(vm.Assets.QEMUManifestSHA256) ||
+		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
+		return errors.New("invalid asset pins")
+	}
+	m, err := model.Lookup(vm.Model)
+	if err != nil {
+		return err
+	}
+	if string(m.Platform) != vm.Platform {
+		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
+	}
+	if m.Platform == model.OM2200 && vm.Assets.BIOSSHA256 == "" {
+		return errors.New("no BIOS pin")
+	}
+	cert, err := bundle.ParseCertificate([]byte(vm.Firmware.SignerCertificate))
+	if err != nil {
+		return fmt.Errorf("signer certificate: %w", err)
+	}
+	if bundle.CertPin(cert) != vm.Firmware.SignerSHA256 {
+		return errors.New("the signer certificate does not match its pin")
+	}
+	return nil
+}
+
+// Save atomically replaces dir's vm.json.
+func (vm *VM) Save(dir string) error {
+	if err := vm.validate(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(vm, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(data) >= maxVMFile {
+		return fmt.Errorf("vm.json would be %d bytes, more than Load reads", len(data))
+	}
+	return fsutil.WriteAtomic(filepath.Join(dir, VMFile), append(data, '\n'), 0o600)
+}
+
+// maxVMFile bounds vm.json.
+const maxVMFile = 1024 * 1024
