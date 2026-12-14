@@ -13,10 +13,33 @@ Work in progress. This version runs the **OM2248-10G** (x86, under KVM) with no 
 links: every network port exists but has no carrier, and the 48 serial ports are empty
 jacks. Network wiring, serial port cabling, CM8100 and the other models come later.
 
+## Quick start (container)
+
+```sh
+make image                     # builds ogvm:dev
+docker run -d --name og1 --hostname og1 \
+  --device /dev/kvm -v og1-data:/data \
+  -v /path/to/OM22xx-25.11.9-production-signed.raucb:/firmware.raucb:ro \
+  -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/firmware.raucb \
+  ogvm:dev
+docker logs -f og1             # preparation, boot and first-boot provisioning
+docker exec -it og1 ogvm console   # the Opengear's console; Ctrl+] detaches
+docker exec og1 ogvm show
+```
+
+On its first start the container verifies the bundle, builds the VM's disk in `/data`
+and boots it. First-boot provisioning then logs in on the console, does the firmware's
+forced password change to `OGVM_ROOT_PASSWORD` (default `Opengear1`), sets the hostname
+to the node name and logs out again. Log in as `root` with that password.
+
+`/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
+volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
+guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
+
 ## Commands
 
 A VM is a directory. Every command takes it as an optional argument, `DIR`, which
-defaults to `OGVM_DIR`, else the current directory.
+defaults to `OGVM_DIR`, else `/data` in the container, else the current directory.
 
 | Command | |
 |---|---|
@@ -34,12 +57,12 @@ with a suggestion when one is a likely typo.
 | `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G`. |
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
-| `OGVM_HOSTNAME` | The hostname first boot sets; default the node name, `DIR`'s name. |
+| `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
 | `OGVM_CPUS` | vCPUs; default the model's (4). |
 | `OGVM_MEMORY` | Memory in MiB; default the model's (8192). |
 | `OGVM_DIR` | The VM directory. |
-| `OGVM_CONSOLES` | The directory for `console.sock`; default `DIR/consoles`. |
-| `OGVM_ASSETS` | The asset store: ogvm's QEMU build and the OM2200 BIOS, pinned by SHA256 in [`internal/assets/assets.txt`](internal/assets/assets.txt); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. A VM keeps using the assets it was created with. |
+| `OGVM_CONSOLES` | The directory for `console.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
+| `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`
 and `OGVM_HOSTNAME` values are ignored, with a note; the guest owns its configuration.
@@ -70,6 +93,28 @@ the console, a client sees the output but its input is discarded.
 `ogvm console` is a plain socket client; `socat -,raw,echo=0 UNIX-CONNECT:console.sock`
 works too.
 
+## In the container
+
+The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root only to
+give `/data` (and a console directory under a mounted `/consoles`) to UID 1000 and to find
+the group that owns `/dev/kvm`; it then runs the VM, QEMU and the software TPM as
+1000:1000 with that group, without capabilities or a way to gain any. An empty `/data`
+owned by another user is given to 1000 at mode 0755; a non-empty one must already belong
+to 1000 and is left as it is. A console directory outside `/data` (`/consoles/NODE`, or
+`OGVM_CONSOLES`) is given to 1000:1000 at mode 0755 on every start, so point it at a
+directory used only for that.
+
+Started with `docker run --user` and a user other than root, `ogvm run` runs as that user
+from the start, so nothing is done as root: that user needs a `/data` it can write (the
+image's belongs to 1000) and access to `/dev/kvm`, typically with `--group-add` and the GID
+that owns `/dev/kvm` on the host (`stat -c %g /dev/kvm`).
+
+The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu))
+and the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) in
+`/usr/share/ogvm`, a read-only asset store that ogvm checks against the SHA256s pinned in
+[`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
+using the assets it was created with.
+
 ## Running natively
 
 ogvm needs Linux with KVM, `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and `squashfs-tools`,
@@ -89,4 +134,5 @@ firmware are not part of this repository.
 
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS and Debian
+packages under their own licenses.

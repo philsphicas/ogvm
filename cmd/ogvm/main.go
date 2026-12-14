@@ -92,7 +92,7 @@ func run(args []string) int {
 	if err == nil {
 		switch command {
 		case "run":
-			return runVM(dir, env, inContainer)
+			return runVM(dir, env, inContainer, args)
 		case "console":
 			err = attach(dir)
 		case "show":
@@ -106,10 +106,17 @@ func run(args []string) int {
 	return 0
 }
 
-func runVM(dir string, env map[string]string, inContainer bool) int {
+func runVM(dir string, env map[string]string, inContainer bool, args []string) int {
 	if os.Geteuid() == 0 {
-		fmt.Fprintln(os.Stderr, "ogvm: run ogvm as an ordinary user, not root")
-		return 1
+		if !inContainer {
+			fmt.Fprintln(os.Stderr, "ogvm: run ogvm as an ordinary user, not root")
+			return 1
+		}
+		code, err := runner.Supervise(dir, env, args)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ogvm: %v\n", err)
+		}
+		return code
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
