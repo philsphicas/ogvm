@@ -153,7 +153,8 @@ deploy
 log "a provisioning interrupted by a killed container"
 wait_for 2400 "the password change" logged "first boot: changing the factory root password"
 docker kill "clab-$LAB-og1" >/dev/null
-log "killed during provisioning: $(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')"
+recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')
+log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
 destroy
 deploy
 wait_for 2400 "first-boot provisioning" \
