@@ -1116,7 +1116,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case r := <-replies:
 			return r.result, r.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			// A reply that came too is what happened, as when QEMU
+			// refused to start the guest.
+			select {
+			case r := <-replies:
+				return r.result, r.err
+			default:
+				return nil, ctx.Err()
+			}
 		}
 	}
 	if m.spec.KVM() {
