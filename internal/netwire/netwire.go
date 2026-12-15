@@ -171,8 +171,8 @@ type Wirer struct {
 	failed map[string]failure
 	// noted are the interfaces already reported as not connected.
 	noted map[string]bool
-	// known maps a port to the interface it was last wired with, or
-	// tried to be: only another one is new, and brought up.
+	// known maps a port to the interface it last brought up, or found
+	// up, for it: only another one is new, and brought up.
 	known map[string]int
 	// stale maps interfaces that were wired, and no longer are, to their
 	// port, until their redirect is removed; meanwhile, neither that port
@@ -282,9 +282,11 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		}
 		// Only an interface new to the wiring is brought up: one that is
 		// being repaired, or tried again, was down by someone's choice.
-		up := w.known[p] != current.link
-		w.known[p] = current.link
-		if err := wire(link, tap, up); err != nil {
+		activated, err := wire(link, tap, w.known[p] != current.link)
+		if activated {
+			w.known[p] = current.link
+		}
+		if err != nil {
 			// Nothing half-wired stays.
 			if unredirect(link) != nil {
 				w.stale[current.link] = p
@@ -354,20 +356,24 @@ func (w *Wirer) noteOthers(byName map[string]netlink.Link) {
 
 // wire joins link and tap with mirred redirects both ways, keeping the
 // container's own stack off link. With up, as when link is new to the
-// wiring, it brings link up; a repair leaves it as it is.
-func wire(link, tap netlink.Link, up bool) error {
+// wiring, it brings link up, and reports whether link is up; a repair
+// leaves it as it is.
+func wire(link, tap netlink.Link, up bool) (activated bool, err error) {
 	if err := keepOff(link); err != nil {
-		return err
+		return false, err
 	}
-	if up && link.Attrs().Flags&net.FlagUp == 0 {
-		if err := netlink.LinkSetUp(link); err != nil {
-			return fmt.Errorf("bringing %s up: %w", link.Attrs().Name, err)
+	if up {
+		if link.Attrs().Flags&net.FlagUp == 0 {
+			if err := netlink.LinkSetUp(link); err != nil {
+				return false, fmt.Errorf("bringing %s up: %w", link.Attrs().Name, err)
+			}
 		}
+		activated = true
 	}
 	if err := redirect(link, tap); err != nil {
-		return err
+		return activated, err
 	}
-	return redirect(tap, link)
+	return activated, redirect(tap, link)
 }
 
 // The wiring's filters have this priority and handle, and are a matchall
