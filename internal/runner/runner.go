@@ -603,14 +603,19 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		*vm = next
 		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
 	}
+	// Check everything before wiring, which changes the container's
+	// interfaces.
+	if err := r.settings.CheckPorts(m.model); err != nil {
+		return err
+	}
+	if err := r.planProvisioning(m); err != nil {
+		return err
+	}
 	if err := r.wire(m); err != nil {
 		return err
 	}
 	if m.links != nil {
 		defer m.links.Close()
-	}
-	if err := r.planProvisioning(m); err != nil {
-		return err
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)

@@ -225,16 +225,50 @@ func parseAddr(value string) (netip.Prefix, error) {
 	if err != nil || !p.Addr().Is4() {
 		return netip.Prefix{}, errors.New("give an IPv4 address and prefix length, as in 10.0.1.2/30")
 	}
+	return p, CheckHost(p)
+}
+
+var limitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+// usable reports whether a is an address a host can have.
+func usable(a netip.Addr) bool {
+	return a.Is4() && !a.IsUnspecified() && !a.IsLoopback() && !a.IsMulticast() && a != limitedBroadcast
+}
+
+// CheckHost checks that p is a host's IPv4 address and prefix length: a
+// usable address, and not its network's own or broadcast address unless
+// the prefix is a /31 or /32.
+func CheckHost(p netip.Prefix) error {
 	a := p.Addr()
 	switch {
+	case !p.IsValid() || !a.Is4():
+		return errors.New("not an IPv4 address with a prefix length")
 	case p.Bits() == 0:
-		return netip.Prefix{}, errors.New("the prefix length must be 1-32")
-	case a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.IsLinkLocalUnicast() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}):
-		return netip.Prefix{}, errors.New("not a usable host address")
+		return errors.New("the prefix length must be 1-32")
+	case !usable(a):
+		return errors.New("not a usable host address")
 	case p.Bits() <= 30 && (a == p.Masked().Addr() || a == broadcast(p)):
-		return netip.Prefix{}, fmt.Errorf("%s is the network or broadcast address of %s; give a host address", a, p.Masked())
+		return fmt.Errorf("%s is the network or broadcast address of %s; give a host address", a, p.Masked())
 	}
-	return p, nil
+	return nil
+}
+
+// CheckGateway checks that gw can be the gateway of the address p: another
+// host in its prefix.
+func CheckGateway(p netip.Prefix, gw netip.Addr) error {
+	switch {
+	case !usable(gw):
+		return errors.New("not a usable host address")
+	case p.Bits() == 32:
+		return errors.New("a /32 address has no other host in its prefix to route through")
+	case !p.Masked().Contains(gw):
+		return fmt.Errorf("outside %s", p.Masked())
+	case gw == p.Addr():
+		return errors.New("the port's own address")
+	case p.Bits() <= 30 && (gw == p.Masked().Addr() || gw == broadcast(p)):
+		return fmt.Errorf("not a host address in %s", p.Masked())
+	}
+	return nil
 }
 
 func parseGateway(value string) (netip.Addr, error) {
@@ -261,20 +295,14 @@ func checkGateways(env map[string]string, ports map[int]Port) []error {
 		if !port.Gateway.IsValid() {
 			continue
 		}
-		p, a, gw := port.Addr, port.Addr.Addr(), port.Gateway
-		switch {
-		case !p.IsValid():
+		if !port.Addr.IsValid() {
 			if _, ok := env[EnvNet(n, suffixAddr)]; !ok {
 				errs = append(errs, fmt.Errorf("%s=%s needs %s, the address on the same port", name, value, EnvNet(n, suffixAddr)))
 			}
-		case p.Bits() == 32:
-			errs = append(errs, fmt.Errorf("%s=%s: a /32 address has no other host in its prefix to route through", name, value))
-		case !p.Masked().Contains(gw):
-			errs = append(errs, fmt.Errorf("%s=%s is outside %s=%s", name, value, EnvNet(n, suffixAddr), p))
-		case gw == a:
-			errs = append(errs, fmt.Errorf("%s=%s is the port's own address", name, value))
-		case p.Bits() <= 30 && (gw == p.Masked().Addr() || gw == broadcast(p)):
-			errs = append(errs, fmt.Errorf("%s=%s is not a host address in %s", name, value, p.Masked()))
+			continue
+		}
+		if err := CheckGateway(port.Addr, port.Gateway); err != nil {
+			errs = append(errs, fmt.Errorf("%s=%s is no gateway for %s=%s: %w", name, value, EnvNet(n, suffixAddr), port.Addr, err))
 		}
 	}
 	if len(with) > 1 {

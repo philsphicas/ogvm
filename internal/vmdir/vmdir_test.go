@@ -194,9 +194,17 @@ func TestVMRoundTrip(t *testing.T) {
 	if got.ID != vm.ID || !reflect.DeepEqual(got.Provisioning, vm.Provisioning) || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
 	}
-	for _, bad := range []Address{{Port: "net1", Address: "10.0.1.2"}, {Port: "eth1", Address: "10.0.1.2/30"},
-		{Port: "net1", Address: "10.0.1.2/30", Gateway: "fe80::1"}} {
-		vm.Provisioning.Addresses = []Address{bad}
+	for _, bad := range [][]Address{
+		{{Port: "net1", Address: "10.0.1.2"}},
+		{{Port: "eth1", Address: "10.0.1.2/30"}},
+		{{Port: "net4", Address: "10.0.1.2/30"}},
+		{{Port: "net1", Address: "10.0.0.0/24"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "fe80::1"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.2.1"}},
+		{{Port: "net1", Address: "10.0.1.2/30"}, {Port: "net1", Address: "10.0.2.2/30"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}, {Port: "net2", Address: "10.0.2.2/30", Gateway: "10.0.2.1"}},
+	} {
+		vm.Provisioning.Addresses = bad
 		if err := vm.Save(dir); err == nil {
 			t.Errorf("%+v saved", bad)
 		}

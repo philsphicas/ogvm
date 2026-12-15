@@ -31,6 +31,15 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Settings that would fail the run anyway fail it before the work.
+	if err := s.CheckPorts(m); err != nil {
+		return nil, err
+	}
+	if !s.OptOut {
+		if err := s.CheckAddressing(); err != nil {
+			return nil, err
+		}
+	}
 	if s.Firmware == "" {
 		return nil, fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
 	}

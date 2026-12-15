@@ -9,9 +9,11 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
 )
@@ -119,8 +121,36 @@ func (a Address) Parse() (netip.Prefix, netip.Addr, error) {
 	return p, gw, nil
 }
 
+// checkAddresses checks recorded addresses as requested ones are: each on
+// one of m's ports, at most one per port, a host address, and a gateway,
+// on one port at most, that is another host in its prefix.
+func checkAddresses(addrs []Address, m model.Model) error {
+	ports := map[string]bool{}
+	gateways := 0
+	for _, a := range addrs {
+		if !slices.ContainsFunc(m.Ports, func(p model.Port) bool { return p.Name == a.Port }) || ports[a.Port] {
+			return fmt.Errorf("%q is not a port of the %s, or has two addresses", a.Port, m.Name)
+		}
+		ports[a.Port] = true
+		prefix, gw, err := a.Parse()
+		if err == nil {
+			err = config.CheckHost(prefix)
+		}
+		if err == nil && gw.IsValid() {
+			gateways++
+			err = config.CheckGateway(prefix, gw)
+		}
+		if err != nil {
+			return fmt.Errorf("%s %s: %w", a.Port, a.Address, err)
+		}
+	}
+	if gateways > 1 {
+		return errors.New("more than one gateway")
+	}
+	return nil
+}
+
 var (
-	portPattern   = regexp.MustCompile(`^net[1-9][0-9]?$`)
 	idPattern     = regexp.MustCompile(`^[0-9a-f]{24}$`)
 	buildPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
 	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -184,14 +214,12 @@ func (vm *VM) validate() error {
 		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
 		return errors.New("invalid asset pins")
 	}
-	for _, a := range vm.Provisioning.Addresses {
-		if _, _, err := a.Parse(); err != nil || !portPattern.MatchString(a.Port) {
-			return fmt.Errorf("invalid provisioning address %+v", a)
-		}
-	}
 	m, err := model.Lookup(vm.Model)
 	if err != nil {
 		return err
+	}
+	if err := checkAddresses(vm.Provisioning.Addresses, m); err != nil {
+		return fmt.Errorf("provisioning addresses: %w", err)
 	}
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)

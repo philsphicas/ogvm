@@ -111,6 +111,7 @@ func TestParseAddressing(t *testing.T) {
 		{"OGVM_NET1_ADDR": "10.9.0.1/31", "OGVM_NET1_GATEWAY": "10.9.0.0"},
 		{"OGVM_NET1_ADDR": "10.9.0.7/32"},
 		{"OGVM_NET1_ADDR": "192.168.0.1/24"},
+		{"OGVM_NET1_ADDR": "169.254.1.2/30", "OGVM_NET1_GATEWAY": "169.254.1.1"},
 	} {
 		s, _, _ := Parse(env, false)
 		if err := s.CheckAddressing(); err != nil {
@@ -136,6 +137,8 @@ func TestAddressingRejects(t *testing.T) {
 		"gateway is broadcast":   {"OGVM_NET1_ADDR": "10.0.1.2/30", "OGVM_NET1_GATEWAY": "10.0.1.3"},
 		"gateway on a /32":       {"OGVM_NET1_ADDR": "10.0.1.2/32", "OGVM_NET1_GATEWAY": "10.0.1.1"},
 		"gateway not IPv4":       {"OGVM_NET1_ADDR": "10.0.1.2/30", "OGVM_NET1_GATEWAY": "fe80::1"},
+		"multicast gateway":      {"OGVM_NET1_ADDR": "192.0.2.2/1", "OGVM_NET1_GATEWAY": "224.0.0.1"},
+		"loopback gateway":       {"OGVM_NET1_ADDR": "100.0.0.2/1", "OGVM_NET1_GATEWAY": "127.0.0.1"},
 		"two gateways": {"OGVM_NET1_ADDR": "10.0.1.2/30", "OGVM_NET1_GATEWAY": "10.0.1.1",
 			"OGVM_NET2_ADDR": "10.0.2.2/30", "OGVM_NET2_GATEWAY": "10.0.2.1"},
 	} {
