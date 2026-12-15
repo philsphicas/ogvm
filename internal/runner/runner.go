@@ -344,11 +344,7 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 		return fmt.Errorf("%s=%s, but %s holds a %s; unset %s or use another directory", config.EnvModel, s.Model, r.dir, vm.Model, config.EnvModel)
 	}
 	if s.Firmware != "" {
-		path, err := s.FirmwareFile()
-		if err != nil {
-			return err
-		}
-		sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
+		sum, _, err := fsutil.HashRegular(s.FirmwareFile(), bundle.MaxBytes)
 		if err != nil {
 			return fmt.Errorf("%s: %w", config.EnvFirmware, err)
 		}

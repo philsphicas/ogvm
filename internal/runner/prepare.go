@@ -272,10 +272,7 @@ var bakedFirmware = BakedFirmware
 func (r *runner) firmware() (string, error) {
 	set := r.settings.Firmware
 	if set != "" {
-		var err error
-		if set, err = r.settings.FirmwareFile(); err != nil {
-			return "", err
-		}
+		set = r.settings.FirmwareFile()
 	}
 	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
 		if set == "" {
