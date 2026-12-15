@@ -1386,8 +1386,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				// A golden image is what one first boot left.
 				return 0, "", fmt.Errorf("making the golden image: the guest restarted during its first boot (see the serial log in %s)",
 					filepath.Join(r.dir, vmdir.LogsDir))
-			case m.making && (reason != "guest-shutdown" || vm.Err() != nil || time.Now().After(powerOffBy)):
-				return 0, "", fmt.Errorf("making the golden image: the guest did not power off in time (reason %q, %v)", reason, vm.Err())
+			case m.making && reason == "guest-shutdown" && vm.Err() == nil && time.Now().After(powerOffBy):
+				return 0, "", errors.New("making the golden image: the guest did not power off in time")
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:
