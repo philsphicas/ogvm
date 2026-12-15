@@ -122,18 +122,20 @@ unchanged() {
 	sudo cmp -s "$golden/vm.json" "$work/golden.json" || fail "the golden image's vm.json changed"
 }
 # identity CLONE: the clone's machine ID, SSH host key, the host key sshd
-# serves, its HTTPS certificate and the one the web server serves.
+# serves, its HTTPS certificate and the one the web server serves, in
+# $work/CLONE.identity; it fails unless it has all five.
 identity() {
 	guest "$1" 'cat /etc/machine-id;
 		ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub | cut -d" " -f2;
 		openssl x509 -noout -fingerprint -sha256 -in /etc/config/cert/default.cert.pem;
-		echo | openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -fingerprint -sha256'
-	node web sh -c "ssh-keyscan -t ed25519 $(address "$1") 2>/dev/null | ssh-keygen -lf - | cut -d' ' -f2"
+		echo | timeout 20 openssl s_client -connect 127.0.0.1:443 2>/dev/null | openssl x509 -noout -fingerprint -sha256' >"$work/$1.identity" || return 1
+	node web sh -c "ssh-keyscan -t ed25519 $(address "$1") 2>/dev/null | ssh-keygen -lf - | cut -d' ' -f2" >>"$work/$1.identity"
+	[ "$(grep -c . "$work/$1.identity")" -eq 5 ]
 }
 # check_identity CLONE: CLONE has its own identity, which its services use.
+# Just after a boot, an emulated guest may take a while to serve it all.
 check_identity() {
-	identity "$1" >"$work/$1.identity" || fail "cannot read $1's identity"
-	[ "$(grep -c . "$work/$1.identity")" -eq 5 ] || fail "$1's identity is incomplete: $(cat "$work/$1.identity")"
+	wait_for 600 "$1's identity" identity "$1"
 	[ "$(line "$1" 2)" = "$(line "$1" 5)" ] || fail "$1's sshd serves another host key than its own"
 	[ "$(line "$1" 3)" = "$(line "$1" 4)" ] || fail "$1's web server serves another certificate than its own"
 }
