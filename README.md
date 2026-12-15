@@ -270,6 +270,12 @@ about ten minutes and later boots reach the login prompt in about three. More vC
 faster (`OGVM_CPUS=4` takes about half the time of the default 2); give the container at
 least as many CPUs as the guest.
 
+Leave the host CPU to spare. The firmware's connection manager gives its actions a time
+limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it
+then logs `timeout for action carrier-up` and, for example, never installs a port's
+static gateway. The port's carrier going down and up again (its link's peer going down and
+up) makes it try again.
+
 The firmware's own kernel supports only the hardware's SoC, which QEMU doesn't model. So
 each boot checks the slot's signed kernel, as the hardware's boot loader does, takes its
 release and the initramfs built into it, and boots the ogvm kernel for that release
