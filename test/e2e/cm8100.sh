@@ -72,9 +72,12 @@ wait_for() {
 node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
 logged() { docker logs "clab-$LAB-og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from peer3, to net3.
+# It gives up after two minutes, so that a guest that stalls cannot hold
+# up wait_for.
 guest() {
-	node peer3 sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o LogLevel=ERROR -o ConnectTimeout=10 root@10.0.1.2 "$@"
+	timeout 120 docker exec "clab-$LAB-peer3" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
+		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 root@10.0.1.2 "$@"
 }
 guest_has() { guest "$1" | grep -q -- "$2"; }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
