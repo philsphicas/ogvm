@@ -141,16 +141,14 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
-	// Before this run replaces it.
+	// Before this run replaces it: for a VM that predates recorded
+	// resources, it may be all that shows them.
 	if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Program == "ogvm" {
 		r.previous = s
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading the last run's status: %w", err)
 	}
 	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
-	if r.previous != nil {
-		// The resources the VM last ran with, until this run sets them, so
-		// a run that fails before then does not lose them.
-		r.status.CPUs, r.status.MemoryMiB = r.previous.CPUs, r.previous.MemoryMiB
-	}
 	defer func() {
 		if err != nil && ctx.Err() != nil && onlyCancellation(err) {
 			// A stop requested while preparing or starting is a clean
@@ -530,14 +528,14 @@ func (r *runner) planProvisioning(m *machine) error {
 }
 
 // lastRun returns, for a VM created by an ogvm that did not record its
-// resources, those set now (cpus and mem, from resources), else those it
-// last ran with, the guest's. It does not guess: if they are not set and
-// its last run does not show them, it fails.
+// resources, those set now (cpus and mem, from resources), else those its
+// last run launched the guest with. It does not guess: if they are not set
+// and the last run did not launch the guest, it fails.
 func (r *runner) lastRun(spec model.Spec, cpus, mem int) (int, int, error) {
 	p := r.previous
-	known := p != nil && p.CPUs > 0 && p.MemoryMiB > 0
+	known := p != nil && p.Boots > 0 && p.CPUs > 0 && p.MemoryMiB > 0
 	if (r.settings.CPUs == 0 || r.settings.MemoryMiB == 0) && !known {
-		return 0, 0, fmt.Errorf("this VM was created by an earlier ogvm, which did not record its CPUs and memory, and its last run does not show them: "+
+		return 0, 0, fmt.Errorf("this VM was created by an earlier ogvm, which did not record its CPUs and memory, and its last run did not launch it: "+
 			"set %s and %s to the values it was created with (the model's defaults are %d and %d MiB); they are recorded then",
 			config.EnvCPUs, config.EnvMemory, spec.DefaultCPUs, spec.DefaultMemory)
 	}

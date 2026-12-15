@@ -74,8 +74,8 @@ values. The firmware seals its disk keys to the TPM against measurements that in
 the CPU count and memory size, so the VM cannot boot with others: on later runs, leave
 them unset (or set them to the recorded values); a different value is an error. A VM
 directory from an earlier ogvm records its values on its next run: those set then, else
-those it last ran with; if neither is known, it asks for them. An earlier ogvm refuses a
-VM directory whose `vm.json` records them.
+those its last run launched it with; if neither is known, it asks for them. An earlier
+ogvm refuses a VM directory whose `vm.json` records them.
 
 ## Network ports
 

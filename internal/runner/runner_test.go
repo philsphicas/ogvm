@@ -283,12 +283,17 @@ func TestLastRun(t *testing.T) {
 	}
 	// The last run's, unless set now.
 	r, _ = testRunner(t, map[string]string{})
-	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072}
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
 	if cpus, mem, err := r.lastRun(spec, 4, 8192); err != nil || cpus != 2 || mem != 3072 {
 		t.Fatalf("got %d, %d, %v", cpus, mem, err)
 	}
+	// A run that never launched the guest does not show its resources.
+	r.previous.Boots = 0
+	if _, _, err := r.lastRun(spec, 4, 8192); err == nil {
+		t.Fatal("trusted a run that never launched the guest")
+	}
 	r, _ = testRunner(t, map[string]string{config.EnvMemory: "4096"})
-	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072}
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
 	if cpus, mem, err := r.lastRun(spec, 4, 4096); err != nil || cpus != 2 || mem != 4096 {
 		t.Fatalf("got %d, %d, %v", cpus, mem, err)
 	}
