@@ -81,7 +81,7 @@ Natively, `OGVM_NETn_LINK` links port `netn` to:
 |---|---|
 | unset | Nothing: no carrier. |
 | `tap:NAME` | An existing TAP that belongs to the user running ogvm, such as one made with `sudo ip tuntap add NAME mode tap user $USER && sudo ip link set NAME up`. Add it to a bridge, or route it, as you like. |
-| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest gets an address by DHCP in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
+| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest, whose factory configuration runs DHCP on every port, gets an address in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
 | `nat:ssh=PORT,https=PORT` | NAT, also forwarding `127.0.0.1:PORT` on the host to the guest's SSH (22) or HTTPS (443); either may be left out. A host port can be forwarded only once. |
 
 ```sh

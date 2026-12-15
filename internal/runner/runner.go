@@ -556,6 +556,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		r.clearCarrier(m)
 		if serial != nil {
 			select {
 			case <-attached:

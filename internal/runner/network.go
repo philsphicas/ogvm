@@ -14,6 +14,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
+	"golang.org/x/sys/unix"
 )
 
 // port is a network port's wiring for this run.
@@ -110,6 +111,15 @@ func (r *runner) setCarrier(m *machine, call func(string, any) (json.RawMessage,
 	return nil
 }
 
+// clearCarrier records that no port has carrier: QEMU is gone.
+func (r *runner) clearCarrier(m *machine) {
+	for i := range m.ports {
+		m.ports[i].carrier = false
+	}
+	ports := m.portStatus()
+	r.publish(func(s *vmdir.Status) { s.Ports = ports })
+}
+
 // checkTAP checks that name is a TAP that this user can attach QEMU to. It
 // returns a warning for a TAP that will not pass traffic.
 func checkTAP(name string) (string, error) {
@@ -136,7 +146,9 @@ func checkTAP(name string) (string, error) {
 	if flags&iffTAP == 0 {
 		return "", fmt.Errorf("%s is a TUN, not a TAP; %s", name, create)
 	}
-	// The kernel lets the TAP's owner, or a member of its group, attach.
+	// The kernel lets a process attach if it matches the TAP's owner, if
+	// it has one, and is in the TAP's group, if it has one; or if it has
+	// CAP_NET_ADMIN.
 	owner, err := read("owner")
 	if err != nil {
 		return "", err
@@ -149,10 +161,9 @@ func checkTAP(name string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	member := group >= 0 && (group == int64(os.Getegid()) || slices.Contains(groups, int(group)))
-	if owner != int64(os.Geteuid()) && !member {
-		return "", fmt.Errorf("%s does not belong to UID %d (owner %d, group %d), so QEMU cannot attach to it; give it to this user with: sudo ip tuntap del %s mode tap && sudo ip tuntap add %s mode tap user %d",
-			name, os.Geteuid(), owner, group, name, name, os.Geteuid())
+	if !tapAccess(owner, group, os.Geteuid(), os.Getegid(), groups) && !netAdmin() {
+		return "", fmt.Errorf("UID %d cannot attach QEMU to %s (owner %d, group %d); give it to this user with: sudo ip tuntap del %s mode tap && sudo ip tuntap add %s mode tap user %d",
+			os.Geteuid(), name, owner, group, name, name, os.Geteuid())
 	}
 	const iffUp = 0x1
 	if ifFlags, err := read("flags"); err == nil && ifFlags&iffUp == 0 {
@@ -168,4 +179,20 @@ func checkForward(port int) error {
 		return fmt.Errorf("cannot forward host port %d: %w", port, err)
 	}
 	return l.Close()
+}
+
+// tapAccess reports whether a process can attach to a TAP without
+// CAP_NET_ADMIN: it must be the TAP's owner, if the TAP has one (not -1),
+// and in its group, if it has one.
+func tapAccess(owner, group int64, euid, egid int, groups []int) bool {
+	ownerOK := owner < 0 || owner == int64(euid)
+	groupOK := group < 0 || group == int64(egid) || slices.Contains(groups, int(group))
+	return ownerOK && groupOK
+}
+
+// netAdmin reports whether QEMU, started by this process, has
+// CAP_NET_ADMIN: as an ordinary user's child, only if it is ambient.
+func netAdmin() bool {
+	set, err := unix.PrctlRetInt(unix.PR_CAP_AMBIENT, unix.PR_CAP_AMBIENT_IS_SET, unix.CAP_NET_ADMIN, 0, 0)
+	return err == nil && set == 1
 }

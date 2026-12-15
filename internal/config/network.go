@@ -111,7 +111,7 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		switch suffix {
 		case suffixLink:
 			if inContainer {
-				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container: link the container's interface net%d instead", name, n))
+				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container, whose ports this version of ogvm does not link", name))
 				continue
 			}
 			if port.Link, err = parseLink(value); err != nil {
