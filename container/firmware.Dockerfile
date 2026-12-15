@@ -8,8 +8,9 @@
 # every image in it), and that the base has what it needs (the OM2200 BIOS,
 # or the CM8100 ogvm kernel for the firmware's kernel). It also checks the
 # build arguments against the bundle, so the labels, from which callers
-# take the image's tag, are what the build verified. `ogvm firmware-info`,
-# run in the base image, prints them:
+# take the image's tag, are what the build verified. (Without labels, three
+# lines do the same: see the README's Firmware section.) `ogvm
+# firmware-info`, run in the base image, prints them:
 #
 #   docker run --rm --network none -v "$PWD/x.raucb:/x.raucb:ro" BASE firmware-info /x.raucb
 #

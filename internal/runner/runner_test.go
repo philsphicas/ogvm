@@ -711,7 +711,7 @@ func TestFirmware(t *testing.T) {
 		t.Fatal(got, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
-	if got, err := r.firmware(); err != nil || got != given {
+	if got, err := r.firmware(); err != nil || got != bakedFirmware {
 		t.Fatalf("the same bundle: %v %v", got, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvFirmware: write("other.raucb", "other")})

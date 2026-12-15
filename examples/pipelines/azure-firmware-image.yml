@@ -1,5 +1,6 @@
 # An example Azure Pipelines pipeline that builds a firmware image and pushes
-# it to a private Azure Container Registry. It is an example: it does not run
+# it to a private Azure Container Registry, from the published ogvm image and
+# the bundle alone. It is an example: it does not run
 # in this repository. To use it, add it to a pipeline in your Azure DevOps
 # project and replace every <placeholder>.
 #
@@ -31,29 +32,40 @@ steps:
   - checkout: none
   - task: AzureCLI@2
     displayName: Build and push the firmware image
+    env:
+      # Parameters reach the script as data, never as its source.
+      BUNDLE: ${{ parameters.bundle }}
+      OGVM: ${{ parameters.ogvm }}
+      REGISTRY: $(registry)
+      STORAGE_ACCOUNT: $(storageAccount)
+      STORAGE_CONTAINER: $(storageContainer)
     inputs:
       azureSubscription: $(serviceConnection)
       scriptType: bash
       scriptLocation: inlineScript
       inlineScript: |
         set -euo pipefail
-        base=ghcr.io/philsphicas/ogvm:${{ parameters.ogvm }}
-        # The firmware Dockerfile of the same ogvm release as the base image.
-        git clone --quiet --depth 1 --branch "v${{ parameters.ogvm }}" https://github.com/philsphicas/ogvm.git ogvm
+        base=ghcr.io/philsphicas/ogvm:$OGVM
         mkdir bundle
-        az storage blob download --auth-mode login --account-name "$(storageAccount)" \
-          --container-name "$(storageContainer)" --name "${{ parameters.bundle }}" \
+        az storage blob download --auth-mode login --account-name "$STORAGE_ACCOUNT" \
+          --container-name "$STORAGE_CONTAINER" --name "$BUNDLE" \
           --file bundle/firmware.raucb --only-show-errors
-        # What the bundle is; the build verifies it again.
+        # What the bundle is, from the base's ogvm, which also verifies it.
         info=$(docker run --rm --network none -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$base" firmware-info /firmware.raucb)
         get() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
-        tag=$(registry)/$(get tag)
-        docker build -f ogvm/container/firmware.Dockerfile \
-          --build-arg BASE="$base" --build-arg BUNDLE=firmware.raucb \
-          --build-arg PLATFORM="$(get platform)" --build-arg FIRMWARE="$(get firmware)" \
-          --build-arg OGVM="$(get ogvm)" --build-arg SHA256="$(get sha256)" \
+        tag=$REGISTRY/$(get tag)
+        # The image: the base, the bundle, and the base's ogvm checking it
+        # again as it is built.
+        printf '%s\n' "FROM $base" \
+          'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' \
+          'RUN ["ogvm", "firmware-info"]' >bundle/Dockerfile
+        docker build \
+          --label io.github.philsphicas.ogvm.platform="$(get platform)" \
+          --label io.github.philsphicas.ogvm.firmware="$(get firmware)" \
+          --label io.github.philsphicas.ogvm.version="$(get ogvm)" \
+          --label io.github.philsphicas.ogvm.bundle-sha256="$(get sha256)" \
+          --label org.opencontainers.image.version="$(get firmware)-ogvm$(get ogvm)" \
           -t "$tag" bundle
-        registry=$(registry)
-        az acr login --name "${registry%%.*}"
+        az acr login --name "${REGISTRY%%.*}"
         docker push "$tag"
         echo "Pushed $tag"

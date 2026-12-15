@@ -87,27 +87,40 @@ model of its platform.
 
    builds `ogvm-cm8100:26.11.0-ogvmVERSION` (and `ogvm-cm8100:26.11.0`), one image per
    platform and firmware, and pushes nothing.
-3. **A firmware image built in a pipeline** and pushed to a private registry. The whole
-   build is [`container/firmware.Dockerfile`](container/firmware.Dockerfile), so plain
-   `docker build`, `az acr build`, Azure Pipelines' Docker task and
-   `docker/build-push-action` all run the same checks. Its build arguments are what
-   `ogvm firmware-info` prints when run on the base image, and become the image's labels:
+3. **A firmware image built in a pipeline** and pushed to a private registry. Nothing
+   from this repository is needed: the published ogvm image does the checks. With the
+   bundle beside it, this Dockerfile is the whole build, for plain `docker build`,
+   `az acr build`, Azure Pipelines' Docker task or `docker/build-push-action`:
+
+   ```dockerfile
+   FROM ghcr.io/philsphicas/ogvm:VERSION
+   COPY --chmod=0444 CM81xx-26.11.0-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
+   RUN ["ogvm", "firmware-info"]
+   ```
+
+   `ogvm firmware-info` checks the image's bundle and fails the build if it is not fit,
+   and prints what it is: `platform`, `firmware` (its version), `ogvm` (ogvm's version),
+   `sha256`, `kernel` (CM8100) and `tag`, the image's name, such as
+   `ogvm-cm8100:26.11.0-ogvm0.1.0`. To name and label the image before building it, run
+   it on the bundle with the base image first:
 
    ```sh
    docker run --rm --network none -v "$PWD/x.raucb:/x.raucb:ro" ghcr.io/philsphicas/ogvm:VERSION \
      firmware-info /x.raucb
    ```
 
-   prints `platform`, `firmware`, `ogvm`, `sha256` (the build arguments `PLATFORM`,
-   `FIRMWARE`, `OGVM` and `SHA256`, and the labels `io.github.philsphicas.ogvm.platform`,
-   `.firmware`, `.version` and `.bundle-sha256`), and `tag`. The examples in
-   [`examples/pipelines/`](examples/pipelines) fetch a bundle from Azure Storage and push
-   the image to an Azure Container Registry, from GitHub Actions or Azure Pipelines.
+   and give those values to `docker build --label` as `io.github.philsphicas.ogvm.platform`,
+   `.firmware`, `.version` and `.bundle-sha256`.
+   [`container/firmware.Dockerfile`](container/firmware.Dockerfile), which
+   `make firmware-image` uses, takes them as build arguments, checks them against the
+   bundle, and sets those labels. The examples in [`examples/pipelines/`](examples/pipelines)
+   fetch a bundle from Azure Storage and push the image to an Azure Container Registry, from
+   GitHub Actions or Azure Pipelines.
 
-Building a firmware image verifies the bundle as creating a VM does (its signature and
-every image in it), checks the build arguments against it, and checks that the base image
-has what the firmware needs: the OM2200 BIOS, or the CM8100 ogvm kernel for the firmware's
-own kernel. The image holds proprietary firmware: never push it to a public registry.
+`ogvm firmware-info` verifies the bundle as creating a VM does (its signature and every
+image in it), checks that the image has what the firmware needs (the OM2200 BIOS, or the
+CM8100 ogvm kernel for the firmware's own kernel) and that its bundle is readable by the
+VM's user, and, given flags, that the bundle is what they say. The image holds proprietary firmware: never push it to a public registry.
 
 To use an image from a private Azure Container Registry in containerlab, which pulls with
 the Docker daemon's credentials, log in first:

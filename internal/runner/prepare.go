@@ -280,7 +280,8 @@ func (r *runner) firmware() (string, error) {
 	if other != baked {
 		return "", fmt.Errorf("%s names another bundle than this image's own (%s): unset it, or use an image without firmware", config.EnvFirmware, bakedFirmware)
 	}
-	return set, nil
+	// The image's own, which cannot change, is the one used.
+	return bakedFirmware, nil
 }
 
 // Firmware is what a bundle holds, checked as preparing a VM checks it.
@@ -294,8 +295,10 @@ type Firmware struct {
 
 // CheckFirmware verifies the bundle at path, as preparing a VM does, and
 // checks that the asset store has what a VM of its platform needs: the
-// BIOS, or the ogvm kernel for the firmware's kernel. It works in a
-// temporary directory.
+// BIOS, or the ogvm kernel for the firmware's kernel. It works on a copy in
+// a temporary directory, so the bundle checked is the bundle reported. A
+// firmware image's own bundle (BakedFirmware) must also be readable by the
+// VM's user.
 func CheckFirmware(ctx context.Context, path string, env map[string]string) (Firmware, error) {
 	var f Firmware
 	store, err := assets.Locate(env[config.EnvAssets])
@@ -305,20 +308,30 @@ func CheckFirmware(ctx context.Context, path string, env map[string]string) (Fir
 	if err := tool.Require("unsquashfs"); err != nil {
 		return f, err
 	}
-	if f.SHA256, _, err = fsutil.HashRegular(path, bundle.MaxBytes); err != nil {
-		return f, err
-	}
-	cert, err := bundle.Verify(path, time.Now())
-	if err != nil {
-		return f, err
+	if path == bakedFirmware {
+		info, err := os.Stat(path)
+		if err != nil {
+			return f, err
+		}
+		if info.Mode().Perm()&0o444 != 0o444 {
+			return f, fmt.Errorf("the image's bundle must be readable by all (COPY --chmod=0444), not mode %04o", info.Mode().Perm())
+		}
 	}
 	work, err := os.MkdirTemp("", "ogvm-firmware-")
 	if err != nil {
 		return f, err
 	}
 	defer os.RemoveAll(work)
+	snapshot := filepath.Join(work, "bundle.raucb")
+	if f.SHA256, err = fsutil.CopyRegular(path, snapshot, bundle.MaxBytes, 0o400); err != nil {
+		return f, err
+	}
+	cert, err := bundle.Verify(snapshot, time.Now())
+	if err != nil {
+		return f, err
+	}
 	extracted := filepath.Join(work, "bundle")
-	manifest, err := bundle.Extract(ctx, path, extracted, cert)
+	manifest, err := bundle.Extract(ctx, snapshot, extracted, cert)
 	if err != nil {
 		return f, err
 	}

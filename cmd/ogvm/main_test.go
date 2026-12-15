@@ -29,7 +29,7 @@ func TestSerialPorts(t *testing.T) {
 
 func TestFirmwareInfoUsage(t *testing.T) {
 	var out, errs strings.Builder
-	for _, args := range [][]string{nil, {"a", "b"}, {"-unknown", "x", "a"}} {
+	for _, args := range [][]string{{"a", "b"}, {"-unknown", "x", "a"}} {
 		if code := firmwareInfo(args, &out, &errs); code != 2 {
 			t.Errorf("%v: exit %d", args, code)
 		}

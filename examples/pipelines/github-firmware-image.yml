@@ -1,5 +1,6 @@
 # An example GitHub Actions workflow that builds a firmware image and pushes
-# it to a private Azure Container Registry. It is an example: it does not run
+# it to a private Azure Container Registry, from the published ogvm image and
+# the bundle alone. It is an example: it does not run
 # in this repository. To use it, copy it to .github/workflows/ in a PRIVATE
 # repository, replace every <placeholder>, and pin the actions by commit SHA.
 #
@@ -33,12 +34,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      # The firmware Dockerfile of the same ogvm release as the base image.
-      - uses: actions/checkout@v4
-        with:
-          repository: philsphicas/ogvm
-          ref: v${{ inputs.ogvm }}
-          path: ogvm
       - uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -61,14 +56,23 @@ jobs:
         env:
           BASE: ghcr.io/philsphicas/ogvm:${{ inputs.ogvm }}
         run: |
-          # What the bundle is; the build verifies it again.
+          # What the bundle is, from the base's ogvm, which also verifies it.
           info=$(docker run --rm --network none -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" firmware-info /firmware.raucb)
           get() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
           tag=$REGISTRY/$(get tag)
-          docker build -f ogvm/container/firmware.Dockerfile \
-            --build-arg BASE="$BASE" --build-arg BUNDLE=firmware.raucb \
-            --build-arg PLATFORM="$(get platform)" --build-arg FIRMWARE="$(get firmware)" \
-            --build-arg OGVM="$(get ogvm)" --build-arg SHA256="$(get sha256)" \
+          # The image: the base, the bundle, and the base's ogvm checking it
+          # again as it is built.
+          cat >bundle/Dockerfile <<EOF
+          FROM $BASE
+          COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb
+          RUN ["ogvm", "firmware-info"]
+          EOF
+          docker build \
+            --label io.github.philsphicas.ogvm.platform="$(get platform)" \
+            --label io.github.philsphicas.ogvm.firmware="$(get firmware)" \
+            --label io.github.philsphicas.ogvm.version="$(get ogvm)" \
+            --label io.github.philsphicas.ogvm.bundle-sha256="$(get sha256)" \
+            --label org.opencontainers.image.version="$(get firmware)-ogvm$(get ogvm)" \
             -t "$tag" bundle
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
       - name: Push it

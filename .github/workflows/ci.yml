@@ -99,6 +99,11 @@ jobs:
             exit 1
           fi
           grep 'ogvm: /usr/share/ogvm-firmware/firmware.raucb: firmware bundle verification failed' build.txt
+          # So must the README's three-line Dockerfile.
+          printf '%s\n' 'FROM ogvm:ci' 'COPY --chmod=0444 fake.raucb /usr/share/ogvm-firmware/firmware.raucb' \
+            'RUN ["ogvm", "firmware-info"]' >fake/Dockerfile
+          if docker build --progress=plain fake >build.txt 2>&1; then exit 1; fi
+          grep 'ogvm: /usr/share/ogvm-firmware/firmware.raucb: firmware bundle verification failed' build.txt
           # firmware-info, which callers run on the base image, fails the same way.
           if docker run --rm --network none -v "$PWD/fake/fake.raucb:/fake.raucb:ro" ogvm:ci firmware-info /fake.raucb 2>err.txt; then exit 1; fi
           grep 'firmware bundle verification failed' err.txt
