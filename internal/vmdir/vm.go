@@ -19,8 +19,8 @@ import (
 const Schema = 1
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
-// VM's permanent identity and pins, and its first-boot provisioning
-// progress; nothing about a single run.
+// VM's permanent identity, hardware and pins, and its first-boot
+// provisioning progress; nothing about a single run.
 type VM struct {
 	Schema int `json:"schema"`
 	// ID is the instance ID, random at creation. It determines the SMBIOS
@@ -32,6 +32,9 @@ type VM struct {
 	Platform  string    `json:"platform"`
 	Firmware  Firmware  `json:"firmware"`
 	Assets    Assets    `json:"assets"`
+	// Resources is nil only in a vm.json from an ogvm that did not record
+	// them; the next run records them.
+	Resources *Resources `json:"resources,omitempty"`
 	// Provisioning records first-boot provisioning.
 	Provisioning Provisioning `json:"provisioning"`
 }
@@ -52,6 +55,14 @@ type Assets struct {
 	QEMU               string `json:"qemu"`
 	QEMUManifestSHA256 string `json:"qemu_manifest_sha256"`
 	BIOSSHA256         string `json:"bios_sha256,omitempty"`
+}
+
+// Resources are the VM's CPUs and memory, fixed at creation: the guest
+// seals its disk keys to the TPM against firmware measurements that
+// include them (the SMBIOS tables), so with others it cannot boot.
+type Resources struct {
+	CPUs      int `json:"cpus"`
+	MemoryMiB int `json:"memory_mib"`
 }
 
 // Provisioning is the progress of first-boot provisioning. Each step is
@@ -127,6 +138,8 @@ func (vm *VM) validate() error {
 	case vm.Firmware.Version == "" || !sha256Pattern.MatchString(vm.Firmware.BundleSHA256) ||
 		!sha256Pattern.MatchString(vm.Firmware.SignerSHA256) || vm.Firmware.SignerCertificate == "":
 		return errors.New("invalid firmware identity")
+	case vm.Resources != nil && (vm.Resources.CPUs <= 0 || vm.Resources.MemoryMiB <= 0):
+		return errors.New("invalid resources")
 	case !buildPattern.MatchString(vm.Assets.QEMU) || !sha256Pattern.MatchString(vm.Assets.QEMUManifestSHA256) ||
 		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
 		return errors.New("invalid asset pins")

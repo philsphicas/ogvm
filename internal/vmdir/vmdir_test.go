@@ -180,6 +180,7 @@ func TestVMRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
 	vm.Provisioning = Provisioning{RootPassword: "Opengear1"}
+	vm.Resources = &Resources{CPUs: 4, MemoryMiB: 3072}
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestVMRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets {
+	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
 	}
 	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
@@ -207,6 +208,7 @@ func TestLoadRejects(t *testing.T) {
 		"BIOS pin":   func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
 		"signer pin": func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
 		"signer":     func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+		"resources":  func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)

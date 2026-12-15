@@ -35,17 +35,31 @@ func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 func TestResources(t *testing.T) {
 	spec, _ := model.SpecFor(model.OM2200)
 	r, _ := testRunner(t, map[string]string{})
-	if cpus, mem, err := r.resources(spec); err != nil || cpus != 4 || mem != 8192 {
+	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 4 || mem != 8192 {
 		t.Fatal(cpus, mem, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"})
-	if cpus, mem, err := r.resources(spec); err != nil || cpus != 2 || mem != 4096 {
+	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 2 || mem != 4096 {
 		t.Fatal(cpus, mem, err)
 	}
 	for _, env := range []map[string]string{{config.EnvCPUs: "17"}, {config.EnvMemory: "1024"}} {
 		r, _ = testRunner(t, env)
-		if _, _, err := r.resources(spec); err == nil {
+		if _, _, err := r.resources(spec, nil); err == nil {
 			t.Errorf("%v accepted", env)
+		}
+	}
+	// A VM's recorded resources win; the settings may only repeat them.
+	recorded := &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
+	for _, env := range []map[string]string{{}, {config.EnvCPUs: "4", config.EnvMemory: "3072"}} {
+		r, _ = testRunner(t, env)
+		if cpus, mem, err := r.resources(spec, recorded); err != nil || cpus != 4 || mem != 3072 {
+			t.Errorf("%v: got %d, %d, %v", env, cpus, mem, err)
+		}
+	}
+	for env, want := range map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"} {
+		r, _ = testRunner(t, map[string]string{env: want})
+		if _, _, err := r.resources(spec, recorded); err == nil || !strings.Contains(err.Error(), "set when it was created") {
+			t.Errorf("%s=%s: got %v", env, want, err)
 		}
 	}
 }

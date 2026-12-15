@@ -270,18 +270,27 @@ func show(out io.Writer, dir string) error {
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
 	}
-	if status.CPUs != 0 && modelErr == nil {
+	// The recorded resources, else (a VM not run since an ogvm that did
+	// not record them) those of the last run.
+	cpus, mem := status.CPUs, status.MemoryMiB
+	if vm.Resources != nil {
+		cpus, mem = vm.Resources.CPUs, vm.Resources.MemoryMiB
+	}
+	if cpus != 0 && modelErr == nil {
 		spec := m.Spec()
-		resources := fmt.Sprintf("%d CPUs, %d MiB", status.CPUs, status.MemoryMiB)
+		resources := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
 		var overrides []string
-		if status.CPUs != spec.DefaultCPUs {
-			overrides = append(overrides, fmt.Sprintf("%s; the model has %d", config.EnvCPUs, spec.DefaultCPUs))
+		if cpus != spec.DefaultCPUs {
+			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
 		}
-		if status.MemoryMiB != spec.DefaultMemory {
-			overrides = append(overrides, fmt.Sprintf("%s; the model has %d MiB", config.EnvMemory, spec.DefaultMemory))
+		if mem != spec.DefaultMemory {
+			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
 		}
 		if len(overrides) > 0 {
 			resources += " (" + strings.Join(overrides, "; ") + ")"
+		}
+		if vm.Resources != nil {
+			resources += ", fixed at creation"
 		}
 		row("Resources", "%s", resources)
 	}

@@ -338,8 +338,18 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
-	if m.cpus, m.mem, err = r.resources(m.spec); err != nil {
+	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
+	}
+	if vm.Resources == nil {
+		// Created by an ogvm that did not record them.
+		next := *vm
+		next.Resources = &vmdir.Resources{CPUs: m.cpus, MemoryMiB: m.mem}
+		if err := next.Save(r.dir); err != nil {
+			return err
+		}
+		*vm = next
+		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
 	}
 	if err := r.planProvisioning(m); err != nil {
 		return err
@@ -506,8 +516,25 @@ func (r *runner) planProvisioning(m *machine) error {
 	return nil
 }
 
-// resources returns the effective CPUs and memory.
-func (r *runner) resources(spec model.Spec) (int, int, error) {
+// resources returns the effective CPUs and memory: those recorded, which
+// the settings may only repeat, else the settings' or the model's.
+func (r *runner) resources(spec model.Spec, recorded *vmdir.Resources) (int, int, error) {
+	if recorded != nil {
+		for _, c := range []struct {
+			name      string
+			set, have int
+			unit      string
+		}{
+			{config.EnvCPUs, r.settings.CPUs, recorded.CPUs, " CPUs"},
+			{config.EnvMemory, r.settings.MemoryMiB, recorded.MemoryMiB, " MiB"},
+		} {
+			if c.set != 0 && c.set != c.have {
+				return 0, 0, fmt.Errorf("%s=%d, but this VM has %d%s, set when it was created: its disk keys are sealed to its virtual hardware, so it cannot change. Unset %s",
+					c.name, c.set, c.have, c.unit, c.name)
+			}
+		}
+		return recorded.CPUs, recorded.MemoryMiB, nil
+	}
 	cpus, mem := spec.DefaultCPUs, spec.DefaultMemory
 	if n := r.settings.CPUs; n != 0 {
 		if n < spec.MinCPUs || n > spec.MaxCPUs {

@@ -59,8 +59,8 @@ with a suggestion when one is a likely typo.
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
-| `OGVM_CPUS` | vCPUs; default the model's (4). |
-| `OGVM_MEMORY` | Memory in MiB; default the model's (8192). |
+| `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's (4). |
+| `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's (8192). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Network ports](#network-ports). Ignored, with a warning, in the container. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
@@ -68,6 +68,12 @@ with a suggestion when one is a likely typo.
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`
 and `OGVM_HOSTNAME` values are ignored, with a note; the guest owns its configuration.
+
+`OGVM_CPUS` and `OGVM_MEMORY` apply only when the VM is created; `vm.json` records the
+values. The firmware seals its disk keys to the TPM against measurements that include
+the CPU count and memory size, so the VM cannot boot with others: on later runs, leave
+them unset (or set them to the recorded values); a different value is an error. A VM
+directory from an earlier ogvm records the values of its next run.
 
 ## Network ports
 
@@ -96,7 +102,7 @@ address (192.168.0.1/24 on `net3`) never appears on a link while provisioning ru
 
 | Entry | |
 |---|---|
-| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
+| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
 | `logs/` | Each boot's serial console log and QEMU log. |
 | `consoles/console.sock` | The console, unless consoles live elsewhere. |
