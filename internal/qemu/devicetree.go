@@ -135,8 +135,11 @@ func DeviceTree(dumped []byte, id Identity) ([]byte, error) {
 		return nil, err
 	}
 	phandle, err := gpio.Cells("phandle")
-	if err != nil || len(phandle) != 1 {
-		return nil, fmt.Errorf("the GPIO controller has no phandle: %v", err)
+	if err != nil {
+		return nil, fmt.Errorf("the GPIO controller: %w", err)
+	}
+	if len(phandle) != 1 {
+		return nil, fmt.Errorf("the GPIO controller's phandle has %d cells, not 1", len(phandle))
 	}
 	button, err := t.Create("/config-erase-button/erase-button")
 	if err != nil {
