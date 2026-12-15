@@ -29,9 +29,13 @@ lint:
 image:
 	docker build -f container/Dockerfile --build-arg VERSION=$(VERSION) -t $(IMAGE) .
 
+# The recipe takes BUNDLE and BASE from its environment, so that they stay
+# data, whatever a file name holds.
+firmware-image: export BUNDLE := $(BUNDLE)
+firmware-image: export BASE := $(BASE)
 firmware-image:
-	@test -n "$(BUNDLE)" || { echo 'set BUNDLE to a firmware bundle (.raucb)' >&2; exit 2; }
-	sh container/firmware-image.sh "$(BUNDLE)" "$(BASE)"
+	@test -n "$$BUNDLE" || { echo 'set BUNDLE to a firmware bundle (.raucb)' >&2; exit 2; }
+	sh container/firmware-image.sh "$$BUNDLE" "$$BASE"
 
 assets:
 	sh container/fetch-assets.sh "$${XDG_CACHE_HOME:-$$HOME/.cache}/ogvm"
