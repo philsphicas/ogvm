@@ -140,7 +140,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		netwire.Serve(ctx, links, RunnerUID, RunnerGID, expectedPorts(dir, env), logf)
+		netwire.Serve(ctx, links, RunnerUID, RunnerGID, groups, expectedPorts(dir, env), logf)
 	}()
 	defer func() { cancel(); <-served }()
 	done := make(chan error, 1)

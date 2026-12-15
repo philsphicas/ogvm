@@ -435,7 +435,7 @@ func TestProtocol(t *testing.T) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		Serve(context.Background(), ours, 1000, 1000, nil, t.Logf)
+		Serve(context.Background(), ours, 1000, 1000, nil, nil, t.Logf)
 	}()
 	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"})
 	if err != nil {
@@ -480,7 +480,7 @@ func TestServeRejectsInvalidRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Serve(context.Background(), ours, 1000, 1000, nil, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+		Serve(context.Background(), ours, 1000, 1000, nil, nil, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
 	}()
 	if _, err := conn.Write([]byte(`{"ports":["eth0"]}`)); err != nil {
 		t.Fatal(err)
@@ -583,6 +583,27 @@ func TestQuiesce(t *testing.T) {
 	for _, name := range []string{"eth5", "net4"} {
 		if addrs, _ := netlink.AddrList(mustLink(t, name), netlink.FAMILY_V4); len(addrs) != 1 {
 			t.Fatalf("%s, not a port, has %v", name, addrs)
+		}
+	}
+}
+
+func TestModeAllows(t *testing.T) {
+	kvm := []uint32{108}
+	for _, tc := range []struct {
+		uid, gid uint32
+		mode     uint32
+		want     bool
+	}{
+		{0, 0, 0o666, true},
+		{0, 0, 0o600, false},
+		{0, 108, 0o660, true}, // a supplementary group
+		{0, 109, 0o660, false},
+		{1000, 0, 0o600, true},
+		{1000, 108, 0o066, false}, // the owner's bits apply to the owner
+	} {
+		st := unix.Stat_t{Uid: tc.uid, Gid: tc.gid, Mode: unix.S_IFCHR | tc.mode}
+		if got := modeAllows(st, 1000, 1000, kvm); got != tc.want {
+			t.Errorf("%+v: %v", tc, got)
 		}
 	}
 }

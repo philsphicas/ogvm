@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -62,7 +63,7 @@ func Pair() (*net.UnixConn, *os.File, error) {
 // expected are the ports the VM is expected to have, if known: until the
 // runner asks, which can take its preparation, they are kept quiet already,
 // if they can be wired.
-func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, expected []string, logf func(string, ...any)) {
+func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, groups []uint32, expected []string, logf func(string, ...any)) {
 	defer func() { _ = conn.Close() }()
 	lock, lockErr := lockNamespace()
 	if lockErr == nil {
@@ -73,7 +74,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, expected []str
 	quieted := make(chan struct{})
 	go func() {
 		defer close(quieted)
-		if lockErr == nil && CheckPorts(expected) == nil && !unprivileged() && tunUsable(uid, gid) {
+		if lockErr == nil && CheckPorts(expected) == nil && !unprivileged() && tunUsable(uid, gid, groups) {
 			quiesce(quiet, expected)
 		}
 	}()
@@ -146,17 +147,23 @@ func unprivileged() bool {
 	return data[0].Effective&(1<<unix.CAP_NET_ADMIN) == 0
 }
 
-// tunUsable reports whether /dev/net/tun's mode lets uid, with group gid,
-// open it for reading and writing, as QEMU does.
-func tunUsable(uid, gid int) bool {
+// tunUsable reports whether /dev/net/tun's mode lets uid, with group gid
+// and supplementary groups, open it for reading and writing, as QEMU does.
+func tunUsable(uid, gid int, groups []uint32) bool {
 	var st unix.Stat_t
 	if err := unix.Stat("/dev/net/tun", &st); err != nil {
 		return false
 	}
+	return modeAllows(st, uid, gid, groups)
+}
+
+// modeAllows applies st's mode as the kernel does: the owner's bits, else
+// a member group's, else everyone else's.
+func modeAllows(st unix.Stat_t, uid, gid int, groups []uint32) bool {
 	switch {
 	case int(st.Uid) == uid:
 		return st.Mode&0o600 == 0o600
-	case int(st.Gid) == gid:
+	case int(st.Gid) == gid || slices.Contains(groups, st.Gid):
 		return st.Mode&0o060 == 0o060
 	}
 	return st.Mode&0o006 == 0o006
