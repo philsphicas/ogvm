@@ -93,6 +93,9 @@ func Inspect(dir string) (State, []string, error) {
 		case name == StatusFile && !ownStatus(dir):
 			// Someone else's status.json is not ogvm's to replace.
 			names = append(names, name)
+		case name == "lost+found" && !emptyDir(filepath.Join(dir, name)):
+			// Recovered files are someone's.
+			names = append(names, name)
 		case !slices.Contains(ignored, name) && !isTemp(e):
 			names = append(names, name)
 		}
@@ -219,6 +222,21 @@ func syncFile(path string) error {
 		return err
 	}
 	return errors.Join(f.Sync(), f.Close())
+}
+
+// emptyDir reports whether path is an empty directory, or one this user
+// cannot read: a file system's root-only lost+found, which the container's
+// supervisor checked as root before handing the directory over.
+func emptyDir(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	entries, err := os.ReadDir(path)
+	if errors.Is(err, os.ErrPermission) {
+		return true
+	}
+	return err == nil && len(entries) == 0
 }
 
 // ownStatus reports whether dir's status.json is a status snapshot.

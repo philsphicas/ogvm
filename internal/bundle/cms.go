@@ -2,6 +2,7 @@ package bundle
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/asn1"
@@ -198,19 +199,25 @@ func checkAttributes(data []byte) error {
 		return errors.New("empty CMS attributes")
 	}
 	for len(data) > 0 {
-		var attribute struct {
-			Type   asn1.ObjectIdentifier
-			Values asn1.RawValue
-		}
-		rest, err := asn1.Unmarshal(data, &attribute)
+		attribute, err := derValue(&data, asn1.ClassUniversal, asn1.TagSequence, true)
 		if err != nil {
 			return fmt.Errorf("invalid CMS attribute: %w", err)
 		}
-		v := attribute.Values
-		if v.Class != asn1.ClassUniversal || v.Tag != asn1.TagSet || !v.IsCompound || len(v.Bytes) == 0 {
+		fields := attribute.Bytes
+		if _, err := derOID(&fields); err != nil {
+			return fmt.Errorf("invalid CMS attribute type: %w", err)
+		}
+		values, err := derValue(&fields, asn1.ClassUniversal, asn1.TagSet, true)
+		if err != nil || len(values.Bytes) == 0 || len(fields) != 0 {
 			return errors.New("invalid CMS attribute values")
 		}
-		data = rest
+		// Every value must be well-formed DER, with nothing left over.
+		for rest := values.Bytes; len(rest) > 0; {
+			var value asn1.RawValue
+			if rest, err = asn1.Unmarshal(rest, &value); err != nil {
+				return fmt.Errorf("invalid CMS attribute value: %w", err)
+			}
+		}
 	}
 	return nil
 }
@@ -274,6 +281,16 @@ func parseCMS(data []byte) (cmsSignedData, error) {
 		oid, null, err := algorithm(&algorithms)
 		if err != nil {
 			return fail(err)
+		}
+		// OpenSSL sets up every declared digest and fails on one it
+		// does not know.
+		if !slices.ContainsFunc(cmsDigests, func(d struct {
+			digest, signature asn1.ObjectIdentifier
+			hash              crypto.Hash
+		}) bool {
+			return d.digest.Equal(oid)
+		}) {
+			return fail(fmt.Errorf("unsupported CMS digest algorithm %v", oid))
 		}
 		if null {
 			sd.digests = append(sd.digests, oid)

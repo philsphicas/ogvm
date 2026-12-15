@@ -24,6 +24,8 @@ type fakeGuest struct {
 	// Behaviour switches.
 	gettyRestarts  int  // times "root" gets a fresh login prompt instead
 	hostnameFails  bool // ogcli update exits 1
+	readbackFails  bool // ogcli get exits 1
+	readbackWrong  bool // ogcli get reports another hostname
 	ignoreLogout   bool // exit does nothing
 	minLength      int
 	refusedAnswers int
@@ -220,7 +222,14 @@ func (g *fakeGuest) handle(line string) {
 				g.hostname = strings.TrimSuffix(strings.TrimPrefix(m[1], `ogcli update system/hostname hostname=\"`), `\"`)
 			}
 		case m[1] == "ogcli get system/hostname":
-			output = "  hostname=\"" + g.hostname + "\"\r\n"
+			switch {
+			case g.readbackFails:
+				output, rc = "Error: not available\r\n", "1"
+			case g.readbackWrong:
+				output = "  hostname=\"other\"\r\n"
+			default:
+				output = "  hostname=\"" + g.hostname + "\"\r\n"
+			}
 		default:
 			rc = "127"
 		}
@@ -569,4 +578,47 @@ func TestQuietRefusalIsARejection(t *testing.T) {
 	if !errors.As(err, &rejected) || g.state != "login" {
 		t.Fatalf("got %v; guest state %s", err, g.state)
 	}
+}
+
+func TestHostnameReadback(t *testing.T) {
+	for name, set := range map[string]func(*fakeGuest){
+		"failing": func(g *fakeGuest) { g.readbackFails = true },
+		"wrong":   func(g *fakeGuest) { g.readbackWrong = true },
+	} {
+		g := newGuest(FactoryPassword, true)
+		set(g)
+		got, _, err := runGuest(t, g, plan, Progress{})
+		if err == nil || got.Complete || got.Hostname != "" || g.state != "login" {
+			t.Errorf("%s readback: got %v, progress %+v, guest at %s", name, err, got, g.state)
+		}
+	}
+}
+
+func TestRunRefusesUntypeablePasswords(t *testing.T) {
+	for name, c := range map[string]struct {
+		plan     Plan
+		progress Progress
+	}{
+		"requested": {Plan{RootPassword: "a\rb", Hostname: "og1"}, Progress{}},
+		"pending":   {plan, Progress{PendingRootPassword: "a\nexit"}},
+		"recorded":  {plan, Progress{RootPassword: "\xff\xfe"}},
+	} {
+		err := Run(noIO{t}, c.plan, c.progress, testTimeouts, func(Progress) error { return nil }, func(string, ...any) {})
+		if err == nil || !strings.Contains(err.Error(), "control character or invalid UTF-8") {
+			t.Errorf("%s: got %v", name, err)
+		}
+	}
+}
+
+// noIO is a console the test must not use.
+type noIO struct{ t *testing.T }
+
+func (c noIO) Read(time.Duration) ([]byte, error) {
+	c.t.Error("read the console")
+	return nil, errors.New("no console")
+}
+
+func (c noIO) Write([]byte) (int, error) {
+	c.t.Error("wrote to the console")
+	return 0, errors.New("no console")
 }

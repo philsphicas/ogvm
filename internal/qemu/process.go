@@ -35,7 +35,14 @@ func Start(cmd *exec.Cmd, graceful bool, inherit ...*os.File) (*Child, error) {
 	if cmd.Cancel != nil {
 		cmd.Cancel = nil
 		if graceful {
-			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			// os.ErrProcessDone after a successful signal: Wait then
+			// reports the child's own exit status, not the context's error.
+			cmd.Cancel = func() error {
+				if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+					return err
+				}
+				return os.ErrProcessDone
+			}
 		}
 	}
 	cmd.WaitDelay = 0

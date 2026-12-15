@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 )
@@ -87,5 +88,19 @@ func TestSearchable(t *testing.T) {
 				t.Errorf("mode %o, in its group: got %v", c.mode, got)
 			}
 		}
+	}
+}
+
+func TestOwnCountsAFullLostAndFound(t *testing.T) {
+	if os.Getuid() == RunnerUID {
+		t.Skip("the test user owns the directory")
+	}
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "lost+found", "#12"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Refused for its contents, before any change of owner is tried.
+	if err := own(dir, true, 0); err == nil || !strings.Contains(err.Error(), "belongs to UID") {
+		t.Fatalf("got %v for a directory with recovered files", err)
 	}
 }

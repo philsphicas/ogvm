@@ -50,9 +50,10 @@ fetch() { # URL SHA256 OUTPUT MAX_BYTES
 }
 
 # published PATH checks that everything at or under PATH is read-only and
-# readable by all, and directories and programs in bin/ usable by all.
+# readable by all, and directories and the programs in PATH/bin usable by all.
 published() {
-	[ -z "$(find "$1" -perm /222 -o -type f ! -perm -444 -o -type d ! -perm -555 -o -path '*/bin/*' -type f ! -perm -555)" ] ||
+	[ -z "$(find "$1" -perm /222 -o -type f ! -perm -444 -o -type d ! -perm -555)" ] &&
+		{ [ ! -d "$1/bin" ] || [ -z "$(find "$1/bin" -type f ! -perm -555)" ]; } ||
 		{ echo "$1 must be read-only and usable by all" >&2; return 1; }
 }
 
@@ -92,6 +93,7 @@ grep '^qemu ' "$pins" | while read -r _ build url sum manifest; do
 	# Everything but the top directory, which mv must update, is made
 	# read-only before it is published, hidden entries included.
 	find "$work/ogvm-qemu-$build" -mindepth 1 -exec chmod a+rX,a-w {} +
+	chmod a+rx "$work/ogvm-qemu-$build"
 	mv "$work/ogvm-qemu-$build" "$dest/qemu/$build"
 	chmod a-w "$dest/qemu/$build"
 done

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -121,13 +122,16 @@ func TestOnlyCancellation(t *testing.T) {
 	if onlyCancellation(errors.Join(stopped, errors.New("undoing the boot attempt: disk full"))) {
 		t.Fatal("a failed cleanup was hidden")
 	}
+	if onlyCancellation(fmt.Errorf("recovering: %w", errors.Join(context.Canceled, errors.New("disk full")))) {
+		t.Fatal("a failure in a wrapped join was hidden")
+	}
 }
 
 func TestPruneLogsKeepsWholeBoots(t *testing.T) {
 	dir := t.TempDir()
 	var stamps []string
 	for i := range 12 {
-		stamp := fmt.Sprintf("20260101T0000%02dZ", i)
+		stamp := fmt.Sprintf("20260101T0000%02d.000000Z", i)
 		stamps = append(stamps, stamp)
 		for _, suffix := range []string{"-qemu.log", "-serial.log"} {
 			if err := os.WriteFile(filepath.Join(dir, stamp+suffix), nil, 0o600); err != nil {
@@ -139,9 +143,15 @@ func TestPruneLogsKeepsWholeBoots(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, stamps[0]+"-serial.log.1"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Someone else's files are neither boots nor removed.
+	for _, name := range []string{"zzz-notes.txt", "20250101T000000.000000Z-other.log", "20250101T000000Z-qemu.log"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	pruneLogs(dir, 10)
 	entries, _ := os.ReadDir(dir)
-	if len(entries) != 20 {
+	if len(entries) != 23 {
 		t.Fatalf("%d logs left", len(entries))
 	}
 	for _, e := range entries {
@@ -205,5 +215,42 @@ func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
 	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}
 	if err := r.planProvisioning(m); err != nil || m.vm.Provisioning.OptedOut || m.plan.RootPassword != "Opengear1" {
 		t.Fatalf("%v, %+v, %+v", err, m.vm.Provisioning, m.plan)
+	}
+}
+
+func TestMakeReachable(t *testing.T) {
+	dir := t.TempDir()
+	// A umask that leaves new directories unreadable to their owner.
+	old := syscall.Umask(0o422)
+	err := makeReachable(dir, filepath.Join(dir, "a", "b"))
+	syscall.Umask(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"a", "a/b"} {
+		if info, err := os.Stat(filepath.Join(dir, path)); err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("%s: %v %v", path, info.Mode(), err)
+		}
+	}
+	// An existing directory keeps its mode.
+	if err := os.Chmod(filepath.Join(dir, "a"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeReachable(dir, filepath.Join(dir, "a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if info, _ := os.Stat(filepath.Join(dir, "a")); info.Mode().Perm() != 0o700 {
+		t.Fatalf("an existing directory became %v", info.Mode())
+	}
+	// A symlinked component is not followed.
+	private := t.TempDir()
+	if err := os.Symlink(private, filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeReachable(dir, filepath.Join(dir, "link", "c")); err == nil {
+		t.Fatal("followed a symlink")
+	}
+	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
+		t.Fatal("created a directory through a symlink")
 	}
 }
