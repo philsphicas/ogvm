@@ -144,16 +144,38 @@ func TestParseVersion16(t *testing.T) {
 	}
 }
 
-// TestPropertyNamesShared checks that a name many properties share is
-// allocated once.
+// TestPropertyNamesShared checks that property names, however many
+// properties name the same bytes of the strings block, take no memory of
+// their own.
 func TestPropertyNamesShared(t *testing.T) {
 	root := &Node{}
-	for range 100 {
-		root.Properties = append(root.Properties, Property{Name: strings.Repeat("n", 1000)})
+	for i := range 100 {
+		root.Properties = append(root.Properties, Property{Name: strings.Repeat("n", 1000-i)})
 	}
 	data, err := (&Tree{Root: root}).Encode()
 	if err != nil {
 		t.Fatal(err)
+	}
+	// Point property i at offset i of the first, longest name: the
+	// suffix that is its own name.
+	be := binary.BigEndian
+	structOff := be.Uint32(data[8:])
+	pos := structOff + 8 // FDT_BEGIN_NODE and the root's empty name
+	for i := range 100 {
+		if be.Uint32(data[pos:]) != tokenProp {
+			t.Fatal("not a property")
+		}
+		be.PutUint32(data[pos+8:], uint32(i))
+		pos += 12
+	}
+	tree, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, p := range tree.Root.Properties {
+		if p.Name != strings.Repeat("n", 1000-i) {
+			t.Fatalf("property %d is named %d bytes", i, len(p.Name))
+		}
 	}
 	allocs := testing.AllocsPerRun(10, func() {
 		if _, err := Parse(data); err != nil {
@@ -206,6 +228,13 @@ func TestEdit(t *testing.T) {
 	}
 	if cells, err := n.Cells("reg"); err != nil || !reflect.DeepEqual(cells, []uint32{0, 0xa000000}) {
 		t.Fatalf("reg %v %v", cells, err)
+	}
+	// Moving a node to its own parent moves it last.
+	if err := tree.Move("/virtio_mmio@a000000", "/"); err == nil {
+		t.Error("moved a missing node")
+	}
+	if err := tree.Move("/soc/internal-regs", "/soc"); err != nil {
+		t.Fatal(err)
 	}
 	if err := tree.Move("/soc", "/soc/internal-regs"); err == nil {
 		t.Error("moved a node under itself")
