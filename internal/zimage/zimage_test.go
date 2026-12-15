@@ -116,6 +116,16 @@ func TestParse(t *testing.T) {
 	if _, err := Parse(zImage(t, append(long0, archive("init")...))); err == nil {
 		t.Error("an overlong name was accepted")
 	}
+	// Archives that follow one another, NULs apart, are one initramfs to
+	// Linux, so the initramfs must not be one of them.
+	for name, image := range map[string][]byte{
+		"before": append(append(archive("bin"), make([]byte, 8)...), initramfs...),
+		"after":  append(append(initramfs, make([]byte, 4)...), archive("bin")...),
+	} {
+		if _, err := Parse(zImage(t, image)); err == nil || !strings.Contains(err.Error(), "several") {
+			t.Errorf("an archive %s the initramfs: %v", name, err)
+		}
+	}
 	// So is one without a trailer, which is walked once.
 	var long []byte
 	for range 10000 {

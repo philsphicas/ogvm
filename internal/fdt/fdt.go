@@ -105,8 +105,9 @@ func Parse(data []byte) (*Tree, error) {
 		if !in(rsvEnd, 16) {
 			return nil, errors.New("unterminated memory reservation block")
 		}
+		// Readers stop at a reservation of nothing.
 		r := Reservation{be.Uint64(data[rsvEnd:]), be.Uint64(data[rsvEnd+8:])}
-		if r == (Reservation{}) {
+		if r.Size == 0 {
 			rsvEnd += 16
 			break
 		}
@@ -255,8 +256,8 @@ func (t *Tree) Encode() ([]byte, error) {
 		return nil, errors.New("no root node")
 	}
 	for _, r := range t.Reserved {
-		if r == (Reservation{}) {
-			return nil, errors.New("a memory reservation of nothing at 0 would end the list")
+		if r.Size == 0 {
+			return nil, errors.New("a memory reservation of nothing would end the list")
 		}
 	}
 	if size, err := t.size(); err != nil {

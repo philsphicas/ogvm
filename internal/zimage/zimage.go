@@ -151,6 +151,12 @@ func newcArchive(image []byte, offset int) (end int, hasInit, ok, recognised boo
 // error: what follows is not an archive of its own.
 func extractInitramfs(image []byte) ([]byte, error) {
 	var found []byte
+	// Linux unpacks archives that follow one another, NULs apart, as one:
+	// the initramfs must not be one of several.
+	lastEnd, lastInit := -1, false
+	adjacent := func(offset int) bool {
+		return lastEnd >= 0 && len(bytes.Trim(image[lastEnd:offset], "\x00")) == 0
+	}
 	for offset := 0; ; offset++ {
 		i := bytes.Index(image[offset:], []byte("070701"))
 		if i < 0 {
@@ -164,6 +170,10 @@ func extractInitramfs(image []byte) ([]byte, error) {
 		if !ok {
 			continue
 		}
+		if adjacent(offset) && (hasInit || lastInit) {
+			return nil, errors.New("the firmware kernel's initramfs is one of several archives")
+		}
+		lastEnd, lastInit = end, hasInit
 		// What a complete archive holds is not searched: it may hold
 		// archives of its own.
 		if hasInit {

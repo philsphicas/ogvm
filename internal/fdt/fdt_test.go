@@ -223,8 +223,10 @@ func TestParseInvalid(t *testing.T) {
 	if _, err := deep.Encode(); err == nil {
 		t.Error("encoded a tree nested too deeply")
 	}
-	if _, err := (&Tree{Root: &Node{}, Reserved: []Reservation{{}, {1, 1}}}).Encode(); err == nil {
-		t.Error("encoded a reservation that ends the list")
+	for _, r := range []Reservation{{}, {0x1000, 0}} {
+		if _, err := (&Tree{Root: &Node{}, Reserved: []Reservation{r, {1, 1}}}).Encode(); err == nil {
+			t.Errorf("encoded a reservation %v, which ends the list", r)
+		}
 	}
 	// An oversized tree is refused before it is written.
 	big := &Node{}
