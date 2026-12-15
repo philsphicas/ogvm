@@ -297,6 +297,11 @@ func TestInsideSource(t *testing.T) {
 			t.Errorf("%s: %v, want %v", path, got, want)
 		}
 	}
+	// Without a root mount, where anything lies is unknown: assume the
+	// worst.
+	if !insideSource(mounts([]byte("30 22 8:1 /x /data rw - ext4 /dev/sda1 rw\n")), "/data", "/consoles/og1") {
+		t.Error("an unknown source counted as separate")
+	}
 }
 
 func TestSeparateThroughABindMount(t *testing.T) {
