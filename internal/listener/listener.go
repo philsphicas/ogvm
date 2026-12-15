@@ -48,7 +48,10 @@ type Listener struct {
 
 // Listen creates the socket at path, with mode, and listens on it.
 func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
-	path = filepath.Clean(path)
+	// Absolute, so that it is never taken for an abstract address (@name).
+	if path, err = filepath.Abs(path); err != nil {
+		return nil, err
+	}
 	if len(path) > MaxPath {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}

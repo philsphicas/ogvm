@@ -168,6 +168,27 @@ func TestLockFile(t *testing.T) {
 	}
 }
 
+func TestRelativePath(t *testing.T) {
+	// ./@console is a file, not the abstract address @console.
+	t.Chdir(t.TempDir())
+	l, err := Listen("./@console", 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := os.Lstat("@console"); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.Dial("unix", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	if _, err := Listen("./@console", 0o660); err == nil || !strings.Contains(err.Error(), "served by another process") {
+		t.Fatalf("got %v", err)
+	}
+}
+
 func TestSetgidDirectory(t *testing.T) {
 	// A setgid directory's group is the socket's, as for files made there.
 	groups, _ := os.Getgroups()
