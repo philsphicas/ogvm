@@ -109,7 +109,7 @@ jobs:
             echo "docker pull $IMAGE@$DIGEST"
             echo '```'
             echo
-            echo "**Binary:** \`$binary\`, the image's ogvm, for x86-64 Linux with glibc and OpenSSL 3 (\`libcrypto.so.3\`). It runs VMs with an asset store, such as one made with \`make assets\`."
+            echo "**Binary:** \`$binary\`, the image's ogvm, for x86-64 Linux with glibc and OpenSSL 3 (\`libcrypto.so.3\`), under the MIT license in \`LICENSE\`. It runs VMs with an asset store, such as one made with \`make assets\`."
             echo
             echo "**Corresponding source** of what the image holds besides ogvm (also pinned in \`internal/assets/assets.txt\`):"
             echo
@@ -118,8 +118,9 @@ jobs:
               sed -E 's#/releases/download/([^/]+)/.*#/releases/tag/\1#' | sort -u | sed 's/^/- /'
             echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
           } >notes.md
+          # The binary's license notice goes with it.
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "ogvm $VERSION" --notes-file notes.md \
-            --prerelease --latest=false "$binary" SHA256SUMS
+            --prerelease --latest=false "$binary" SHA256SUMS LICENSE
 
   candidate:
     needs: publish
