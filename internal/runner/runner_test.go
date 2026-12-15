@@ -25,7 +25,7 @@ import (
 
 func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 	t.Helper()
-	settings, _, err := config.Parse(env)
+	settings, _, err := config.Parse(env, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -36,17 +36,31 @@ func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 func TestResources(t *testing.T) {
 	spec, _ := model.SpecFor(model.OM2200)
 	r, _ := testRunner(t, map[string]string{})
-	if cpus, mem, err := r.resources(spec); err != nil || cpus != 4 || mem != 8192 {
+	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 4 || mem != 8192 {
 		t.Fatal(cpus, mem, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"})
-	if cpus, mem, err := r.resources(spec); err != nil || cpus != 2 || mem != 4096 {
+	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 2 || mem != 4096 {
 		t.Fatal(cpus, mem, err)
 	}
 	for _, env := range []map[string]string{{config.EnvCPUs: "17"}, {config.EnvMemory: "1024"}} {
 		r, _ = testRunner(t, env)
-		if _, _, err := r.resources(spec); err == nil {
+		if _, _, err := r.resources(spec, nil); err == nil {
 			t.Errorf("%v accepted", env)
+		}
+	}
+	// A VM's recorded resources win; the settings may only repeat them.
+	recorded := &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
+	for _, env := range []map[string]string{{}, {config.EnvCPUs: "4", config.EnvMemory: "3072"}} {
+		r, _ = testRunner(t, env)
+		if cpus, mem, err := r.resources(spec, recorded); err != nil || cpus != 4 || mem != 3072 {
+			t.Errorf("%v: got %d, %d, %v", env, cpus, mem, err)
+		}
+	}
+	for env, want := range map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"} {
+		r, _ = testRunner(t, map[string]string{env: want})
+		if _, _, err := r.resources(spec, recorded); err == nil || !strings.Contains(err.Error(), "set when it was created") {
+			t.Errorf("%s=%s: got %v", env, want, err)
 		}
 	}
 }
@@ -221,6 +235,7 @@ func TestProvisioningIsCheckedBeforeBoot(t *testing.T) {
 	r.node = "my_vm"
 	vm := testVM()
 	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
 	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
 	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
 	vm.Provisioning = vmdir.Provisioning{}
@@ -353,5 +368,80 @@ func TestPublishLastIsLast(t *testing.T) {
 	}
 	if status.State != vmdir.StateStopped || len(status.ConnectedPorts) != 0 {
 		t.Fatalf("status %s, connected %v", status.State, status.ConnectedPorts)
+	}
+}
+
+func TestLastRun(t *testing.T) {
+	spec, _ := model.SpecFor(model.OM2200)
+	// Neither set nor shown by the last run: no guess.
+	r, _ := testRunner(t, map[string]string{config.EnvMemory: "3072"})
+	if _, _, err := r.lastRun(spec, 4, 3072); err == nil || !strings.Contains(err.Error(), "did not record") {
+		t.Fatalf("got %v", err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvCPUs: "4", config.EnvMemory: "3072"})
+	if cpus, mem, err := r.lastRun(spec, 4, 3072); err != nil || cpus != 4 || mem != 3072 {
+		t.Fatalf("both set: %d, %d, %v", cpus, mem, err)
+	}
+	// The last run's, unless set now.
+	r, _ = testRunner(t, map[string]string{})
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
+	if cpus, mem, err := r.lastRun(spec, 4, 8192); err != nil || cpus != 2 || mem != 3072 {
+		t.Fatalf("got %d, %d, %v", cpus, mem, err)
+	}
+	// A run that never launched the guest does not show its resources.
+	r.previous.Boots = 0
+	if _, _, err := r.lastRun(spec, 4, 8192); err == nil {
+		t.Fatal("trusted a run that never launched the guest")
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvMemory: "4096"})
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
+	if cpus, mem, err := r.lastRun(spec, 4, 4096); err != nil || cpus != 2 || mem != 4096 {
+		t.Fatalf("got %d, %d, %v", cpus, mem, err)
+	}
+}
+
+func TestBootOutput(t *testing.T) {
+	for output, want := range map[string]bool{
+		"": false,
+		"[    2.345678] \r\nreboot: Restarting system\r\n":          false,
+		"reboot: Restarting system\r\n":                             false,
+		"[    2.345678] dm: error\r\nreboot: Restarting system\r\n": false,
+		"\r\r\r\nom2248-10g login: ":                                true,
+		"Welcome\r\n":                                               true,
+		strings.Repeat("x", 300):                                    true,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nreboot: Restarting system\r\n": false,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nlogin: ":                       true,
+	} {
+		o := &bootOutput{}
+		// Output arrives in pieces.
+		for i := 0; i < len(output); i += 3 {
+			_, _ = o.Write([]byte(output[i:min(i+3, len(output))]))
+		}
+		if got := o.spoke(); got != want {
+			t.Errorf("%q: got %v", output, got)
+		}
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{ writes int }
+
+func (f *failingWriter) Write([]byte) (int, error) {
+	f.writes++
+	return 0, errors.New("disk full")
+}
+
+func TestWatchedLogSurvivesLogFailures(t *testing.T) {
+	o := &bootOutput{}
+	log := &failingWriter{}
+	var reported []error
+	w := &watchedLog{watch: o, log: log, failed: func(err error) { reported = append(reported, err) }}
+	for _, s := range []string{"[ 1.0] early\r\n", "login: "} {
+		if n, err := w.Write([]byte(s)); err != nil || n != len(s) {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	if !o.spoke() || log.writes != 1 || len(reported) != 1 {
+		t.Fatalf("spoke %v, %d log writes, reported %v", o.spoke(), log.writes, reported)
 	}
 }

@@ -57,6 +57,17 @@ type Status struct {
 	FirmwareVersion string `json:"firmware_version,omitempty"`
 	// Provisioning describes first-boot provisioning in this run.
 	Provisioning string `json:"provisioning,omitempty"`
+	// Ports are the network ports' wiring in this run.
+	Ports []PortStatus `json:"ports,omitempty"`
+}
+
+// PortStatus is a network port's wiring.
+type PortStatus struct {
+	Name string `json:"name"`
+	// Link describes what the port is linked to; empty for nothing.
+	Link string `json:"link,omitempty"`
+	// Carrier is whether the guest sees a carrier.
+	Carrier bool `json:"carrier"`
 }
 
 const statusProgram = "ogvm"

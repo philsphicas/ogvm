@@ -34,6 +34,11 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if s.Firmware == "" {
 		return nil, fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
 	}
+	// The VM's CPUs and memory are fixed now.
+	cpus, mem, err := r.resources(m.Spec(), nil)
+	if err != nil {
+		return nil, err
+	}
 	pins := assets.Pinned()
 	qemuPin, biosPin := pins.CurrentQEMU(), pins.CurrentBIOS()
 	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
@@ -93,7 +98,8 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		Model: m.Name, Platform: string(m.Platform),
 		Firmware: vmdir.Firmware{Version: manifest.Version, BundleSHA256: sum,
 			SignerSHA256: bundle.CertPin(cert), SignerCertificate: string(bundle.EncodeCertificate(cert))},
-		Assets: vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256, BIOSSHA256: biosPin.SHA256},
+		Assets:    vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256, BIOSSHA256: biosPin.SHA256},
+		Resources: &vmdir.Resources{CPUs: cpus, MemoryMiB: mem},
 	}
 	if s.OptOut {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
