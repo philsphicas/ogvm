@@ -225,8 +225,7 @@ func insideSource(list []mount, dir, path string) bool {
 func source(list []mount, path string) (device, src string) {
 	best := ""
 	for _, m := range list {
-		// The longest mount point that path is in; of mounts at the same
-		// point, the last.
+		// The longest mount point that path is in.
 		if inside(m.point, path) && len(m.point) >= len(best) {
 			rel, _ := filepath.Rel(m.point, path)
 			best, device, src = m.point, m.device, filepath.Join(m.root, rel)

@@ -364,8 +364,8 @@ type mount struct {
 	device, root, point string
 }
 
-// mounts parses mountinfo, in its order: a later mount at a point hides an
-// earlier one.
+// mounts parses mountinfo and returns the mounts that are visible: a later
+// mount at a point hides the earlier ones at or below it.
 func mounts(mountinfo []byte) []mount {
 	// Space, tab, newline and backslash are escaped in octal.
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace
@@ -376,7 +376,9 @@ func mounts(mountinfo []byte) []mount {
 		if len(fields) < 5 {
 			continue
 		}
-		list = append(list, mount{device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])})
+		m := mount{device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])}
+		list = slices.DeleteFunc(list, func(earlier mount) bool { return inside(m.point, earlier.point) })
+		list = append(list, m)
 	}
 	return list
 }

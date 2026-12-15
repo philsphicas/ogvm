@@ -451,6 +451,14 @@ func (port *port) fromClient(client *end) {
 		}
 	}
 	client.close()
+	// What the client sent before unplugging still reaches the guest, as
+	// on a line, for at most drainTimeout; the port stays taken meanwhile.
+	port.mu.Lock()
+	guest := port.guest
+	port.mu.Unlock()
+	if guest != nil {
+		guest.flush(time.Now().Add(drainTimeout))
+	}
 	port.mu.Lock()
 	if port.client == client {
 		port.client = nil
