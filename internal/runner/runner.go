@@ -1177,6 +1177,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err := sel.Started(m.rundir); err != nil {
 		return 0, "", err
 	}
+	// A stop that came meanwhile finds the guest not yet run: the next
+	// start restores the environment, rather than taking a new slot's
+	// trial as failed (disk.Recover).
+	if ctx.Err() != nil {
+		if err := sel.NotStarted(m.rundir); err != nil {
+			return 0, "", err
+		}
+		return stop()
+	}
 	if _, err := call("cont", nil); err != nil {
 		var refused *qemu.Error
 		if !errors.As(err, &refused) {

@@ -133,20 +133,34 @@ func TestPrintable(t *testing.T) {
 }
 
 func TestTrial(t *testing.T) {
+	installed := map[string]string{"ORDER": "platypus_1 platypus_0",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	with := func(env map[string]string, changes ...string) map[string]string {
+		env = maps.Clone(env)
+		for i := 0; i < len(changes); i += 2 {
+			env[changes[i]] = changes[i+1]
+		}
+		return env
+	}
 	for _, tc := range []struct {
-		name string
-		env  map[string]string
-		slot string
-		want bool
+		name     string
+		previous map[string]string
+		slot     string
+		want     bool
 	}{
-		// A new VM's first boot has nothing to fall back to.
+		{"a new slot's first boot", installed, "platypus_1", true},
+		// A new VM's first boot has no slot that booted to fall back to.
 		{"a new VM", initialEnvironment(), "platypus_0", false},
-		{"a slot that booted", map[string]string{"ORDER": "platypus_0 platypus_1", "platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1"}, "platypus_0", false},
-		{"a new slot", map[string]string{"ORDER": "platypus_1 platypus_0", "platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
-			"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}, "platypus_1", true},
-		{"both booted", map[string]string{"ORDER": "platypus_1 platypus_0", "platypus_0_BOOTED": "1", "platypus_1_BOOTED": "1"}, "platypus_1", false},
+		{"a slot that booted", with(installed, "platypus_1_BOOTED", "1"), "platypus_1", false},
+		{"an old slot's boot", with(installed, "ORDER", "platypus_0 platypus_1"), "platypus_0", false},
+		// The boot order would not fall back to the slot that booted.
+		{"no fall back in the order", with(installed, "ORDER", "platypus_1"), "platypus_1", false},
+		{"a fall back marked bad", with(installed, "platypus_0_OK", "0", "platypus_0_BOOTED", "0"), "platypus_1", false},
 	} {
-		if got := trial(tc.env, tc.slot); got != tc.want {
+		// As the attempt leaves the environment.
+		env := with(tc.previous, tc.slot+"_TRY", "1", tc.slot+"_BOOTED", "0")
+		if got := trial(tc.previous, env, tc.slot); got != tc.want {
 			t.Errorf("%s: trial = %v, want %v", tc.name, got, tc.want)
 		}
 	}

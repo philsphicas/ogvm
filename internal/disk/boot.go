@@ -394,6 +394,9 @@ func (s *Selection) record(rundir string, started bool) error {
 // Started records that the guest may run from now on.
 func (s *Selection) Started(rundir string) error { return s.record(rundir, true) }
 
+// NotStarted takes back Started, for a guest that never ran.
+func (s *Selection) NotStarted(rundir string) error { return s.record(rundir, false) }
+
 // Settled records that the attempt needs no more undoing.
 func Settled(rundir string) error {
 	err := os.Remove(filepath.Join(rundir, attemptFile))
@@ -635,8 +638,8 @@ func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools 
 // still as Prepare set them.
 //
 // The exception is a newly installed slot's first boot, its trial, when the
-// other slot has booted: that is left to fail, as a power cut would on
-// hardware, and the firmware falls back. The trial migrates the
+// boot order then falls back to a slot that has booted: that boot is left
+// to fail, as a power cut would leave it on hardware. The trial migrates the
 // configuration from the old slot, and booting the new slot again would run
 // the rest of the migration on what the stopped boot left, which the
 // firmware does not expect: it has lost settings such as the firewall's
@@ -645,19 +648,17 @@ func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools T
 	return s.unwind(ctx, diskPath, rundir, tools)
 }
 
-// trial reports whether booting slot, with the GRUB environment previous,
-// is a newly installed slot's trial, with another slot that booted to fall
-// back to.
-func trial(previous map[string]string, slot string) bool {
+// trial reports whether booting slot, with the GRUB environment previous
+// before the attempt, was a newly installed slot's trial that the firmware
+// falls back from: whether, with the environment env the attempt left
+// (slot on trial and not booted), the boot order picks another slot, one
+// that has booted.
+func trial(previous, env map[string]string, slot string) bool {
 	if previous[slot+"_BOOTED"] == "1" {
 		return false
 	}
-	for _, other := range Slots {
-		if other != slot && previous[other+"_BOOTED"] == "1" {
-			return true
-		}
-	}
-	return false
+	next, err := selectSlot(env)
+	return err == nil && next != slot && env[next+"_BOOTED"] == "1"
 }
 
 func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
@@ -686,7 +687,7 @@ func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools T
 	if env[try] != "1" || env[booted] != "0" {
 		return Untouched, nil
 	}
-	if trial(previous, s.Slot) {
+	if trial(previous, env, s.Slot) {
 		return TrialEnded, nil
 	}
 	env[try], env[booted] = previous[try], previous[booted]
