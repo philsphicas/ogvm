@@ -274,7 +274,14 @@ func show(out io.Writer, dir string) error {
 		for _, a := range p.Addresses {
 			given += ", " + a.String()
 		}
-		row("Provisioning", "complete: root password set%s, hostname %s", given, p.Hostname)
+		startup := ""
+		switch {
+		case p.StartupConfigApplied:
+			startup = ", startup config applied (sha256 " + p.StartupConfig + ")"
+		case p.StartupConfigPartial:
+			startup = ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
+		}
+		row("Provisioning", "complete: root password set%s, hostname %s%s", given, p.Hostname, startup)
 	default:
 		var done []string
 		if p.RootPassword != "" {
@@ -287,6 +294,14 @@ func show(out io.Writer, dir string) error {
 		}
 		if p.Hostname != "" {
 			done = append(done, "hostname "+p.Hostname)
+		}
+		switch {
+		case p.StartupConfigApplied:
+			done = append(done, "startup config applied (sha256 "+p.StartupConfig+")")
+		case p.StartupConfigPartial:
+			done = append(done, "startup config import interrupted, perhaps partly applied (sha256 "+p.StartupConfig+")")
+		case p.StartupConfig != "":
+			done = append(done, "startup config import started, outcome pending (sha256 "+p.StartupConfig+")")
 		}
 		if len(done) == 0 {
 			done = append(done, "nothing done yet")

@@ -3,6 +3,7 @@
 package config
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -13,22 +14,25 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/philsphicas/ogvm/internal/fsutil"
 )
 
 // The environment variables ogvm reads.
 const (
-	EnvDir          = "OGVM_DIR"
-	EnvConsoles     = "OGVM_CONSOLES"
-	EnvAssets       = "OGVM_ASSETS"
-	EnvModel        = "OGVM_MODEL"
-	EnvFirmware     = "OGVM_FIRMWARE"
-	EnvRootPassword = "OGVM_ROOT_PASSWORD"
-	EnvHostname     = "OGVM_HOSTNAME"
-	EnvCPUs         = "OGVM_CPUS"
-	EnvMemory       = "OGVM_MEMORY"
+	EnvDir           = "OGVM_DIR"
+	EnvConsoles      = "OGVM_CONSOLES"
+	EnvAssets        = "OGVM_ASSETS"
+	EnvModel         = "OGVM_MODEL"
+	EnvFirmware      = "OGVM_FIRMWARE"
+	EnvRootPassword  = "OGVM_ROOT_PASSWORD"
+	EnvHostname      = "OGVM_HOSTNAME"
+	EnvCPUs          = "OGVM_CPUS"
+	EnvMemory        = "OGVM_MEMORY"
+	EnvStartupConfig = "OGVM_STARTUP_CONFIG"
 )
 
-var known = []string{EnvDir, EnvConsoles, EnvAssets, EnvModel, EnvFirmware, EnvRootPassword, EnvHostname, EnvCPUs, EnvMemory}
+var known = []string{EnvDir, EnvConsoles, EnvAssets, EnvModel, EnvFirmware, EnvRootPassword, EnvHostname, EnvCPUs, EnvMemory, EnvStartupConfig}
 
 // renamed are variables of ogvm's prototypes, with what to use instead.
 var renamed = map[string]string{
@@ -67,6 +71,9 @@ type Settings struct {
 	// CPUs and MemoryMiB are OGVM_CPUS and OGVM_MEMORY, or 0 for the
 	// model's spec.
 	CPUs, MemoryMiB int
+	// StartupConfig is OGVM_STARTUP_CONFIG: a startup config, if it has a
+	// line break, else the path of one; empty for none.
+	StartupConfig string
 	// Ports are the per-port settings, OGVM_NETn_*, by port number n.
 	Ports map[int]Port
 	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
@@ -105,6 +112,7 @@ func Parse(env map[string]string, inContainer bool) (Settings, []string, error) 
 		s.OptOut, s.RootPassword = password == "", password
 	}
 	s.Hostname = env[EnvHostname]
+	s.StartupConfig = env[EnvStartupConfig]
 	var err error
 	if s.CPUs, err = positive(env, EnvCPUs); err != nil {
 		return s, warnings, err
@@ -151,6 +159,65 @@ func validPassword(password string) error {
 		return fmt.Errorf("%s is not valid UTF-8", EnvRootPassword)
 	case strings.ContainsFunc(password, unicode.IsControl):
 		return fmt.Errorf("%s contains a control character, which cannot be typed at a password prompt", EnvRootPassword)
+	}
+	return nil
+}
+
+// LoadStartupConfig returns the startup config that OGVM_STARTUP_CONFIG
+// gives, of at most limit bytes: the value itself if it has a line break
+// (as a YAML block in a containerlab topology has), else the file it names.
+// It returns nil if OGVM_STARTUP_CONFIG is unset or empty.
+func (s Settings) LoadStartupConfig(limit int) ([]byte, error) {
+	var config []byte
+	switch {
+	case s.StartupConfig == "":
+		return nil, nil
+	case strings.ContainsAny(s.StartupConfig, "\r\n"):
+		if len(s.StartupConfig) > limit {
+			return nil, fmt.Errorf("%s is %d bytes, more than %d", EnvStartupConfig, len(s.StartupConfig), limit)
+		}
+		config = []byte(s.StartupConfig)
+	default:
+		path, err := filepath.EvalSymlinks(s.StartupConfig)
+		if err == nil {
+			config, err = fsutil.ReadRegular(path, int64(limit))
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%s (a path, since it has no line break): %w", EnvStartupConfig, err)
+		}
+	}
+	switch {
+	case !utf8.Valid(config) || bytes.IndexByte(config, 0) >= 0:
+		return nil, fmt.Errorf("%s is not text: it has a NUL or invalid UTF-8", EnvStartupConfig)
+	case len(bytes.TrimSpace(config)) == 0:
+		return nil, fmt.Errorf("%s is blank", EnvStartupConfig)
+	}
+	return config, nil
+}
+
+// startupConfigHeader is a line of an export's header, VERSION="..." or
+// SKU="...".
+var startupConfigHeader = regexp.MustCompile(`^(VERSION|SKU)="([^"]*)"$`)
+
+// CheckStartupConfig checks that the header of a startup config, which
+// ogcli export writes, names the firmware version and the SKU (the model)
+// of the guest: ogcli import refuses it otherwise. An empty version is not
+// checked.
+func CheckStartupConfig(config []byte, model, version string) error {
+	for _, line := range strings.Split(string(config), "\n") {
+		m := startupConfigHeader.FindStringSubmatch(strings.TrimSpace(line))
+		switch {
+		case strings.HasPrefix(strings.TrimSpace(line), "ogcli "):
+			// The header comes first.
+			return nil
+		case m == nil:
+		case m[1] == "VERSION" && version != "" && m[2] != version:
+			return fmt.Errorf("%s is for firmware %s (its VERSION line), but this VM runs %s; ogcli import would refuse it: "+
+				"export it from %s, or remove that line to import it anyway", EnvStartupConfig, m[2], version, version)
+		case m[1] == "SKU" && m[2] != model:
+			return fmt.Errorf("%s is for a %s (its SKU line), but this VM is a %s; ogcli import would refuse it: "+
+				"export it from a %s, or remove that line to import it anyway", EnvStartupConfig, m[2], model, model)
+		}
 	}
 	return nil
 }

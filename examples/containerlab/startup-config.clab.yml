@@ -1,0 +1,49 @@
+# An Opengear configured on its first boot by a startup config, and a Linux
+# node on its net1 to reach it:
+#
+#   og1 net1 (10.1.1.2/24, from the startup config) <-> host1 eth1 (10.1.1.1/24)
+#
+# Before the first deploy, next to this file:
+#   - firmware.raucb: the OM22xx firmware bundle og1 is created from (not
+#     included); startup-config.cfg's VERSION line must name its version;
+#   - the bind source, which containerlab checks exists:
+#       mkdir -p clab-startup-config/og1/data
+#
+# First boot sets root's password to Opengear1 (OGVM_ROOT_PASSWORD), the
+# hostname, then applies startup-config.cfg, which changes root's password
+# to LabRoot-2026, adds the user operator (Operator-2026), gives net1 a static
+# address and turns LLDP on. Once og1 has logged "provisioning complete"
+# (docker logs -f clab-startup-config-og1):
+#
+#   docker exec -it clab-startup-config-host1 ssh root@10.1.1.2
+#
+# The startup config is applied once: later changes to it are ignored. See
+# the README's "Startup config" section.
+name: startup-config
+topology:
+  nodes:
+    og1:
+      kind: linux
+      image: ogvm:dev
+      # kind linux restarts a stopped container by default, which would boot
+      # an Opengear that was powered off.
+      restart-policy: "no"
+      devices: [/dev/kvm, /dev/net/tun]
+      cap-add: [NET_ADMIN]
+      env:
+        OGVM_MODEL: OM2248-10G
+        OGVM_FIRMWARE: /firmware.raucb
+        OGVM_MEMORY: "4096"
+        OGVM_STARTUP_CONFIG: /startup-config.cfg
+      binds:
+        - __clabNodeDir__/data:/data
+        - firmware.raucb:/firmware.raucb:ro
+        - startup-config.cfg:/startup-config.cfg:ro
+    host1:
+      kind: linux
+      image: debian:13-slim
+      exec:
+        - sh -c "apt-get update -qq && apt-get install -y -qq iproute2 openssh-client >/dev/null"
+        - ip addr add 10.1.1.1/24 dev eth1
+  links:
+    - endpoints: ["og1:net1", "host1:eth1"]

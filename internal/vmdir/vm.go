@@ -21,18 +21,20 @@ import (
 
 // Schema is the version of vm.json this ogvm writes. It also reads
 // LegacySchema, which has no resources: an ogvm that predates them must
-// not run a VM whose hardware it would not keep; and ResourcesSchema,
-// which has no static addresses: an ogvm that predates them must not take
-// over a first boot that is giving them.
+// not run a VM whose hardware it would not keep; ResourcesSchema, which
+// has no static addresses: an ogvm that predates them must not take over a
+// first boot that is giving them; and AddressesSchema, which has no
+// startup config: likewise.
 const (
-	Schema          = 3
+	Schema          = 4
+	AddressesSchema = 3
 	ResourcesSchema = 2
 	LegacySchema    = 1
 )
 
 // readable reports whether this ogvm reads vm.json's schema.
 func readable(schema int) bool {
-	return schema == Schema || schema == ResourcesSchema || schema == LegacySchema
+	return schema >= LegacySchema && schema <= Schema
 }
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
@@ -106,6 +108,14 @@ type Provisioning struct {
 	AddressesDone bool `json:"addresses_done,omitempty"`
 	// Hostname is the hostname the hostname step set.
 	Hostname string `json:"hostname,omitempty"`
+	// StartupConfig is the SHA256 of the startup config whose import
+	// started, recorded as it starts.
+	StartupConfig string `json:"startup_config,omitempty"`
+	// StartupConfigApplied: its import succeeded.
+	StartupConfigApplied bool `json:"startup_config_applied,omitempty"`
+	// StartupConfigPartial: its import was interrupted and could not be
+	// applied again, so the guest may hold only part of it.
+	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
 	// Complete: every step is done and the console was logged out.
 	Complete bool `json:"complete,omitempty"`
 }
@@ -254,6 +264,11 @@ func (vm *VM) validate() error {
 	}
 	if err := checkAddresses(vm.Provisioning.Addresses, m); err != nil {
 		return fmt.Errorf("provisioning addresses: %w", err)
+	}
+	if p := vm.Provisioning; p.StartupConfig != "" && (!sha256Pattern.MatchString(p.StartupConfig) || p.OptedOut || vm.Schema < Schema) ||
+		p.StartupConfig == "" && (p.StartupConfigApplied || p.StartupConfigPartial) || p.StartupConfigApplied && p.StartupConfigPartial ||
+		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial {
+		return errors.New("invalid startup config progress")
 	}
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
