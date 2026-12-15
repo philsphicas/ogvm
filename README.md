@@ -178,9 +178,11 @@ The image is based on Azure Linux 3.0, with ogvm built by Microsoft Go; both are
 digest, and the `GO_IMAGE` and `BASE_IMAGE` build arguments of
 [`container/Dockerfile`](container/Dockerfile) replace them.
 
-The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu))
-and the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) in
-`/usr/share/ogvm`, a read-only asset store that ogvm checks against the SHA256s pinned in
+The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu)),
+the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) and the
+CM8100 ogvm kernels (from [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)), one
+for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only asset store
+that ogvm checks against the SHA256s pinned in
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
 using the assets it was created with.
 
@@ -260,5 +262,5 @@ firmware are not part of this repository.
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS and Azure Linux
-packages under their own licenses.
+MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS, Linux kernels
+and Azure Linux packages under their own licenses.

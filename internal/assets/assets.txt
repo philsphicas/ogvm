@@ -11,3 +11,11 @@ qemu 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/downlo
 #   The OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
 #   bios/SHA256.bin.
 bios seabios-vpd-v0.1.0 https://github.com/philsphicas/seabios-vpd/releases/download/v0.1.0/bios-vpd.bin c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f
+#
+# kernel RELEASE URL SHA256
+#   A CM8100 ogvm kernel (github.com/philsphicas/ogvm-kernels): upstream
+#   Linux at the firmware kernel's release RELEASE, installed as
+#   kernels/SHA256.zImage. A VM pins the kernel it first boots for each
+#   release; new pins take the last line for the release.
+kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.6.84-og.zImage 478e78d4ecc3d7aa2b8b876ea503aaa7aacb273fd963cfb86ca6defa468ad2ef
+kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.18.33-og.zImage 07697c9c6f68d0b8afd067dc654f7514b85ee5f160c5ddb248999ad07a9ebbc9

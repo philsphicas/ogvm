@@ -1,6 +1,7 @@
-// Package assets finds and checks ogvm's read-only assets: its QEMU build
-// and the OM2200 BIOS. They are installed in an asset store, which ogvm
-// never writes, and are pinned by SHA256 in assets.txt.
+// Package assets finds and checks ogvm's read-only assets: its QEMU build,
+// the OM2200 BIOS and the CM8100 ogvm kernels. They are installed in an
+// asset store, which ogvm never writes, and are pinned by SHA256 in
+// assets.txt.
 package assets
 
 import (
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -40,16 +42,27 @@ type BIOS struct {
 	Name, URL, SHA256 string
 }
 
-// Pins are the assets this ogvm knows; new VMs use the last of each kind.
+// Kernel is a pinned CM8100 ogvm kernel: upstream Linux at the version of
+// the firmware's own kernel, Release, which boots the firmware's initramfs
+// and root file system on QEMU's virt machine.
+type Kernel struct {
+	Release, URL, SHA256 string
+}
+
+// Pins are the assets this ogvm knows; new VMs use the last of each kind,
+// and of the kernels, the last for each release.
 type Pins struct {
-	QEMU []QEMUBuild
-	BIOS []BIOS
+	QEMU    []QEMUBuild
+	BIOS    []BIOS
+	Kernels []Kernel
 }
 
 var (
-	buildPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
-	namePattern   = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
-	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// ReleasePattern matches a CM8100 kernel release.
+	ReleasePattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-og$`)
+	buildPattern   = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
+	namePattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+	sha256Pattern  = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 // Pinned returns the assets pinned in this ogvm.
@@ -83,12 +96,18 @@ func parsePins(text string) (Pins, error) {
 				return p, bad
 			}
 			p.BIOS = append(p.BIOS, b)
+		case fields[0] == "kernel" && len(fields) == 4:
+			k := Kernel{Release: fields[1], URL: fields[2], SHA256: fields[3]}
+			if !ReleasePattern.MatchString(k.Release) || !strings.HasPrefix(k.URL, "https://") || !sha256Pattern.MatchString(k.SHA256) {
+				return p, bad
+			}
+			p.Kernels = append(p.Kernels, k)
 		default:
 			return p, bad
 		}
 	}
-	if len(p.QEMU) == 0 || len(p.BIOS) == 0 {
-		return p, errors.New("assets.txt must pin a QEMU build and a BIOS")
+	if len(p.QEMU) == 0 || len(p.BIOS) == 0 || len(p.Kernels) == 0 {
+		return p, errors.New("assets.txt must pin a QEMU build, a BIOS and a kernel")
 	}
 	return p, nil
 }
@@ -99,8 +118,30 @@ func (p Pins) CurrentQEMU() QEMUBuild { return p.QEMU[len(p.QEMU)-1] }
 // CurrentBIOS is the BIOS new VMs use.
 func (p Pins) CurrentBIOS() BIOS { return p.BIOS[len(p.BIOS)-1] }
 
-// Store is an asset store: a directory holding qemu/BUILD/ and
-// bios/SHA256.bin.
+// CurrentKernel is the ogvm kernel a VM first booting a firmware kernel
+// of release uses.
+func (p Pins) CurrentKernel(release string) (Kernel, bool) {
+	for i := len(p.Kernels) - 1; i >= 0; i-- {
+		if p.Kernels[i].Release == release {
+			return p.Kernels[i], true
+		}
+	}
+	return Kernel{}, false
+}
+
+// KernelReleases lists the releases that have an ogvm kernel.
+func (p Pins) KernelReleases() []string {
+	var releases []string
+	for _, k := range p.Kernels {
+		if !slices.Contains(releases, k.Release) {
+			releases = append(releases, k.Release)
+		}
+	}
+	return releases
+}
+
+// Store is an asset store: a directory holding qemu/BUILD/,
+// bios/SHA256.bin and kernels/SHA256.zImage.
 type Store struct {
 	Dir string
 }
@@ -269,6 +310,33 @@ func (s Store) BIOS(sum string) (string, error) {
 	got, _, err := fsutil.HashRegular(path, maxBIOS)
 	if err != nil {
 		return "", fmt.Errorf("the asset store %s does not have the BIOS %s: %w", s.Dir, sum, err)
+	}
+	if got != sum {
+		return "", fmt.Errorf("%s does not match its SHA256", path)
+	}
+	return path, nil
+}
+
+// maxKernel bounds an ogvm kernel.
+const maxKernel = 64 << 20
+
+// Kernel returns the path of the store's ogvm kernel with SHA256 sum, after
+// checking it.
+func (s Store) Kernel(sum string) (string, error) {
+	if !sha256Pattern.MatchString(sum) {
+		return "", fmt.Errorf("invalid kernel SHA256 %q", sum)
+	}
+	rel := filepath.Join("kernels", sum+".zImage")
+	missing := func(err error) error {
+		return fmt.Errorf("the asset store %s does not have the ogvm kernel %s: %w", s.Dir, sum, err)
+	}
+	if err := noSymlinks(s.Dir, rel); err != nil {
+		return "", missing(err)
+	}
+	path := filepath.Join(s.Dir, rel)
+	got, _, err := fsutil.HashRegular(path, maxKernel)
+	if err != nil {
+		return "", missing(err)
 	}
 	if got != sum {
 		return "", fmt.Errorf("%s does not match its SHA256", path)
