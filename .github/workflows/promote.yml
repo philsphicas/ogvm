@@ -16,6 +16,11 @@ on:
 permissions:
   contents: read
 
+# Explicitly bash: -e and pipefail.
+defaults:
+  run:
+    shell: bash
+
 concurrency:
   group: promote
 
@@ -49,9 +54,11 @@ jobs:
             echo "::error::$image:$version is not $DIGEST"
             exit 1
           fi
-          # Its release must exist before any tag moves.
-          if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null; then
-            echo "::error::there is no release v$version to promote"
+          # Its release must be published, not a draft, before any tag
+          # moves.
+          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .draft)
+          if [ "$draft" != false ]; then
+            echo "::error::release v$version is not published"
             exit 1
           fi
           minor=${version%.*}
