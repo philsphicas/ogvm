@@ -429,6 +429,18 @@ identity:
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
 ```
 
+## Releases
+
+A release tag, `vX.Y.Z`, publishes a candidate: the image `ghcr.io/philsphicas/ogvm:X.Y.Z`,
+also tagged `candidate`, and a GitHub release, marked as a pre-release, with the image's
+`ogvm` binary (x86-64 Linux with glibc and OpenSSL 3) and links to the source of the
+image's assets. The image is built for x86-64 only, as its assets are.
+
+Once a candidate has passed the firmware tests, the Promote workflow, run by hand with the
+candidate's image digest, moves `latest` and `X.Y` to that image and makes its release the
+latest. Only a digest that a release tag published can be promoted; pre-release tags
+(`vX.Y.Z-PRE`) never are. Pin images by digest.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS, Linux kernels
