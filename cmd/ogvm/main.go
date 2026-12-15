@@ -338,7 +338,8 @@ func show(out io.Writer, dir string) error {
 		if version == "" {
 			version = "unknown"
 		}
-		row("Other slot", "%s, firmware %s; it %s", o.Name, version, o.State)
+		// As the boot found it: the firmware may have changed it since.
+		row("Other slot", "%s, firmware %s; as boot %d found it, it %s", o.Name, version, status.Boots, o.State)
 	}
 	if status.Provisioning != "" {
 		row("This run", "provisioning %s", status.Provisioning)

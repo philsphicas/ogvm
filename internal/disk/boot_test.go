@@ -96,8 +96,8 @@ func TestBootNote(t *testing.T) {
 		slot  string
 		note  string
 	}{
-		{"a new VM", initialEnvironment(), SlotNew, "platypus_0", "on trial: not marked booted since it was installed"},
-		{"the first boot of an installed slot", installed, SlotNew, "platypus_1", "on trial: not marked booted since it was installed"},
+		{"a new VM", initialEnvironment(), SlotNew, "platypus_0", "a trial: the slot had not been marked booted since it was installed"},
+		{"the first boot of an installed slot", installed, SlotNew, "platypus_1", "a trial: the slot had not been marked booted since it was installed"},
 		{"an installed slot that booted", with("platypus_1_BOOTED", "1"), SlotBooted, "platypus_1", ""},
 		{"a failed trial", with("platypus_1_TRY", "1"), SlotFailed, "platypus_0",
 			"falling back: platypus_1 (firmware 2.0), first in the boot order, did not finish its last boot"},

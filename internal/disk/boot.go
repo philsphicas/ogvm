@@ -173,7 +173,7 @@ func bootNote(env map[string]string, slot string, slots map[string]Slot) string 
 		return fmt.Sprintf("falling back: %s, first in the boot order, %s", first, first.State.Describe())
 	}
 	if slots[slot].State == SlotNew {
-		return "on trial: not marked booted since it was installed"
+		return "a trial: the slot had not been marked booted since it was installed"
 	}
 	return ""
 }
