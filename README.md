@@ -183,8 +183,13 @@ link has no carrier. Port numbers are checked against the model.
 | OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
 | CM8116-10G, CM8132-10G, CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
-Linked ports get carrier only once first-boot provisioning is done, so the factory static
-address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
+Linked ports get carrier as the guest starts. The one exception: when `OGVM_NETn_ADDR`
+replaces the factory static address (192.168.0.1/24 on `net3`, or `net1` on models without
+`net3`), that port gets carrier only once first-boot provisioning is done, so the factory
+address never appears on its link. The firmware accepts configuration on a port without
+carrier and applies its addresses once carrier comes up. A port with carrier during
+provisioning may drop its connection for a few seconds as the firmware reloads its
+network configuration after the address and hostname steps.
 
 ### Static addresses
 
@@ -209,9 +214,9 @@ provisioning, after the password change and before the hostname:
         OGVM_NET3_GATEWAY: 10.0.1.1
 ```
 
-Without `OGVM_NETn_ADDR`, the factory configuration is left as it is. Since links get
-carrier only after provisioning, the factory's 192.168.0.1 appears on a link only if no
-address replaces it.
+Without `OGVM_NETn_ADDR`, the factory configuration is left as it is: without one on the
+factory-static port, that port gets carrier as the guest starts, and 192.168.0.1 appears
+on its link.
 
 ### Links in the container
 
