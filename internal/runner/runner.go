@@ -1325,29 +1325,24 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		mu.Lock()
 		defer mu.Unlock()
 		next := *m.vm
-		next.Provisioning.PendingRootPassword = progress.PendingRootPassword
-		next.Provisioning.RootPassword = progress.RootPassword
-		next.Provisioning.Hostname = progress.Hostname
-		next.Provisioning.AddressesDone = progress.AddressesDone
-		next.Provisioning.Addresses = nil
-		for _, a := range progress.Addresses {
-			v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Applied: a.Applied}
-			if a.Gateway.IsValid() {
-				v.Gateway = a.Gateway.String()
-			}
-			next.Provisioning.Addresses = append(next.Provisioning.Addresses, v)
-		}
-		next.Provisioning.Complete = progress.Complete
-		if progress.Complete {
-			// The password is needed only to resume provisioning.
-			next.Provisioning.RootPassword, next.Provisioning.PendingRootPassword = "", ""
-		}
+		next.Provisioning = recorded(next.Provisioning, progress)
 		if err := next.Save(r.dir); err != nil {
 			return err
 		}
 		*m.vm = next
 		return nil
 	}
+	progress := progressOf(p)
+	results := make(chan provisioning, 1)
+	go func() {
+		err := provision.Run(session, m.plan, progress, provision.DefaultTimeouts, record, r.logf)
+		results <- provisioning{err: err, session: session}
+	}()
+	return results
+}
+
+// progressOf is provisioning's progress, as vm.json records it.
+func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
 		AddressesDone: p.AddressesDone}
 	for _, a := range p.Addresses {
@@ -1355,12 +1350,29 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		prefix, gateway, _ := a.Parse()
 		progress.Addresses = append(progress.Addresses, provision.Address{Port: a.Port, Prefix: prefix, Gateway: gateway, Applied: a.Applied})
 	}
-	results := make(chan provisioning, 1)
-	go func() {
-		err := provision.Run(session, m.plan, progress, provision.DefaultTimeouts, record, r.logf)
-		results <- provisioning{err: err, session: session}
-	}()
-	return results
+	return progress
+}
+
+// recorded is p updated with progress, for vm.json.
+func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provisioning {
+	p.PendingRootPassword = progress.PendingRootPassword
+	p.RootPassword = progress.RootPassword
+	p.Hostname = progress.Hostname
+	p.AddressesDone = progress.AddressesDone
+	p.Addresses = nil
+	for _, a := range progress.Addresses {
+		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Applied: a.Applied}
+		if a.Gateway.IsValid() {
+			v.Gateway = a.Gateway.String()
+		}
+		p.Addresses = append(p.Addresses, v)
+	}
+	p.Complete = progress.Complete
+	if progress.Complete {
+		// The password is needed only to resume provisioning.
+		p.RootPassword, p.PendingRootPassword = "", ""
+	}
+	return p
 }
 
 // finishProvisioning reports a provisioning attempt and returns the console

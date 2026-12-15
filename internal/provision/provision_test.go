@@ -750,7 +750,19 @@ func (g *fakeGuest) static(port string) []map[string]string {
 	return conns
 }
 
+// needPipeline skips a test whose fake guest runs the guest's shell
+// pipelines, without bash or awk.
+func needPipeline(t *testing.T) {
+	t.Helper()
+	for _, tool := range []string{"bash", "awk"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("the fake guest needs %s: %v", tool, err)
+		}
+	}
+}
+
 func TestAddresses(t *testing.T) {
+	needPipeline(t)
 	g := newGuest(FactoryPassword, true)
 	got, records, err := runGuest(t, g, addressPlan, Progress{})
 	if err != nil {
@@ -784,6 +796,7 @@ func TestAddresses(t *testing.T) {
 }
 
 func TestAddressesResume(t *testing.T) {
+	needPipeline(t)
 	// The step was interrupted after net1's connection was created but
 	// before that was recorded: it is not created again.
 	g := newGuest("Opengear1", false)
@@ -813,6 +826,7 @@ func TestAddressesResume(t *testing.T) {
 }
 
 func TestAddressFailures(t *testing.T) {
+	needPipeline(t)
 	for name, setup := range map[string]func(*fakeGuest){
 		"not read back": func(g *fakeGuest) { g.connsIgnored = true },
 		"create fails":  func(g *fakeGuest) { g.createFails = true },
@@ -831,6 +845,7 @@ func TestAddressFailures(t *testing.T) {
 }
 
 func TestAddressesNeedTheWholeList(t *testing.T) {
+	needPipeline(t)
 	g := newGuest("Opengear1", false)
 	g.listFails = true
 	_, _, err := runGuest(t, g, addressPlan, Progress{RootPassword: "Opengear1"})

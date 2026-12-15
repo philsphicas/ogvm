@@ -265,3 +265,57 @@ func TestIgnoredAddressingNotes(t *testing.T) {
 		}
 	}
 }
+
+func TestPlanAddresses(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	recordedAddr := []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}}
+	for name, tc := range map[string]struct {
+		env      map[string]string
+		progress vmdir.Provisioning
+		want     string // the planned addresses, or the error
+	}{
+		"pending, from the environment": {map[string]string{"OGVM_NET1_ADDR": "172.16.0.5/24", "OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1"},
+			vmdir.Provisioning{RootPassword: "Opengear1"}, "[net1 172.16.0.5/24 net3 10.0.1.2/30 via 10.0.1.1]"},
+		"pending, invalid": {map[string]string{"OGVM_NET3_GATEWAY": "10.0.1.1"},
+			vmdir.Provisioning{RootPassword: "Opengear1"}, "error: OGVM_NET3_GATEWAY=10.0.1.1 needs OGVM_NET3_ADDR"},
+		"recorded: a changed request is ignored": {map[string]string{"OGVM_NET1_ADDR": "bad"},
+			vmdir.Provisioning{RootPassword: "Opengear1", Addresses: recordedAddr}, "[]"},
+		"done": {map[string]string{"OGVM_NET1_ADDR": "172.16.0.5/24"},
+			vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true}, "[]"},
+	} {
+		r, _ := testRunner(t, tc.env)
+		mach := &machine{model: m, vm: &vmdir.VM{Provisioning: tc.progress}}
+		got := ""
+		if err := r.planProvisioning(mach); err != nil {
+			got = "error: " + err.Error()
+		} else {
+			got = fmt.Sprint(mach.plan.Addresses)
+			if mach.plan.FactoryStatic != "net3" {
+				t.Errorf("%s: factory-static port %q", name, mach.plan.FactoryStatic)
+			}
+		}
+		if !strings.HasPrefix(got, tc.want) {
+			t.Errorf("%s: got %s, want %s", name, got, tc.want)
+		}
+	}
+}
+
+func TestProgressRecords(t *testing.T) {
+	p := vmdir.Provisioning{RootPassword: "Opengear1", Addresses: []vmdir.Address{
+		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}, {Port: "net1", Address: "172.16.0.5/24"}}}
+	progress := progressOf(p)
+	if len(progress.Addresses) != 2 || !progress.Addresses[0].Applied || progress.Addresses[0].Gateway.String() != "10.0.1.1" ||
+		progress.Addresses[1].Applied || progress.Addresses[1].Gateway.IsValid() || progress.AddressesDone {
+		t.Fatalf("%+v", progress)
+	}
+	progress.Addresses[1].Applied, progress.AddressesDone = true, true
+	if got := recorded(p, progress); !got.AddressesDone || !got.Addresses[1].Applied || got.Addresses[1].Gateway != "" ||
+		got.Addresses[0] != p.Addresses[0] || got.RootPassword != "Opengear1" {
+		t.Fatalf("%+v", got)
+	}
+	// Once complete, only the password goes.
+	progress.Complete = true
+	if got := recorded(p, progress); !got.Complete || got.RootPassword != "" || len(got.Addresses) != 2 {
+		t.Fatalf("%+v", got)
+	}
+}
