@@ -265,19 +265,19 @@ In containerlab, with the node as in [In containerlab](#in-containerlab):
 
 `OGVM_NETn_LINK=nat` links port `netn` to QEMU's user-mode NAT instead, as natively (see
 [Links natively](#links-natively)), and forwards the container's TCP ports 22 and 443, on
-all of its addresses, to the guest's SSH and HTTPS. The guest gets its address in the port's
+all of its IPv4 addresses, to the guest's SSH and HTTPS. The guest gets its address in the port's
 NAT subnet by DHCP, which the factory configuration runs on every port, and the forwards
 lead to that address (the subnet's `.15`): changing that port's addressing in the guest can
 break them. It needs neither `NET_ADMIN` nor `/dev/net/tun`. At most one port has `nat`,
 and the container's interface `netn`, if any, is then left alone, with a warning.
 
 The container's `eth0` is still never bridged to the VM: QEMU makes the guest's
-connections from its own sockets, so the guest reaches whatever the container can reach,
-and the forwards are reachable by whatever can reach the container. So publish them on the
+connections from its own sockets, so the guest reaches whatever the container can reach
+over IPv4, and the forwards are reachable by whatever can reach the container. So publish them on the
 host's loopback (`-p 127.0.0.1:2222:22 -p 127.0.0.1:8443:443`, as in the
 [quick start](#quick-start-container)); other containers on the same Docker network reach
 them at the container's address. In containerlab, `nat` makes SSH and HTTPS reachable at
-the node's management address. `--network host` isn't supported: it would put the forwards
+the node's IPv4 management address. `--network host` isn't supported: it would put the forwards
 on the host's own ports 22 and 443.
 
 QEMU, running as UID 1000, listens on ports 22 and 443, which Docker allows by setting
