@@ -775,8 +775,7 @@ func (r *runner) planProvisioning(m *machine) error {
 	if p.Complete {
 		return nil
 	}
-	// Opting out is possible only before a password change has started.
-	if r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == "" {
+	if r.optingOut(p) {
 		r.logf("first boot: %s is empty: provisioning nothing", config.EnvRootPassword)
 		if r.settings.AddressingSet() {
 			r.logf("note: %s", ignoredWithOptOut)
@@ -784,17 +783,35 @@ func (r *runner) planProvisioning(m *machine) error {
 		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		return m.vm.Save(r.dir)
 	}
-	// Only the steps still to do need their settings.
-	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: m.model.FactoryStatic}
 	// Once the addresses are recorded, or given, a changed request is not
 	// used.
 	if (p.AddressesDone || p.Addresses != nil) && r.settings.AddressingSet() &&
 		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
 		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gives %s", orNone(addressesText(p.Addresses)))
 	}
+	plan, err := r.provisioningPlan(p, m.model)
+	if err != nil {
+		return err
+	}
+	m.plan = plan
+	return nil
+}
+
+// optingOut reports whether provisioning p is to be opted out of: that is
+// possible only before a password change has started.
+func (r *runner) optingOut(p vmdir.Provisioning) bool {
+	return r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == ""
+}
+
+// provisioningPlan returns what pending first-boot provisioning p, not
+// opted out of, sets on a guest of model mod, from its records and the
+// settings, which it checks.
+func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provision.Plan, error) {
+	// Only the steps still to do need their settings.
+	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: mod.FactoryStatic}
 	if !p.AddressesDone && p.Addresses == nil {
 		if err := r.settings.CheckAddressing(); err != nil {
-			return err
+			return provision.Plan{}, err
 		}
 		for _, a := range r.settings.Addressing() {
 			plan.Addresses = append(plan.Addresses, provision.Address{Port: a.Port, Prefix: a.Prefix, Gateway: a.Gateway})
@@ -804,7 +821,7 @@ func (r *runner) planProvisioning(m *machine) error {
 		check := r.settings
 		check.Hostname = ""
 		if err := check.CheckProvisioning(); err != nil {
-			return err
+			return provision.Plan{}, err
 		}
 		plan.RootPassword = r.settings.RootPassword
 		if r.settings.OptOut {
@@ -815,15 +832,14 @@ func (r *runner) planProvisioning(m *machine) error {
 	if plan.Hostname == "" {
 		hostname, err := r.settings.GuestHostname(r.node)
 		if err != nil {
-			return err
+			return provision.Plan{}, err
 		}
 		if !config.ValidHostname(hostname) {
-			return fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
+			return provision.Plan{}, fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
 		}
 		plan.Hostname = hostname
 	}
-	m.plan = plan
-	return nil
+	return plan, nil
 }
 
 // lastRun returns, for a VM created by an ogvm that did not record its

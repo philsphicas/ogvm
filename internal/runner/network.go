@@ -103,9 +103,13 @@ func (r *runner) hello() {
 		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
-	if err != nil || r.settings.CheckPorts(m) != nil ||
-		(r.addressingUsed(provisioning) && r.settings.CheckAddressing() != nil) {
+	if err != nil || r.settings.CheckPorts(m) != nil {
 		return
+	}
+	if !provisioning.Complete && !r.optingOut(provisioning) {
+		if _, err := r.provisioningPlan(provisioning, m); err != nil {
+			return
+		}
 	}
 	names := make([]string, len(m.Ports))
 	for i, p := range m.Ports {
@@ -118,16 +122,6 @@ func (r *runner) hello() {
 	if err := netwire.Hello(r.links, names, err == nil); err != nil {
 		r.logf("warning: telling the supervisor the VM's ports: %v", err)
 	}
-}
-
-// addressingUsed reports whether OGVM_NETn_ADDR and _GATEWAY are used, as
-// planProvisioning does: while first-boot provisioning, not opted out of,
-// has no addresses recorded.
-func (r *runner) addressingUsed(p vmdir.Provisioning) bool {
-	if p.Complete || p.AddressesDone || p.Addresses != nil {
-		return false
-	}
-	return !r.settings.OptOut || p.RootPassword != "" || p.PendingRootPassword != ""
 }
 
 // privileges are what a container needs for its links to be wired.
