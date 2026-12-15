@@ -206,13 +206,17 @@ func own(dir string, vmDir bool, mode os.FileMode) error {
 		// Inspect the directory that is open, not whatever the path
 		// names by now. Only an empty one (lost+found aside) is taken
 		// over: anything in it would stay its old owner's.
-		entries, err := os.ReadDir(fmt.Sprintf("/proc/self/fd/%d", fd))
+		open := fmt.Sprintf("/proc/self/fd/%d", fd)
+		entries, err := os.ReadDir(open)
 		if err != nil {
 			return err
 		}
 		for _, e := range entries {
 			if e.Name() == "lost+found" && e.IsDir() {
-				continue
+				// Only an empty one: recovered files are someone's.
+				if found, err := os.ReadDir(filepath.Join(open, e.Name())); err == nil && len(found) == 0 {
+					continue
+				}
 			}
 			if stat.Uid != RunnerUID {
 				return fmt.Errorf("%s belongs to UID %d, but ogvm runs as UID %d: give it and its contents to %d:%d, or use an empty directory",

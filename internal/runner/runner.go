@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -32,6 +33,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
+	"golang.org/x/sys/unix"
 )
 
 // Options configure a run.
@@ -169,7 +171,11 @@ func onlyCancellation(err error) bool {
 		}
 		return true
 	}
-	return errors.Is(err, context.Canceled)
+	// Look through wrappers too: one may hold a join.
+	if inner := errors.Unwrap(err); inner != nil {
+		return onlyCancellation(inner)
+	}
+	return err == context.Canceled
 }
 
 // unrelated is the error for a directory that is not ogvm's.
@@ -365,14 +371,8 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := os.MkdirAll(m.rundir, 0o700); err != nil {
 		return err
 	}
-	if consoles == filepath.Join(r.dir, vmdir.ConsolesDir) {
-		// ogvm's own console directory is created reachable by others,
-		// whatever the umask; an existing one keeps its mode.
-		if err := os.Mkdir(consoles, 0o755); err == nil {
-			if err := os.Chmod(consoles, 0o755); err != nil {
-				return err
-			}
-		} else if !errors.Is(err, os.ErrExist) {
+	if inside(r.dir, consoles) {
+		if err := makeReachable(r.dir, consoles); err != nil {
 			return err
 		}
 	} else if err := os.MkdirAll(consoles, 0o755); err != nil {
@@ -902,18 +902,64 @@ func openQMP(ctx context.Context, path, name string) (*qemu.QMP, error) {
 	}
 }
 
+// makeReachable creates the directories from dir down to path, which is
+// inside it, each new one at mode 0755 whatever the umask; existing ones
+// keep their mode. It works down from dir by descriptor, never following a
+// symlink, so a directory swapped for one cannot redirect it.
+func makeReachable(dir, path string) error {
+	rel, err := filepath.Rel(dir, path)
+	if err != nil {
+		return err
+	}
+	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if part == "." {
+			continue
+		}
+		dir = filepath.Join(dir, part)
+		err := unix.Mkdirat(fd, part, 0o755)
+		created := err == nil
+		if err != nil && err != unix.EEXIST {
+			return &os.PathError{Op: "mkdir", Path: dir, Err: err}
+		}
+		next, err := unix.Openat(fd, part, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			return &os.PathError{Op: "open", Path: dir, Err: err}
+		}
+		_ = unix.Close(fd)
+		fd = next
+		// An O_PATH descriptor needs no read permission; chmod reaches
+		// its inode through /proc.
+		if created {
+			if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o755); err != nil {
+				return &os.PathError{Op: "chmod", Path: dir, Err: err}
+			}
+		}
+	}
+	return nil
+}
+
+// bootLog matches the name of a boot's log; its first group is the boot's
+// time stamp.
+var bootLog = regexp.MustCompile(`^([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)-(?:qemu\.log|serial\.log(?:\.1)?)$`)
+
 // pruneLogs keeps the logs of the newest keep boots. A boot's logs are
 // named after its start time: STAMP-qemu.log, STAMP-serial.log and
 // STAMP-serial.log.1.
 func pruneLogs(dir string, keep int) {
+	// Only ogvm's own logs are counted and removed.
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
 	}
 	boots := map[string]bool{}
 	for _, e := range entries {
-		if stamp, _, ok := strings.Cut(e.Name(), "-"); ok {
-			boots[stamp] = true
+		if m := bootLog.FindStringSubmatch(e.Name()); m != nil && e.Type().IsRegular() {
+			boots[m[1]] = true
 		}
 	}
 	stamps := make([]string, 0, len(boots))
@@ -929,8 +975,7 @@ func pruneLogs(dir string, keep int) {
 		old[stamp] = true
 	}
 	for _, e := range entries {
-		stamp, _, ok := strings.Cut(e.Name(), "-")
-		if ok && old[stamp] && (strings.HasSuffix(e.Name(), ".log") || strings.HasSuffix(e.Name(), ".log.1")) {
+		if m := bootLog.FindStringSubmatch(e.Name()); m != nil && e.Type().IsRegular() && old[m[1]] {
 			os.Remove(filepath.Join(dir, e.Name()))
 		}
 	}

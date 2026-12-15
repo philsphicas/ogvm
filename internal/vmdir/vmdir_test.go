@@ -36,7 +36,8 @@ func TestInspect(t *testing.T) {
 		unexpected []string
 	}{
 		{"empty", nil, Empty, nil},
-		{"lock and lost+found", []string{LockFile, "lost+found/x"}, Empty, nil},
+		{"lock and an empty lost+found", []string{LockFile, "lost+found/"}, Empty, nil},
+		{"recovered files", []string{LockFile, "lost+found/x"}, Unrelated, []string{"lost+found"}},
 		{"someone else's status.json", []string{StatusFile}, Unrelated, []string{StatusFile}},
 		{"a directory named like the marker", []string{stagingMarker + "/x", "tmp/x"}, Unrelated, []string{stagingMarker, TmpDir}},
 		{"staging", []string{LockFile, stagingMarker, DiskFile, "tpm/x", "logs/x"}, Staging, nil},
@@ -52,6 +53,12 @@ func TestInspect(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			for _, f := range tc.files {
+				if strings.HasSuffix(f, "/") {
+					if err := os.MkdirAll(filepath.Join(dir, f), 0o700); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
 				touch(t, filepath.Join(dir, f))
 			}
 			got, unexpected, err := Inspect(dir)
@@ -323,5 +330,21 @@ func TestLockRefusesAFIFO(t *testing.T) {
 	if f, err := Lock(dir); err == nil {
 		f.Close()
 		t.Fatal("locked a FIFO")
+	}
+}
+
+func TestInspectUnreadableLostAndFound(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads any directory")
+	}
+	// A fresh file system's lost+found is root's: the runner cannot list it.
+	dir := t.TempDir()
+	lost := filepath.Join(dir, "lost+found")
+	if err := os.Mkdir(lost, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(lost, 0o700) }()
+	if got, unexpected, err := Inspect(dir); err != nil || got != Empty {
+		t.Fatalf("got %v %v %v", got, unexpected, err)
 	}
 }
