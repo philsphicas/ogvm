@@ -29,13 +29,15 @@ lint:
 image:
 	docker build -f container/Dockerfile --build-arg VERSION=$(VERSION) -t $(IMAGE) .
 
-# The recipe takes BUNDLE and BASE from its environment, so that they stay
-# data, whatever a file name holds.
-firmware-image: export BUNDLE := $(BUNDLE)
-firmware-image: export BASE := $(BASE)
+# The recipe takes BUNDLE and BASE from its environment, unexpanded, so that
+# they stay data, whatever a file name holds; only the default BASE expands.
+# Make would expand BUNDLE and BASE themselves to export them, so they are not.
+unexport BUNDLE BASE
+firmware-image: export FW_BUNDLE := $(value BUNDLE)
+firmware-image: export FW_BASE := $(if $(filter file,$(origin BASE)),$(BASE),$(value BASE))
 firmware-image:
-	@test -n "$$BUNDLE" || { echo 'set BUNDLE to a firmware bundle (.raucb)' >&2; exit 2; }
-	sh container/firmware-image.sh "$$BUNDLE" "$$BASE"
+	@test -n "$$FW_BUNDLE" || { echo 'set BUNDLE to a firmware bundle (.raucb)' >&2; exit 2; }
+	sh container/firmware-image.sh "$$FW_BUNDLE" "$$FW_BASE"
 
 assets:
 	sh container/fetch-assets.sh "$${XDG_CACHE_HOME:-$$HOME/.cache}/ogvm"
