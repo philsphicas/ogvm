@@ -8,11 +8,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // fakeQEMU listens on a port's socket in a runtime directory, like QEMU's
@@ -110,27 +109,6 @@ func write(t *testing.T, conn net.Conn, s string) {
 	}
 }
 
-// consumed waits until conn's peer has read everything written to it.
-func consumed(t *testing.T, conn net.Conn) {
-	t.Helper()
-	raw, err := conn.(*net.UnixConn).SyscallConn()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for range 300 {
-		var queued int
-		var ioctlErr error
-		if err := raw.Control(func(fd uintptr) { queued, ioctlErr = unix.IoctlGetInt(int(fd), unix.SIOCOUTQ) }); err != nil || ioctlErr != nil {
-			t.Fatal(err, ioctlErr)
-		}
-		if queued == 0 {
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatal("the input was not read")
-}
-
 // closed checks that conn's peer closes it without sending anything. A
 // peer that closes with input unread resets the connection.
 func closed(t *testing.T, conn net.Conn) {
@@ -201,7 +179,9 @@ func TestClientBeforeQEMU(t *testing.T) {
 	client := dial(t, dir, 1)
 	// Input while no QEMU runs is discarded.
 	write(t, client, "lost")
-	consumed(t, client)
+	for p.ports[0].discarded.Load() < int64(len("lost")) {
+		time.Sleep(time.Millisecond)
+	}
 	q := newQEMU(t, 1)
 	p.Attach(q.rundir)
 	guest := q.carrier(t)
@@ -415,6 +395,33 @@ func TestOutputStaysInOrderAcrossQEMURelaunch(t *testing.T) {
 	p.Attach(second.rundir)
 	write(t, second.carrier(t), "booting\r\n")
 	readUntil(t, client, "shutting down\r\nbooting\r\n")
+}
+
+func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
+	release := make(chan struct{})
+	var calls atomic.Int32
+	p := &Ports{
+		// A log that blocks.
+		Event:  func(string) { <-release; calls.Add(1) },
+		Change: func() { calls.Add(1) },
+	}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	first := dial(t, dir, 1)
+	guest := q.carrier(t)
+	write(t, first, "typed")
+	readUntil(t, guest, "typed")
+	second := dial(t, dir, 1)
+	closed(t, second)
+	close(release)
+	p.Close()
+	after := calls.Load()
+	time.Sleep(50 * time.Millisecond)
+	// connected, its change, disconnected, its change.
+	if got := calls.Load(); got != after || got != 4 {
+		t.Fatalf("%d callbacks at Close, %d after", after, got)
+	}
 }
 
 func TestUnreachableQEMUIsReported(t *testing.T) {

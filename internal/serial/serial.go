@@ -27,6 +27,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/listener"
@@ -146,16 +147,26 @@ const drainTimeout = time.Second
 
 // Ports are the serial ports' listeners. Set the callbacks before Listen.
 type Ports struct {
-	// Event, if set, is called (from any goroutine, never with a lock
-	// held) with a message whenever a client connects or disconnects, or
-	// a port cannot reach QEMU.
+	// Event, if set, is called with a message whenever a client connects
+	// or disconnects, or a port cannot reach QEMU.
 	Event func(msg string)
-	// Change, if set, is called like Event after a client connects or
-	// disconnects.
+	// Change, if set, is called after a client connects or disconnects.
 	Change func()
 
 	ports []*port
+	// The callbacks are called in order by one goroutine, the notifier, so
+	// that a slow one never holds up a port.
+	notices  chan func()
+	stop     chan struct{}
+	stopOnce sync.Once
+	notifier sync.WaitGroup
+	// readers are the clients' readers, which Close waits for.
+	readers sync.WaitGroup
 }
+
+// maxNotices bounds the callbacks waiting for the notifier; beyond it,
+// they are dropped.
+const maxNotices = 1024
 
 type port struct {
 	n     int
@@ -171,6 +182,8 @@ type port struct {
 	// qemu is the running QEMU's socket for the port, or empty.
 	qemu   string
 	closed bool
+	// discarded counts the input discarded for want of a QEMU.
+	discarded atomic.Int64
 }
 
 // Listen creates the sockets of ports 1 to count in dir, with mode, and
@@ -191,15 +204,44 @@ func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
 		ports = append(ports, &port{n: n, ports: p, l: l})
 	}
 	p.ports = ports
+	p.notices, p.stop = make(chan func(), maxNotices), make(chan struct{})
+	p.notifier.Go(p.notify)
 	for _, port := range ports {
 		go port.l.Serve(port.admit)
 	}
 	return nil
 }
 
+// notify calls the queued callbacks until Close, then those still queued.
+func (p *Ports) notify() {
+	for {
+		select {
+		case f := <-p.notices:
+			f()
+		case <-p.stop:
+			for {
+				select {
+				case f := <-p.notices:
+					f()
+				default:
+					return
+				}
+			}
+		}
+	}
+}
+
+// queue queues a callback for the notifier, never waiting.
+func (p *Ports) queue(f func()) {
+	select {
+	case p.notices <- f:
+	default:
+	}
+}
+
 // Close stops serving: it removes the sockets, if they are still the
 // ports', and disconnects every client once it has taken what is queued for
-// it, or after drainTimeout.
+// it, or after drainTimeout. No callback is called once Close returns.
 func (p *Ports) Close() {
 	var clients []*end
 	for _, port := range p.ports {
@@ -220,6 +262,11 @@ func (p *Ports) Close() {
 		wg.Go(func() { client.flush(deadline) })
 	}
 	wg.Wait()
+	if p.stop != nil {
+		p.readers.Wait()
+		p.stopOnce.Do(func() { close(p.stop) })
+		p.notifier.Wait()
+	}
 }
 
 // Attach connects the ports to a new QEMU, whose port sockets are in rundir:
@@ -291,13 +338,13 @@ func (p *Ports) event(msgs ...string) {
 		return
 	}
 	for _, msg := range msgs {
-		p.Event(msg)
+		p.queue(func() { p.Event(msg) })
 	}
 }
 
 func (p *Ports) changed() {
 	if p.Change != nil {
-		p.Change()
+		p.queue(p.Change)
 	}
 }
 
@@ -315,6 +362,8 @@ func (port *port) admit(conn net.Conn) {
 	if port.qemu != "" {
 		failed = port.connect()
 	}
+	// Under the lock, before Close can see the port closed and wait.
+	port.ports.readers.Add(1)
 	port.mu.Unlock()
 	port.ports.event(Name(port.n) + ": connected")
 	if failed != nil {
@@ -339,6 +388,7 @@ func (port *port) connect() error {
 // fromClient passes the client's input to the guest until the client
 // disconnects, then unplugs the cable: carrier drops.
 func (port *port) fromClient(client *end) {
+	defer port.ports.readers.Done()
 	defer close(client.read)
 	buf := make([]byte, 4096)
 	for {
@@ -349,6 +399,8 @@ func (port *port) fromClient(client *end) {
 			port.mu.Unlock()
 			if guest != nil {
 				guest.send(append([]byte(nil), buf[:n]...))
+			} else {
+				port.discarded.Add(int64(n))
 			}
 		}
 		if err != nil {
