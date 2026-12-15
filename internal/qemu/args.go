@@ -82,8 +82,20 @@ func host(subnet netip.Prefix, n byte) string {
 	return netip.AddrFrom4(a).String()
 }
 
-// tapPattern is what a TAP's name can be.
-var tapPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$`)
+// ValidTAP reports whether name is a valid interface name (1-15 bytes,
+// not . or .., without /, : or whitespace) that QEMU's options can carry
+// (without a comma).
+func ValidTAP(name string) bool {
+	if len(name) < 1 || len(name) > 15 || name == "." || name == ".." {
+		return false
+	}
+	for _, c := range []byte(name) {
+		if c <= ' ' || c >= 0x7f || c == '/' || c == ':' || c == ',' {
+			return false
+		}
+	}
+	return true
+}
 
 // netdev returns the -netdev option of port i's backend.
 func (b Backend) netdev(id string, i int) (string, error) {
@@ -91,7 +103,7 @@ func (b Backend) netdev(id string, i int) (string, error) {
 	case b.TAP != "" && b.NAT != nil:
 		return "", fmt.Errorf("%s has both a TAP and NAT", id)
 	case b.TAP != "":
-		if !tapPattern.MatchString(b.TAP) {
+		if !ValidTAP(b.TAP) {
 			return "", fmt.Errorf("invalid TAP name %q", b.TAP)
 		}
 		return fmt.Sprintf("tap,id=%s,ifname=%s,script=no,downscript=no", id, b.TAP), nil

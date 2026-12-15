@@ -98,12 +98,12 @@ func TestSetCarrier(t *testing.T) {
 		}
 	}
 	// Until provisioning is done, no port has carrier.
-	mach.vm.Provisioning.Complete = false
+	mach.provisioned = false
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}
 	check(map[string]bool{"nic0": false, "nic1": false, "nic2": false})
-	mach.vm.Provisioning.Complete = true
+	mach.provisioned = true
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}

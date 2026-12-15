@@ -30,6 +30,11 @@ func TestParseLinks(t *testing.T) {
 	if s, _, _ := Parse(map[string]string{"OGVM_NET1_LINK": "nat:https=8443"}, false); s.Ports[1].Link.String() != "nat:https=8443" {
 		t.Error(s.Ports[1].Link)
 	}
+	for _, name := range []string{"lab+1", "-tap0", "a.b", "tap@x"} {
+		if s, _, err := Parse(map[string]string{"OGVM_NET1_LINK": "tap:" + name}, false); err != nil || s.Ports[1].Link.TAP != name {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
 }
 
 func TestParseLinksRejects(t *testing.T) {
@@ -37,6 +42,9 @@ func TestParseLinksRejects(t *testing.T) {
 		"empty TAP":          {"OGVM_NET1_LINK": "tap:"},
 		"long TAP":           {"OGVM_NET1_LINK": "tap:a234567890123456"},
 		"TAP with a comma":   {"OGVM_NET1_LINK": "tap:a,b"},
+		"TAP with a slash":   {"OGVM_NET1_LINK": "tap:a/b"},
+		"TAP with a space":   {"OGVM_NET1_LINK": "tap:a b"},
+		"TAP named ..":       {"OGVM_NET1_LINK": "tap:.."},
 		"bridge":             {"OGVM_NET1_LINK": "bridge:br0"},
 		"port 0":             {"OGVM_NET1_LINK": "nat:ssh=0"},
 		"port too high":      {"OGVM_NET1_LINK": "nat:ssh=65536"},
@@ -56,8 +64,14 @@ func TestParseLinksRejects(t *testing.T) {
 
 func TestLinksIgnoredInContainer(t *testing.T) {
 	s, warnings, err := Parse(map[string]string{"OGVM_NET1_LINK": "bridge:br0", "OGVM_NET2_LINK": "nat"}, true)
-	if err != nil || len(s.Ports) != 0 {
+	if err != nil || len(s.Ports) != 2 || s.Ports[1].Link.Kind != LinkNone || s.Ports[2].Link.Kind != LinkNone {
 		t.Fatal(err, s.Ports)
+	}
+	// The port number still counts.
+	m, _ := model.Lookup("OM2248-10G")
+	s, _, _ = Parse(map[string]string{"OGVM_NET4_LINK": "nat"}, true)
+	if s.CheckPorts(m) == nil {
+		t.Fatal("net4 accepted in a container")
 	}
 	if len(warnings) != 2 || !strings.Contains(warnings[0], "OGVM_NET1_LINK is ignored in a container") {
 		t.Fatal(warnings)

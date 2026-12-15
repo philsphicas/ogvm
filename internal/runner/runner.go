@@ -323,6 +323,9 @@ type machine struct {
 	held *console.Session
 	// ports are the network ports' wiring.
 	ports []port
+	// provisioned is whether first-boot provisioning is done, as the boot
+	// loop knows it: the provisioning goroutine updates vm.
+	provisioned bool
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
@@ -711,6 +714,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 		return 0, "", err
 	}
+	// No provisioning runs yet.
+	m.provisioned = m.vm.Provisioning.Complete
 	if err := r.setCarrier(m, call); err != nil {
 		if ctx.Err() != nil {
 			return stop()
@@ -772,10 +777,18 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case res := <-provisioned:
 			provisioned = nil
 			r.finishProvisioning(res, m)
-			if m.vm.Provisioning.Complete && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
+			// The provisioning goroutine is done with vm.
+			m.provisioned = m.vm.Provisioning.Complete
+			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
 				if err := r.setCarrier(m, call); err != nil {
 					if ctx.Err() != nil {
 						return stop()
+					}
+					var refused *qemu.Error
+					if !errors.As(err, &refused) {
+						// QMP is closing, as when the guest resets
+						// now: its end is handled below.
+						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
 					stopped = true

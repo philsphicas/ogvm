@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/qemu"
 )
 
 // The per-port variables, OGVM_NETn_LINK, OGVM_NETn_ADDR and
@@ -77,10 +78,6 @@ type Port struct {
 	Link Link
 }
 
-// tapName is what a TAP's name can be: an interface name that QEMU's
-// options can carry.
-var tapName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$`)
-
 // parseNetwork reads the per-port variables into s.Ports. In a container,
 // links are ignored with a warning.
 func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]string, error) {
@@ -111,7 +108,9 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		switch suffix {
 		case suffixLink:
 			if inContainer {
+				// The port number is still checked against the model.
 				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container, whose ports this version of ogvm does not link", name))
+				s.Ports[n] = port
 				continue
 			}
 			if port.Link, err = parseLink(value); err != nil {
@@ -142,8 +141,8 @@ func parseLink(value string) (Link, error) {
 	case value == "":
 		return Link{}, nil
 	case kind == "tap" && hasRest:
-		if !tapName.MatchString(rest) {
-			return Link{}, errors.New("a TAP name has 1-15 letters, digits and _.-")
+		if !qemu.ValidTAP(rest) {
+			return Link{}, errors.New("a TAP name has 1-15 printable characters, without / : , or spaces")
 		}
 		return Link{Kind: LinkTAP, TAP: rest}, nil
 	case kind == "nat":

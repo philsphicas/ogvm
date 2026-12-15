@@ -100,7 +100,7 @@ func (m *machine) portStatus() []vmdir.PortStatus {
 // address (192.168.0.1) never appears on a link; off otherwise.
 func (r *runner) setCarrier(m *machine, call func(string, any) (json.RawMessage, error)) error {
 	for i, p := range m.ports {
-		up := p.linked && m.vm.Provisioning.Complete
+		up := p.linked && m.provisioned
 		if _, err := call("set_link", map[string]any{"name": qemu.NIC(i), "up": up}); err != nil {
 			return err
 		}
