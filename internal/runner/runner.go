@@ -607,20 +607,23 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := disk.Check(ctx, m.disk, m.spec, m.tools); err != nil {
 		return err
 	}
+	// Clean up after a runner that died: its disk work directories, the
+	// temporary files of its atomic writes, and its unsettled boot attempt.
+	stale, _ := filepath.Glob(filepath.Join(m.rundir, "boot-*"))
+	for _, dir := range stale {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	if err := removeRuntimeTemps(m.rundir); err != nil {
+		return err
+	}
 	if m.model.Platform == model.CM8100 {
 		if m.deviceTree, err = r.deviceTree(ctx, m); err != nil {
 			if ctx.Err() != nil {
 				return fmt.Errorf("stopped while starting: %w", ctx.Err())
 			}
 			return fmt.Errorf("building the device tree: %w", err)
-		}
-	}
-	// Clean up after a runner that died: its disk work directories, and
-	// its unsettled boot attempt.
-	stale, _ := filepath.Glob(filepath.Join(m.rundir, "boot-*"))
-	for _, dir := range stale {
-		if err := os.RemoveAll(dir); err != nil {
-			return err
 		}
 	}
 	// A stop cuts recovery short, except a write to the disk; the record
@@ -1375,6 +1378,27 @@ func makeReachable(dir, path string) error {
 		if created {
 			if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o755); err != nil {
 				return &os.PathError{Op: "chmod", Path: dir, Err: err}
+			}
+		}
+	}
+	return nil
+}
+
+// runtimeTemp matches the temporary files of the atomic writes to the
+// runtime directory (fsutil.WriteAtomic).
+var runtimeTemp = regexp.MustCompile(`^\.(attempt\.json|vpd\.bin|initrd\.cpio|machine\.dtb)\.[0-9]+$`)
+
+// removeRuntimeTemps removes the temporary files that interrupted atomic
+// writes left in the runtime directory rundir: an initramfs is tens of MiB.
+func removeRuntimeTemps(rundir string) error {
+	entries, err := os.ReadDir(rundir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.Type().IsRegular() && runtimeTemp.MatchString(e.Name()) {
+			if err := os.Remove(filepath.Join(rundir, e.Name())); err != nil {
+				return err
 			}
 		}
 	}

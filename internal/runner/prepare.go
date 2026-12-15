@@ -149,15 +149,18 @@ func readFirmwareKernel(path string) (zimage.Kernel, error) {
 // partition.
 const maxFirmwareKernel = model.BootSectors * 512
 
+// pinnedAssets are the assets this ogvm pins; tests replace them.
+var pinnedAssets = assets.Pinned
+
 // ogvmKernel returns the SHA256 and path of the ogvm kernel for the
 // firmware kernel release: the one pins has for it, else this ogvm's.
 func (r *runner) ogvmKernel(release string, pins map[string]string) (string, string, error) {
 	sum, ok := pins[release]
 	if !ok {
-		current, ok := assets.Pinned().CurrentKernel(release)
+		current, ok := pinnedAssets().CurrentKernel(release)
 		if !ok {
 			return "", "", fmt.Errorf("this ogvm has no ogvm kernel for the firmware's kernel %s (it has kernels for %s); use an ogvm that does",
-				release, strings.Join(assets.Pinned().KernelReleases(), ", "))
+				release, strings.Join(pinnedAssets().KernelReleases(), ", "))
 		}
 		sum = current.SHA256
 	}
