@@ -129,6 +129,41 @@ func TestConsoleDir(t *testing.T) {
 	}
 }
 
+func TestUnusedConsoles(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	saved := containerConsoles
+	t.Cleanup(func() {
+		containerConsoles = saved
+		readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
+	})
+	containerConsoles = filepath.Join(t.TempDir(), "consoles")
+	readMountinfo = func() ([]byte, error) { return []byte("22 1 0:21 / / rw - overlay overlay rw\n"), nil }
+	r.inContainer = true
+	// No /consoles: nothing to say.
+	if got := r.unusedConsoles(false); got != "" {
+		t.Fatal(got)
+	}
+	if err := os.Mkdir(containerConsoles, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// A /consoles that is not a mount, or cannot be checked, is reported.
+	if got := r.unusedConsoles(false); !strings.Contains(got, "is not a mount point") || !strings.Contains(got, "empty jacks") {
+		t.Fatal(got)
+	}
+	readMountinfo = func() ([]byte, error) { return nil, os.ErrPermission }
+	if got := r.unusedConsoles(false); !strings.Contains(got, "cannot be checked") {
+		t.Fatal(got)
+	}
+	// Used, or natively: nothing to say.
+	if r.unusedConsoles(true) != "" {
+		t.Fatal("warned about consoles in use")
+	}
+	r.inContainer = false
+	if r.unusedConsoles(false) != "" {
+		t.Fatal("warned natively")
+	}
+}
+
 func TestMounted(t *testing.T) {
 	mountinfo := []byte(`22 1 0:21 / / rw,relatime - overlay overlay rw
 36 22 8:1 /home/me/lab/clab-x/consoles /consoles rw,relatime - ext4 /dev/sda1 rw

@@ -170,6 +170,9 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
+	if warning := r.unusedConsoles(servePorts); warning != "" {
+		r.logf("warning: %s", warning)
+	}
 	if err := r.checkPaths(consoles); err != nil {
 		return err
 	}
@@ -345,7 +348,26 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 
 // containerConsoles is where a lab's consoles directory is mounted in a
 // container.
-const containerConsoles = "/consoles"
+var containerConsoles = "/consoles"
+
+// unusedConsoles explains, in a container, a /consoles that exists but is
+// not used: the console then falls back to DIR/consoles and the serial
+// ports are empty jacks, which should not go unnoticed. ports is what
+// consoleDir returned.
+func (r *runner) unusedConsoles(ports bool) string {
+	if !r.inContainer || ports {
+		return ""
+	}
+	if info, err := os.Stat(containerConsoles); err != nil || !info.IsDir() {
+		return ""
+	}
+	why := "is not a mount point (nor is " + filepath.Join(containerConsoles, r.node) + ")"
+	if _, err := readMountinfo(); err != nil {
+		why = "cannot be checked for a mount: " + err.Error()
+	}
+	return fmt.Sprintf("%s exists but %s, so the console is in %s and the serial ports are empty jacks; mount the lab's consoles directory at %s, or set %s",
+		containerConsoles, why, filepath.Join(r.dir, vmdir.ConsolesDir), containerConsoles, config.EnvConsoles)
+}
 
 // readMountinfo reads this process's mountinfo.
 var readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
