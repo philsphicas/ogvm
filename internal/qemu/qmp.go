@@ -154,8 +154,13 @@ func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {
 	q.writeMu.Unlock()
 	if err != nil {
 		// Part of the request may be on the socket: the stream is no
-		// longer usable.
-		q.conn.Close()
+		// longer usable. What QEMU sent before, such as the SHUTDOWN
+		// event of a QEMU that has just exited, is still read: only the
+		// writing side closes, and QEMU, if it is still there, closes
+		// its own.
+		if c, ok := q.conn.(interface{ CloseWrite() error }); !ok || c.CloseWrite() != nil {
+			q.conn.Close()
+		}
 		return nil, fmt.Errorf("QMP %s: %w", command, err)
 	}
 	result := func(m Message) (json.RawMessage, error) {
