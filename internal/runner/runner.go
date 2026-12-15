@@ -697,10 +697,15 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	// A stop cuts recovery short, except a write to the disk; the record
 	// stays for the next start.
-	if recovered, err := disk.Recover(ctx, m.disk, m.rundir, m.tools); err != nil {
+	recovery, slot, err := disk.Recover(ctx, m.disk, m.rundir, m.tools)
+	if err != nil {
 		return fmt.Errorf("recovering the last boot attempt: %w", err)
-	} else if recovered {
+	}
+	switch recovery {
+	case disk.Undone:
 		r.logf("undid the unfinished boot attempt of the previous run")
+	case disk.TrialEnded:
+		r.logTrialEnded("the previous run", slot)
 	}
 	// Also here: a runner that was killed did not prune after its boot.
 	pruneLogs(filepath.Join(r.dir, vmdir.LogsDir), 10)
@@ -981,7 +986,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
 		case stopped:
-			undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools)
+			var recovery disk.Recovery
+			if recovery, undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools); recovery == disk.TrialEnded {
+				r.logTrialEnded("this run", sel.Slot)
+			}
 		}
 		if undo == nil && ctx.Err() == nil {
 			undo = disk.Settled(m.rundir)
@@ -1108,7 +1116,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case r := <-replies:
 			return r.result, r.err
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			// A reply that came too is what happened, as when QEMU
+			// refused to start the guest.
+			select {
+			case r := <-replies:
+				return r.result, r.err
+			default:
+				return nil, ctx.Err()
+			}
 		}
 	}
 	if m.spec.KVM() {
@@ -1169,11 +1184,24 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err := sel.Started(m.rundir); err != nil {
 		return 0, "", err
 	}
+	// A stop that came meanwhile finds the guest not yet run: the next
+	// start restores the environment, rather than taking a new slot's
+	// trial as failed (disk.Recover).
+	if ctx.Err() != nil {
+		if err := sel.NotStarted(m.rundir); err != nil {
+			return 0, "", err
+		}
+		return stop()
+	}
 	if _, err := call("cont", nil); err != nil {
 		var refused *qemu.Error
 		if !errors.As(err, &refused) {
 			// Without a reply, the guest may have run.
 			started, stopped = true, true
+		} else if notStarted := sel.NotStarted(m.rundir); notStarted != nil {
+			// The guest never ran; a record of it as started would
+			// take a new slot's trial as failed.
+			return 0, "", errors.Join(err, notStarted)
 		}
 		if ctx.Err() != nil {
 			return stop()
@@ -1290,6 +1318,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
 		}
 	}
+}
+
+// logTrialEnded reports that what (as in "the previous run") stopped
+// during slot's trial, which is left to fail (disk.TrialEnded).
+func (r *runner) logTrialEnded(what, slot string) {
+	r.logf("%s stopped during %s's first boot since it was installed, before the firmware marked it booted: "+
+		"as after a power cut on hardware, the firmware falls back to the other slot; upgrade again to retry", what, slot)
 }
 
 // watchedLog passes console output to a watcher and to the serial log. The

@@ -394,6 +394,9 @@ func (s *Selection) record(rundir string, started bool) error {
 // Started records that the guest may run from now on.
 func (s *Selection) Started(rundir string) error { return s.record(rundir, true) }
 
+// NotStarted takes back Started, for a guest that never ran.
+func (s *Selection) NotStarted(rundir string) error { return s.record(rundir, false) }
+
 // Settled records that the attempt needs no more undoing.
 func Settled(rundir string) error {
 	err := os.Remove(filepath.Join(rundir, attemptFile))
@@ -405,37 +408,49 @@ func Settled(rundir string) error {
 	return fsutil.SyncDir(rundir)
 }
 
+// Recovery is what Recover did.
+type Recovery int
+
+const (
+	// Untouched: there was no attempt to undo, or the firmware had marked
+	// its slot booted.
+	Untouched Recovery = iota
+	// Undone: the attempt was undone.
+	Undone
+	// TrialEnded: the attempt was a slot's trial, which is left to fail.
+	TrialEnded
+)
+
 // Recover settles an attempt that a runner which died left behind: one
 // whose guest never started is undone; one whose guest may have run is
-// unwound as a host stop (see Unwind). It reports whether it undid an
-// attempt.
-func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (bool, error) {
+// unwound as a host stop (see Unwind). It also returns the attempt's slot.
+func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, string, error) {
 	data, err := fsutil.ReadRegular(filepath.Join(rundir, attemptFile), 64*1024)
 	if errors.Is(err, os.ErrNotExist) {
 		// Settled may have removed it without making that durable.
-		return false, Settled(rundir)
+		return Untouched, "", Settled(rundir)
 	}
 	if err != nil {
-		return false, err
+		return 0, "", err
 	}
 	var a attempt
 	if err := json.Unmarshal(data, &a); err != nil {
-		return false, err
+		return 0, "", err
 	}
 	if _, err := parseEnvironment(a.Previous); err != nil || !slices.Contains(Slots, a.Slot) {
-		return false, fmt.Errorf("invalid boot attempt record %s", attemptFile)
+		return 0, "", fmt.Errorf("invalid boot attempt record %s", attemptFile)
 	}
 	s := &Selection{Slot: a.Slot, previous: a.Previous}
-	undone := true
+	result := Undone
 	if a.Started {
-		undone, err = s.unwind(ctx, diskPath, rundir, tools)
+		result, err = s.unwind(ctx, diskPath, rundir, tools)
 	} else {
 		err = s.Restore(ctx, diskPath, rundir, tools)
 	}
 	if err != nil {
-		return false, err
+		return 0, "", err
 	}
-	return undone, Settled(rundir)
+	return result, a.Slot, Settled(rundir)
 }
 
 // Prepare does what the firmware's boot loader does before a boot: it picks
@@ -618,47 +633,69 @@ func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools 
 
 // Unwind undoes the boot attempt that Prepare recorded if the guest ran but
 // was stopped by the host before the firmware marked the slot booted: a
-// stopped lab VM should not use up its slot's trial. It changes only the
-// slot's TRY and BOOTED entries, and only while they are still as Prepare
-// set them.
-func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools Tools) error {
-	_, err := s.unwind(ctx, diskPath, rundir, tools)
-	return err
+// stopped lab VM should not make the next boot fall back to the other slot.
+// It changes only the slot's TRY and BOOTED entries, and only while they are
+// still as Prepare set them.
+//
+// The exception is a newly installed slot's first boot, its trial, when the
+// boot order then falls back to a slot that has booted: that boot is left
+// to fail, as a power cut would leave it on hardware. The trial migrates the
+// configuration from the old slot, and booting the new slot again would run
+// the rest of the migration on what the stopped boot left, which the
+// firmware does not expect: it has lost settings such as the firewall's
+// services that way.
+func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
+	return s.unwind(ctx, diskPath, rundir, tools)
 }
 
-// unwind is Unwind, reporting whether it changed the environment.
-func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (bool, error) {
+// trial reports whether booting slot, with the GRUB environment previous
+// before the attempt, was a newly installed slot's trial that the firmware
+// falls back from: whether, with the environment env the attempt left
+// (slot on trial and not booted), the boot order picks another slot, one
+// that has booted and is not marked bad.
+func trial(previous, env map[string]string, slot string) bool {
+	if previous[slot+"_BOOTED"] == "1" {
+		return false
+	}
+	next, err := selectSlot(env)
+	return err == nil && next != slot && slotState(env, next) == SlotBooted
+}
+
+func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
+	previous, err := parseEnvironment(s.previous)
+	if err != nil {
+		return 0, err
+	}
 	work, err := os.MkdirTemp(rundir, "boot-")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	defer os.RemoveAll(work)
 	v, err := bootView(ctx, diskPath, work, tools)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	env, err := parseEnvironment(data)
 	if err != nil {
-		return false, err
-	}
-	previous, err := parseEnvironment(s.previous)
-	if err != nil {
-		return false, err
+		return 0, err
 	}
 	try, booted := s.Slot+"_TRY", s.Slot+"_BOOTED"
 	if env[try] != "1" || env[booted] != "0" {
-		return false, nil
+		return Untouched, nil
+	}
+	if trial(previous, env, s.Slot) {
+		return TrialEnded, nil
 	}
 	env[try], env[booted] = previous[try], previous[booted]
 	block, err := encodeEnvironment(env)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return true, writeEnvironment(ctx, diskPath, v, block, tools)
+	return Undone, writeEnvironment(ctx, diskPath, v, block, tools)
 }
 
 // MarkedGood reports whether the firmware marked the slot as booted.

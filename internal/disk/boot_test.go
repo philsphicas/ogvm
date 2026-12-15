@@ -132,6 +132,169 @@ func TestPrintable(t *testing.T) {
 	}
 }
 
+func TestTrial(t *testing.T) {
+	installed := map[string]string{"ORDER": "platypus_1 platypus_0",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	with := func(env map[string]string, changes ...string) map[string]string {
+		env = maps.Clone(env)
+		for i := 0; i < len(changes); i += 2 {
+			env[changes[i]] = changes[i+1]
+		}
+		return env
+	}
+	for _, tc := range []struct {
+		name     string
+		previous map[string]string
+		slot     string
+		want     bool
+	}{
+		{"a new slot's first boot", installed, "platypus_1", true},
+		// A new VM's first boot has no slot that booted to fall back to.
+		{"a new VM", initialEnvironment(), "platypus_0", false},
+		{"a slot that booted", with(installed, "platypus_1_BOOTED", "1"), "platypus_1", false},
+		{"an old slot's boot", with(installed, "ORDER", "platypus_0 platypus_1"), "platypus_0", false},
+		// The boot order would not fall back to the slot that booted.
+		{"no fall back in the order", with(installed, "ORDER", "platypus_1"), "platypus_1", false},
+		{"a fall back marked bad", with(installed, "platypus_0_OK", "0", "platypus_0_BOOTED", "0"), "platypus_1", false},
+		// RAUC marks a slot bad before its stale BOOTED is cleared.
+		{"a fall back marked bad that booted", with(installed, "platypus_0_OK", "0"), "platypus_1", false},
+	} {
+		// As the attempt leaves the environment.
+		env := with(tc.previous, tc.slot+"_TRY", "1", tc.slot+"_BOOTED", "0")
+		if got := trial(tc.previous, env, tc.slot); got != tc.want {
+			t.Errorf("%s: trial = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// bootDisk makes a qcow2 disk in dir holding only a boot partition, at its
+// place on the disk, whose GRUB environment is env. It skips the test
+// without the tools.
+func bootDisk(t *testing.T, dir string, env map[string]string) (string, Tools) {
+	t.Helper()
+	tools := Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
+	if err := tool.Require("qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"); err != nil {
+		t.Skip(err)
+	}
+	block, err := encodeEnvironment(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := filepath.Join(dir, "tree")
+	if err := os.MkdirAll(filepath.Join(tree, "grub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "grub/grubenv"), block, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	boot, raw, qcow := filepath.Join(dir, "boot.ext4"), filepath.Join(dir, "disk.raw"), filepath.Join(dir, "disk.qcow2")
+	ctx := context.Background()
+	if err := sparseFile(boot, model.BootSectors*512); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-d", tree, boot); err != nil {
+		t.Fatal(err)
+	}
+	if err := sparseFile(raw, (model.BootStart+model.BootSectors)*512); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePartition(raw, model.Partition{Start: model.BootStart, Sectors: model.BootSectors}, boot); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, qcow); err != nil {
+		t.Fatal(err)
+	}
+	return qcow, tools
+}
+
+// diskEnvironment reads the GRUB environment of a disk from bootDisk.
+func diskEnvironment(t *testing.T, diskPath string, tools Tools) map[string]string {
+	t.Helper()
+	work := t.TempDir()
+	ctx := context.Background()
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		t.Fatal(err)
+	}
+	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := parseEnvironment(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestRecover(t *testing.T) {
+	// As RAUC leaves the environment after installing into platypus_1
+	// from a booted platypus_0.
+	installed := map[string]string{"ORDER": "platypus_1 platypus_0",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	with := func(env map[string]string, changes ...string) map[string]string {
+		env = maps.Clone(env)
+		for i := 0; i < len(changes); i += 2 {
+			env[changes[i]] = changes[i+1]
+		}
+		return env
+	}
+	booted := with(installed, "platypus_1_BOOTED", "1")
+	attempted := func(env map[string]string) map[string]string {
+		return with(env, "platypus_1_TRY", "1", "platypus_1_BOOTED", "0")
+	}
+	for _, tc := range []struct {
+		name     string
+		previous map[string]string
+		started  bool
+		disk     map[string]string
+		want     Recovery
+		after    map[string]string
+	}{
+		// The new slot's trial fails, and the firmware falls back.
+		{"a new slot's trial", installed, true, attempted(installed), TrialEnded, attempted(installed)},
+		{"a new slot's attempt that never started", installed, false, attempted(installed), Undone, installed},
+		{"an ordinary boot", booted, true, attempted(booted), Undone, booted},
+		{"a boot the firmware marked", booted, true, booted, Untouched, booted},
+		{"a new VM's first boot", initialEnvironment(), true, with(initialEnvironment(), "platypus_0_TRY", "1"), Undone, initialEnvironment()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			diskPath, tools := bootDisk(t, dir, tc.disk)
+			rundir := filepath.Join(dir, "run")
+			if err := os.Mkdir(rundir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			slot, err := selectSlot(tc.previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			previous, err := encodeEnvironment(tc.previous)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := (&Selection{Slot: slot, previous: previous}).record(rundir, tc.started); err != nil {
+				t.Fatal(err)
+			}
+			got, gotSlot, err := Recover(context.Background(), diskPath, rundir, tools)
+			if err != nil || got != tc.want || gotSlot != slot {
+				t.Fatalf("Recover = %v, %q, %v; want %v, %q", got, gotSlot, err, tc.want, slot)
+			}
+			if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, tc.after) {
+				t.Errorf("the environment is %v, want %v", env, tc.after)
+			}
+			if _, err := os.Stat(filepath.Join(rundir, attemptFile)); !os.IsNotExist(err) {
+				t.Errorf("the attempt record remains: %v", err)
+			}
+			// Settled: nothing more to do.
+			if got, _, err := Recover(context.Background(), diskPath, rundir, tools); err != nil || got != Untouched {
+				t.Errorf("Recover again = %v, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestLayoutFitsTheDisk(t *testing.T) {
 	spec, _ := model.SpecFor(model.OM2200)
 	end := int64(0)
