@@ -236,3 +236,13 @@ func TestLockUnderAStrictUmask(t *testing.T) {
 		}
 	}
 }
+
+func TestAFIFONamedLikeTheLockIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, LockFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(filepath.Join(dir, "port01.sock"), 0o660); err == nil {
+		t.Fatal("used a FIFO as the lock")
+	}
+}

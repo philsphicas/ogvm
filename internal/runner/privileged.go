@@ -171,10 +171,25 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 }
 
 // separate reports whether consoles is outside the VM directory dir: by
-// its path, and as a directory (it is not dir or one of dir's own
-// directories under another name, such as through a symlink).
+// its path, with symlinks resolved, and as a directory (it is not dir or
+// one of dir's own directories under another name).
 func separate(dir, consoles string) bool {
-	return !inside(dir, consoles) && !vmDirectory(dir, consoles)
+	return !inside(dir, consoles) && !inside(resolve(dir), resolve(consoles)) && !vmDirectory(dir, consoles)
+}
+
+// resolve returns path with the symlinks in its longest existing prefix
+// resolved.
+func resolve(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if p == filepath.Dir(p) {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
 }
 
 // vmDirectory reports whether path, or any of its ancestors, is the VM
@@ -210,10 +225,17 @@ func inside(dir, path string) bool {
 // ownLock gives the listeners' lock in dir, if there is one, to the runner
 // user: a run as another user may have left it.
 func ownLock(dir string) error {
-	if err := os.Lchown(filepath.Join(dir, listener.LockFile), RunnerUID, RunnerGID); err != nil && !errors.Is(err, os.ErrNotExist) {
+	path := filepath.Join(dir, listener.LockFile)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
 		return err
 	}
-	return nil
+	if st := info.Sys().(*syscall.Stat_t); st.Uid == RunnerUID && st.Gid == RunnerGID {
+		return nil
+	}
+	return os.Lchown(path, RunnerUID, RunnerGID)
 }
 
 // own gives dir to the runner user and, with a mode, sets its mode;

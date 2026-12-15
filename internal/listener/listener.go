@@ -54,8 +54,9 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
 	lockPath := filepath.Join(filepath.Dir(path), LockFile)
-	// Read-only: a flock needs no more.
-	lock, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC, 0o600)
+	// For writing, which NFS's emulation of flock needs (and which a umask
+	// rarely takes from the owner); without blocking, as on a FIFO.
+	lock, err := unix.Open(lockPath, unix.O_WRONLY|unix.O_CREAT|unix.O_NONBLOCK|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: lockPath, Err: err}
 	}

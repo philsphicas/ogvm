@@ -30,6 +30,29 @@ func TestInside(t *testing.T) {
 	}
 }
 
+func TestResolve(t *testing.T) {
+	base := t.TempDir()
+	data := filepath.Join(base, "data")
+	if err := os.MkdirAll(filepath.Join(data, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(data, alias); err != nil {
+		t.Fatal(err)
+	}
+	resolved := resolve(data)
+	// An alias of the VM directory's tmp, and a directory still to be made
+	// below the alias, are inside the VM directory.
+	for _, path := range []string{filepath.Join(alias, "tmp"), filepath.Join(alias, "new", "consoles")} {
+		if !inside(resolved, resolve(path)) {
+			t.Errorf("%s: resolved to %s", path, resolve(path))
+		}
+	}
+	if inside(resolved, resolve(filepath.Join(base, "consoles"))) {
+		t.Error("a directory beside it counted as inside")
+	}
+}
+
 func TestSeparate(t *testing.T) {
 	base := t.TempDir()
 	data := filepath.Join(base, "data")
@@ -45,6 +68,12 @@ func TestSeparate(t *testing.T) {
 	if err := os.Symlink(etc, filepath.Join(data, "link")); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.MkdirAll(filepath.Join(data, "tpm", "private"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(data, "tpm", "private"), filepath.Join(base, "deep")); err != nil {
+		t.Fatal(err)
+	}
 	for path, want := range map[string]bool{
 		filepath.Join(base, "consoles"):        true,
 		filepath.Join(base, "new", "consoles"): true,
@@ -53,6 +82,8 @@ func TestSeparate(t *testing.T) {
 		filepath.Join(base, "alias", "tmp"): false,
 		// Through a symlink in it, which the runner user could have made.
 		filepath.Join(data, "link", "private"): false,
+		// Through a symlink to one of its directories deeper down.
+		filepath.Join(base, "deep"): false,
 		// The same directory: a bind mount would be.
 		filepath.Join(data, "tmp"): false,
 	} {
