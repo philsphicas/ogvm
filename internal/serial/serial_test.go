@@ -423,11 +423,11 @@ func TestOutputStaysInOrderAcrossQEMURelaunch(t *testing.T) {
 
 func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 	release := make(chan struct{})
-	var calls atomic.Int32
+	var events, changes atomic.Int32
 	p := &Ports{
 		// A log that blocks.
-		Event:  func(string) { <-release; calls.Add(1) },
-		Change: func() { calls.Add(1) },
+		Event:  func(string) { <-release; events.Add(1) },
+		Change: func() { changes.Add(1) },
 	}
 	dir := listen(t, p, 1)
 	q := newQEMU(t, 1)
@@ -440,12 +440,41 @@ func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 	closed(t, second)
 	close(release)
 	p.Close()
-	after := calls.Load()
+	e, c := events.Load(), changes.Load()
 	time.Sleep(50 * time.Millisecond)
-	// connected, its change, disconnected, its change.
-	if got := calls.Load(); got != after || got != 4 {
-		t.Fatalf("%d callbacks at Close, %d after", after, got)
+	// connected and disconnected; changes may be coalesced, never lost.
+	if e != 2 || c < 1 || events.Load() != e || changes.Load() != c {
+		t.Fatalf("%d events and %d changes at Close, %d and %d after", e, c, events.Load(), changes.Load())
 	}
+}
+
+func TestChangesAreNeverLost(t *testing.T) {
+	// The events overflow their queue; the last change still arrives.
+	release := make(chan struct{})
+	var changes atomic.Int32
+	p := &Ports{
+		Event:  func(string) { <-release },
+		Change: func() { changes.Add(1) },
+	}
+	dir := listen(t, p, 1)
+	for range maxNotices {
+		dial(t, dir, 1).Close()
+	}
+	unplugged(t, p)
+	before := changes.Load()
+	conn := dial(t, dir, 1)
+	for len(p.Connected()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for changes.Load() == before {
+		if time.Now().After(deadline) {
+			t.Fatal("the change was lost")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	conn.Close()
 }
 
 func TestUnreachableQEMUIsReported(t *testing.T) {

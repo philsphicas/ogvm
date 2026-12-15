@@ -146,17 +146,24 @@ func (e *end) flush(deadline time.Time) {
 const drainTimeout = time.Second
 
 // Ports are the serial ports' listeners. Set the callbacks before Listen.
+// They are called from one goroutine, never with a lock held, and must not
+// call Close, which waits for them.
 type Ports struct {
 	// Event, if set, is called with a message whenever a client connects
-	// or disconnects, or a port cannot reach QEMU.
+	// or disconnects, or a port cannot reach QEMU, in order.
 	Event func(msg string)
-	// Change, if set, is called after a client connects or disconnects.
+	// Change, if set, is called after clients connect or disconnect; one
+	// call may stand for several changes, but none is lost.
 	Change func()
 
 	ports []*port
-	// The callbacks are called in order by one goroutine, the notifier, so
-	// that a slow one never holds up a port.
+	// lifecycle serializes Attach, Detach and Close.
+	lifecycle sync.Mutex
+	// The callbacks are called by one goroutine, the notifier, so that a
+	// slow one never holds up a port. Events wait in notices; changes are
+	// a flag, changes, so none is lost.
 	notices  chan func()
+	changes  chan struct{}
 	stop     chan struct{}
 	stopOnce sync.Once
 	notifier sync.WaitGroup
@@ -204,7 +211,7 @@ func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
 		ports = append(ports, &port{n: n, ports: p, l: l})
 	}
 	p.ports = ports
-	p.notices, p.stop = make(chan func(), maxNotices), make(chan struct{})
+	p.notices, p.changes, p.stop = make(chan func(), maxNotices), make(chan struct{}, 1), make(chan struct{})
 	p.notifier.Go(p.notify)
 	for _, port := range ports {
 		go port.l.Serve(port.admit)
@@ -218,11 +225,15 @@ func (p *Ports) notify() {
 		select {
 		case f := <-p.notices:
 			f()
+		case <-p.changes:
+			p.Change()
 		case <-p.stop:
 			for {
 				select {
 				case f := <-p.notices:
 					f()
+				case <-p.changes:
+					p.Change()
 				default:
 					return
 				}
@@ -244,13 +255,15 @@ func (p *Ports) queue(f func()) {
 // has taken what is queued for it, or after drainTimeout. No callback is
 // called once Close returns.
 func (p *Ports) Close() {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.closed = true
 		port.l.Close()
 		port.mu.Unlock()
 	}
-	p.Detach()
+	p.detach()
 	var clients []*end
 	for _, port := range p.ports {
 		port.mu.Lock()
@@ -276,6 +289,8 @@ func (p *Ports) Close() {
 // each port with a client connects to its socket, which gives the guest
 // carrier.
 func (p *Ports) Attach(rundir string) {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = filepath.Join(rundir, Socket(port.n))
@@ -293,6 +308,12 @@ func (p *Ports) Attach(rundir string) {
 // drainTimeout) before Detach returns, so it reaches clients before the
 // next QEMU's. Clients stay connected, for the next QEMU.
 func (p *Ports) Detach() {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	p.detach()
+}
+
+func (p *Ports) detach() {
 	var guests []*end
 	for _, port := range p.ports {
 		port.mu.Lock()
@@ -345,7 +366,10 @@ func (p *Ports) event(msgs ...string) {
 
 func (p *Ports) changed() {
 	if p.Change != nil {
-		p.queue(p.Change)
+		select {
+		case p.changes <- struct{}{}:
+		default:
+		}
 	}
 }
 
