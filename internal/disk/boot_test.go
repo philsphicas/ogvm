@@ -157,6 +157,8 @@ func TestTrial(t *testing.T) {
 		// The boot order would not fall back to the slot that booted.
 		{"no fall back in the order", with(installed, "ORDER", "platypus_1"), "platypus_1", false},
 		{"a fall back marked bad", with(installed, "platypus_0_OK", "0", "platypus_0_BOOTED", "0"), "platypus_1", false},
+		// RAUC marks a slot bad before its stale BOOTED is cleared.
+		{"a fall back marked bad that booted", with(installed, "platypus_0_OK", "0"), "platypus_1", false},
 	} {
 		// As the attempt leaves the environment.
 		env := with(tc.previous, tc.slot+"_TRY", "1", tc.slot+"_BOOTED", "0")

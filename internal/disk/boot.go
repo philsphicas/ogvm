@@ -652,13 +652,13 @@ func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools T
 // before the attempt, was a newly installed slot's trial that the firmware
 // falls back from: whether, with the environment env the attempt left
 // (slot on trial and not booted), the boot order picks another slot, one
-// that has booted.
+// that has booted and is not marked bad.
 func trial(previous, env map[string]string, slot string) bool {
 	if previous[slot+"_BOOTED"] == "1" {
 		return false
 	}
 	next, err := selectSlot(env)
-	return err == nil && next != slot && env[next+"_BOOTED"] == "1"
+	return err == nil && next != slot && slotState(env, next) == SlotBooted
 }
 
 func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
