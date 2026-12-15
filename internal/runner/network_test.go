@@ -211,16 +211,22 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 }
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
+	// Any free ports, for the NAT port's forwards.
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: 0, Guest: 22}, {Host: 0, Guest: 443}}
 	for _, tc := range []struct {
-		env   map[string]string
-		hello bool
+		env map[string]string
+		// ports are those the hello names; empty for no hello.
+		ports string
 	}{
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
+		// The NAT port's interface is left alone.
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, `"ports":["net1","net2"]`},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, `"ports":["net1","net2","net3"]`},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, ""},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
@@ -232,13 +238,14 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		r, _ := testRunner(t, tc.env)
+		r.inContainer = true
 		r.links = conn.(*net.UnixConn)
 		r.hello()
 		_ = r.links.Close()
 		buf := make([]byte, 4096)
 		n, _ := supervisor.Read(buf)
 		_ = supervisor.Close()
-		if got := n > 0 && strings.Contains(string(buf[:n]), `"net3"`); got != tc.hello {
+		if got := string(buf[:max(n, 0)]); tc.ports == "" && got != "" || tc.ports != "" && !strings.Contains(got, tc.ports) {
 			t.Errorf("%v: hello %q", tc.env, buf[:n])
 		}
 	}
@@ -423,5 +430,132 @@ func TestCarrierHold(t *testing.T) {
 		if got := carrierHold(tc.p, tc.plan, "net3"); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestWireContainerNAT(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	env := map[string]string{"OGVM_NET3_LINK": "nat"}
+	r, _ := testRunner(t, env)
+	r.inContainer = true
+	var err error
+	if r.settings, _, err = config.Parse(env, true); err != nil {
+		t.Fatal(err)
+	}
+	// Taken: the error says which port.
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = l.Close() }()
+	taken := l.Addr().(*net.TCPAddr).Port
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: taken, Guest: 22}, {Host: 443, Guest: 443}}
+	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("OGVM_NET3_LINK: QEMU, as UID %d, cannot listen on the container's TCP port %d", os.Getuid(), taken)) {
+		t.Fatal(err)
+	}
+	free := func() int {
+		l, err := net.Listen("tcp4", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+	ssh, https := free(), free()
+	containerForwards = []qemu.Forward{{Host: ssh, Guest: 22}, {Host: https, Guest: 443}}
+	mach := &machine{model: m}
+	if err := r.wire(mach); err != nil {
+		t.Fatal(err)
+	}
+	defer mach.links.Close()
+	nat := mach.ports[2].backend.NAT
+	if nat == nil || nat.Listen != netip.IPv4Unspecified() || nat.Subnet.String() != "10.0.4.0/24" || !mach.ports[2].linked ||
+		mach.ports[2].link != fmt.Sprintf("NAT 10.0.4.0/24, SSH on the container's port %d, HTTPS on its port %d", ssh, https) {
+		t.Fatalf("%+v", mach.ports[2])
+	}
+	if mach.ports[0].backend.NAT != nil || mach.ports[0].linked {
+		t.Fatalf("%+v", mach.ports[0])
+	}
+}
+
+func TestNothingWhenNATCannotListen(t *testing.T) {
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = l.Close() }()
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: l.Addr().(*net.TCPAddr).Port, Guest: 22}, {Host: 443, Guest: 443}}
+	supervisor, theirs, err := netwire.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = supervisor.Close() }()
+	conn, err := net.FileConn(theirs)
+	_ = theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := testRunner(t, map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"})
+	r.inContainer = true
+	r.links = conn.(*net.UnixConn)
+	r.hello()
+	_ = r.links.Close()
+	if n, _ := supervisor.Read(make([]byte, 4096)); n > 0 {
+		t.Fatal("hello sent for a start that will fail")
+	}
+	// Nor is anything prepared.
+	r.links = nil
+	if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot listen on the container's TCP port") {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
+		t.Fatalf("prepared %v", entries)
+	}
+}
+
+func TestOverlapping(t *testing.T) {
+	addr := func(s string) net.Addr {
+		ip, n, _ := net.ParseCIDR(s)
+		n.IP = ip
+		return n
+	}
+	addrs := []net.Addr{addr("127.0.0.1/8"), addr("fe80::1/64"), addr("10.0.0.5/16")}
+	if got := overlapping(netip.MustParsePrefix("10.0.4.0/24"), addrs); got != "10.0.0.5/16" {
+		t.Fatal(got)
+	}
+	if got := overlapping(netip.MustParsePrefix("10.1.4.0/24"), addrs); got != "" {
+		t.Fatal(got)
+	}
+}
+
+func TestLinksBesideNAT(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	r, _ := testRunner(t, map[string]string{})
+	r.inContainer = true
+	nat := qemu.Backend{NAT: &qemu.NAT{Subnet: qemu.NATSubnet(0)}}
+	mach := &machine{model: m, vm: testVM(), provisioned: true,
+		ports: []port{{name: "net1", backend: nat, linked: true}, {name: "net2"}, {name: "net3"}}}
+	// The supervisor follows only the other ports, net2 and net3.
+	if !r.applyLinks(mach, []netwire.State{{Port: "net2"}, {Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500}}, true, "") {
+		t.Fatal("no change")
+	}
+	if !mach.ports[0].linked || mach.ports[0].backend.NAT == nil || mach.ports[1].linked || !mach.ports[2].linked {
+		t.Fatalf("%+v", mach.ports)
+	}
+	links := map[string]bool{}
+	call := func(_ string, arguments any) (json.RawMessage, error) {
+		args := arguments.(map[string]any)
+		links[args["name"].(string)] = args["up"].(bool)
+		return nil, nil
+	}
+	if err := r.setCarrier(mach, call); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(links) != "map[nic0:true nic1:false nic2:true]" {
+		t.Fatal(links)
 	}
 }

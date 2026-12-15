@@ -41,6 +41,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := s.CheckPorts(m); err != nil {
 		return nil, err
 	}
+	if err := r.checkContainerNAT(m); err != nil {
+		return nil, err
+	}
 	if err := s.CheckProvisioning(); err != nil {
 		return nil, err
 	}

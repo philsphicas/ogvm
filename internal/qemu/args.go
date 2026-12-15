@@ -69,13 +69,15 @@ type NAT struct {
 	// Subnet is the port's own network; the router is its .2, the DNS
 	// server its .3, and the guest gets .15 onwards.
 	Subnet netip.Prefix
-	// Forwards are the TCP connections to the host's loopback address
-	// that are passed on to the guest.
+	// Forwards are the TCP connections to the host's Listen address that
+	// are passed on to the guest.
 	Forwards []Forward
+	// Listen is the address the forwards listen on: 127.0.0.1 if unset.
+	Listen netip.Addr
 }
 
-// Forward passes TCP connections to 127.0.0.1:Host on to the guest's
-// port Guest.
+// Forward passes TCP connections to the NAT's Listen address, port Host,
+// on to the guest's port Guest.
 type Forward struct{ Host, Guest int }
 
 // NATSubnet is the subnet of network port i (0 for net1) on NAT: net1 has
@@ -124,11 +126,18 @@ func (b Backend) netdev(id string, i int) (string, error) {
 		}
 		netdev := fmt.Sprintf("user,id=%s,net=%s,host=%s,dns=%s,dhcpstart=%s,ipv6=off",
 			id, subnet, host(subnet, 2), host(subnet, 3), host(subnet, 15))
+		listen := b.NAT.Listen
+		if !listen.IsValid() {
+			listen = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+		}
+		if !listen.Is4() {
+			return "", fmt.Errorf("invalid NAT listen address %s", listen)
+		}
 		for _, f := range b.NAT.Forwards {
 			if f.Host < 1 || f.Host > 65535 || f.Guest < 1 || f.Guest > 65535 {
 				return "", fmt.Errorf("invalid forward %d to %d", f.Host, f.Guest)
 			}
-			netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:%d", f.Host, f.Guest)
+			netdev += fmt.Sprintf(",hostfwd=tcp:%s:%d-:%d", listen, f.Host, f.Guest)
 		}
 		return netdev, nil
 	}

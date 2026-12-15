@@ -75,7 +75,8 @@ func (l Link) String() string {
 
 // Port is the settings of one network port.
 type Port struct {
-	// Link is OGVM_NETn_LINK, natively.
+	// Link is OGVM_NETn_LINK: natively, any; in a container, only bare
+	// nat.
 	Link Link
 	// Addr is OGVM_NETn_ADDR, if valid.
 	Addr netip.Prefix
@@ -84,8 +85,9 @@ type Port struct {
 }
 
 // parseNetwork reads the per-port variables into s.Ports. In a container,
-// links are ignored with a warning. Errors in the addresses are kept for
-// CheckAddressing, since they matter only until provisioning is done.
+// a link other than bare nat is ignored with a warning, and at most one
+// port has nat. Errors in the addresses are kept for CheckAddressing,
+// since they matter only until provisioning is done.
 func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]string, error) {
 	var names []string
 	for name := range env {
@@ -114,9 +116,12 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		port := s.Ports[n]
 		switch suffix {
 		case suffixLink:
-			if inContainer {
+			if inContainer && value != "nat" {
 				// The port number is still checked against the model.
-				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container: link the container's interface net%d instead", name, n))
+				if value != "" {
+					warnings = append(warnings, fmt.Sprintf("%s=%q is ignored in a container: link the container's interface net%d instead, "+
+						"or set %s=nat for QEMU's NAT, with the container's TCP ports 22 and 443 forwarded to the guest's SSH and HTTPS", name, value, n, name))
+				}
 				s.Ports[n] = port
 				continue
 			}
@@ -138,6 +143,11 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 	}
 	if err := checkLinks(s.Ports); err != nil {
 		return warnings, err
+	}
+	if inContainer {
+		if err := checkContainerNAT(s.Ports); err != nil {
+			return warnings, err
+		}
 	}
 	addrErrs = append(addrErrs, checkGateways(env, s.Ports)...)
 	s.addressing = errors.Join(addrErrs...)
@@ -216,6 +226,21 @@ func checkLinks(ports map[int]Port) error {
 			}
 			forwards[port] = EnvNet(n, suffixLink)
 		}
+	}
+	return nil
+}
+
+// checkContainerNAT rejects more than one nat port in a container: each
+// forwards the container's ports 22 and 443.
+func checkContainerNAT(ports map[int]Port) error {
+	var nat []string
+	for _, n := range sortedPorts(ports) {
+		if ports[n].Link.Kind == LinkNAT {
+			nat = append(nat, EnvNet(n, suffixLink))
+		}
+	}
+	if len(nat) > 1 {
+		return fmt.Errorf("%s are nat: in a container, only one port can have nat, which forwards the container's TCP ports 22 and 443 to the guest", strings.Join(nat, " and "))
 	}
 	return nil
 }

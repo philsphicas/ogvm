@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -37,8 +38,8 @@ type port struct {
 }
 
 // wire decides what each of the model's ports is joined to for this run:
-// in a container, the interface named after the port, if it can be wired;
-// natively, OGVM_NETn_LINK.
+// in a container, the interface named after the port, if it can be wired,
+// or NAT; natively, OGVM_NETn_LINK.
 func (r *runner) wire(m *machine) error {
 	if err := r.settings.CheckPorts(m.model); err != nil {
 		return err
@@ -48,6 +49,9 @@ func (r *runner) wire(m *machine) error {
 		m.ports[i].name = p.Name
 	}
 	if r.inContainer {
+		if err := r.wireContainerNAT(m); err != nil {
+			return err
+		}
 		return r.wireContainer(m)
 	}
 	for i := range m.model.Ports {
@@ -74,8 +78,8 @@ func (r *runner) wire(m *machine) error {
 				if f.host == 0 {
 					continue
 				}
-				if err := checkForward(f.host); err != nil {
-					return fmt.Errorf("%s: %w", name, err)
+				if err := checkForward(loopback, f.host); err != nil {
+					return fmt.Errorf("%s: cannot forward host port %d: %w", name, f.host, err)
 				}
 				nat.Forwards = append(nat.Forwards, qemu.Forward{Host: f.host, Guest: f.guest})
 				text = append(text, fmt.Sprintf("%s on 127.0.0.1:%d", f.service, f.host))
@@ -88,6 +92,86 @@ func (r *runner) wire(m *machine) error {
 		m.ports[i].linked = true
 	}
 	return nil
+}
+
+// containerForwards are the forwards of a container's NAT port: the
+// container's TCP ports 22 and 443, on all its addresses, to the guest's
+// SSH and HTTPS.
+var containerForwards = []qemu.Forward{{Host: 22, Guest: 22}, {Host: 443, Guest: 443}}
+
+// wireContainerNAT gives the container's NAT port, if any, QEMU's NAT,
+// listening on all of the container's addresses.
+func (r *runner) wireContainerNAT(m *machine) error {
+	if err := r.checkContainerNAT(m.model); err != nil {
+		return err
+	}
+	for i := range m.ports {
+		if r.settings.Ports[i+1].Link.Kind != config.LinkNAT {
+			continue
+		}
+		nat := &qemu.NAT{Subnet: qemu.NATSubnet(i), Listen: netip.IPv4Unspecified(), Forwards: containerForwards}
+		addrs, _ := net.InterfaceAddrs()
+		if overlap := overlapping(nat.Subnet, addrs); overlap != "" {
+			r.logf("warning: %s: the NAT subnet %s overlaps the container's address %s: the guest cannot reach that network through it", m.ports[i].name, nat.Subnet, overlap)
+		}
+		m.ports[i].backend = qemu.Backend{NAT: nat}
+		m.ports[i].link = fmt.Sprintf("NAT %s, SSH on the container's port %d, HTTPS on its port %d", nat.Subnet, nat.Forwards[0].Host, nat.Forwards[1].Host)
+		m.ports[i].linked = true
+	}
+	return nil
+}
+
+// checkContainerNAT checks that QEMU, as this user, can listen on the
+// container NAT port's forwards, if there is one.
+func (r *runner) checkContainerNAT(m model.Model) error {
+	if !r.inContainer {
+		return nil
+	}
+	for i := range m.Ports {
+		if r.settings.Ports[i+1].Link.Kind != config.LinkNAT {
+			continue
+		}
+		for _, f := range containerForwards {
+			if err := checkForward(netip.IPv4Unspecified(), f.Host); err != nil {
+				err = fmt.Errorf("%s: QEMU, as UID %d, cannot listen on the container's TCP port %d: %w", config.EnvNet(i+1, "LINK"), os.Getuid(), f.Host, err)
+				if errors.Is(err, unix.EACCES) {
+					err = fmt.Errorf("%w; ports below 1024 need net.ipv4.ip_unprivileged_port_start=0 in the container (Docker's default; docker run --sysctl sets it)", err)
+				}
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// overlapping returns the first of addrs, such as net.InterfaceAddrs's,
+// in subnet, or "" if none is.
+func overlapping(subnet netip.Prefix, addrs []net.Addr) string {
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if p, err := netip.ParsePrefix(n.String()); err == nil && p.Overlaps(subnet) {
+				return p.String()
+			}
+		}
+	}
+	return ""
+}
+
+// containerPorts returns the names of the ports that follow the
+// container's interfaces, and the others, the NAT port's, with why its
+// interface is ignored.
+func (r *runner) containerPorts(m model.Model) (names []string, ignored map[string]string) {
+	for i, p := range m.Ports {
+		if r.settings.Ports[i+1].Link.Kind == config.LinkNAT {
+			if ignored == nil {
+				ignored = map[string]string{}
+			}
+			ignored[p.Name] = fmt.Sprintf("%s=nat", config.EnvNet(i+1, "LINK"))
+			continue
+		}
+		names = append(names, p.Name)
+	}
+	return names, ignored
 }
 
 // hello tells the privileged supervisor, if any, the ports it expects the
@@ -104,7 +188,7 @@ func (r *runner) hello() {
 		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
-	if err != nil || r.settings.CheckPorts(m) != nil {
+	if err != nil || r.settings.CheckPorts(m) != nil || r.checkContainerNAT(m) != nil {
 		return
 	}
 	if !provisioning.Complete && !r.optingOut(provisioning) {
@@ -112,10 +196,7 @@ func (r *runner) hello() {
 			return
 		}
 	}
-	names := make([]string, len(m.Ports))
-	for i, p := range m.Ports {
-		names[i] = p.Name
-	}
+	names, _ := r.containerPorts(m)
 	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
 	if err == nil {
 		_ = tun.Close()
@@ -128,19 +209,16 @@ func (r *runner) hello() {
 // privileges are what a container needs for its links to be wired.
 const privileges = "--cap-add NET_ADMIN and --device /dev/net/tun"
 
-// wireContainer gives each port the TAP that the privileged supervisor
-// joins to the container's interface named after the port. Without the
-// supervisor, or its privileges, the ports have no backend, and a link
-// that appears is reported.
+// wireContainer gives each port but the NAT port the TAP that the
+// privileged supervisor joins to the container's interface named after
+// the port. Without the supervisor, or its privileges, the ports have no
+// backend, and a link that appears is reported.
 func (r *runner) wireContainer(m *machine) error {
-	names := make([]string, len(m.ports))
-	for i, p := range m.ports {
-		names[i] = p.name
-	}
+	names, ignored := r.containerPorts(m.model)
 	conn := r.links
 	r.links = nil
 	if conn == nil {
-		m.links = netwire.Watch(names, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf)
+		m.links = netwire.Watch(names, ignored, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf)
 		return nil
 	}
 	// QEMU, as this user, opens the TAPs through /dev/net/tun.
@@ -151,11 +229,11 @@ func (r *runner) wireContainer(m *machine) error {
 		if errors.Is(err, os.ErrNotExist) {
 			reason = "the container has no /dev/net/tun; recreate the container with " + privileges
 		}
-		m.links = netwire.Watch(names, reason, r.logf)
+		m.links = netwire.Watch(names, ignored, reason, r.logf)
 		return nil
 	}
 	_ = tun.Close()
-	client, err := netwire.Request(conn, names)
+	client, err := netwire.Request(conn, names, ignored)
 	if err != nil {
 		return err
 	}
@@ -167,8 +245,10 @@ func (r *runner) wireContainer(m *machine) error {
 		return nil
 	}
 	for i, p := range m.ports {
-		m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
-		m.ports[i].tapIndex = client.TAPs[p.name]
+		if index, ok := client.TAPs[p.name]; ok {
+			m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
+			m.ports[i].tapIndex = index
+		}
 	}
 	return nil
 }
@@ -186,9 +266,10 @@ func (r *runner) updateLinks(m *machine) bool {
 // unwired why not.
 func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwired string) bool {
 	changed := false
-	for i, st := range states {
-		if i >= len(m.ports) || st.Port != m.ports[i].name {
-			break
+	for _, st := range states {
+		i := slices.IndexFunc(m.ports, func(p port) bool { return p.name == st.Port })
+		if i < 0 {
+			continue
 		}
 		p := &m.ports[i]
 		old := p.state
@@ -381,14 +462,17 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// checkForward checks that QEMU can listen on 127.0.0.1:port.
-func checkForward(port int) error {
-	l, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", port))
+// checkForward checks that QEMU, as this user, can listen on addr:port.
+func checkForward(addr netip.Addr, port int) error {
+	l, err := net.Listen("tcp4", netip.AddrPortFrom(addr, uint16(port)).String())
 	if err != nil {
-		return fmt.Errorf("cannot forward host port %d: %w", port, err)
+		return err
 	}
 	return l.Close()
 }
+
+// loopback is where native NAT forwards listen.
+var loopback = netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 // tapAccess reports whether a process can attach to a TAP without
 // CAP_NET_ADMIN: it must be the TAP's owner, if the TAP has one (not -1),

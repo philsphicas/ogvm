@@ -63,19 +63,28 @@ func TestParseLinksRejects(t *testing.T) {
 	}
 }
 
-func TestLinksIgnoredInContainer(t *testing.T) {
-	s, warnings, err := Parse(map[string]string{"OGVM_NET1_LINK": "bridge:br0", "OGVM_NET2_LINK": "nat"}, true)
-	if err != nil || len(s.Ports) != 2 || s.Ports[1].Link.Kind != LinkNone || s.Ports[2].Link.Kind != LinkNone {
+func TestLinksInContainer(t *testing.T) {
+	s, warnings, err := Parse(map[string]string{"OGVM_NET1_LINK": "tap:ogvm0", "OGVM_NET2_LINK": "nat:ssh=2222", "OGVM_NET3_LINK": "nat"}, true)
+	if err != nil || len(s.Ports) != 3 || s.Ports[1].Link.Kind != LinkNone || s.Ports[2].Link.Kind != LinkNone ||
+		s.Ports[3].Link != (Link{Kind: LinkNAT}) {
 		t.Fatal(err, s.Ports)
+	}
+	if len(warnings) != 2 || !strings.Contains(warnings[0], `OGVM_NET1_LINK="tap:ogvm0" is ignored in a container`) ||
+		!strings.Contains(warnings[1], `OGVM_NET2_LINK="nat:ssh=2222" is ignored`) {
+		t.Fatal(warnings)
 	}
 	// The port number still counts.
 	m, _ := model.Lookup("OM2248-10G")
-	s, _, _ = Parse(map[string]string{"OGVM_NET4_LINK": "nat"}, true)
+	s, _, _ = Parse(map[string]string{"OGVM_NET4_LINK": "bridge:br0"}, true)
 	if s.CheckPorts(m) == nil {
 		t.Fatal("net4 accepted in a container")
 	}
-	if len(warnings) != 2 || !strings.Contains(warnings[0], "OGVM_NET1_LINK is ignored in a container") {
-		t.Fatal(warnings)
+	_, _, err = Parse(map[string]string{"OGVM_NET1_LINK": "nat", "OGVM_NET3_LINK": "nat"}, true)
+	if err == nil || !strings.Contains(err.Error(), "OGVM_NET1_LINK and OGVM_NET3_LINK are nat") {
+		t.Fatal(err)
+	}
+	if _, _, err := Parse(map[string]string{"OGVM_NET1_LINK": "nat", "OGVM_NET3_LINK": "nat"}, false); err != nil {
+		t.Fatal(err)
 	}
 }
 

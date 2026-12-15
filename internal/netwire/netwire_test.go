@@ -92,7 +92,7 @@ func TestWiring(t *testing.T) {
 	defer func() { cancel(); <-ran }()
 	go func() {
 		defer close(ran)
-		New(ports, taps, t.Logf).Run(ctx, func(s []State) {
+		New(ports, nil, taps, t.Logf).Run(ctx, func(s []State) {
 			select {
 			case states <- s:
 			case <-ctx.Done():
@@ -437,7 +437,7 @@ func TestProtocol(t *testing.T) {
 		defer close(served)
 		Serve(context.Background(), ours, 1000, 1000, t.Logf)
 	}()
-	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"})
+	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -518,7 +518,7 @@ func TestRenameBetweenPorts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	w := New(ports, taps, t.Logf)
+	w := New(ports, nil, taps, t.Logf)
 	addVeth(t, "net2", "peer2", 1500)
 	if s, err := w.Reconcile(); err != nil || !s[1].Wired {
 		t.Fatal(s, err)
@@ -611,7 +611,7 @@ func TestLockTakenOnRequest(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond)
 	_ = other.Close()
-	c, err := Request(conn.(*net.UnixConn), []string{"net1"})
+	c, err := Request(conn.(*net.UnixConn), []string{"net1"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -667,10 +667,31 @@ func TestQuietOnceLocked(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	c, err := Request(conn.(*net.UnixConn), []string{"net1"})
+	c, err := Request(conn.(*net.UnixConn), []string{"net1"}, nil)
 	if err != nil || c.TAPs == nil {
 		t.Fatal(c, err)
 	}
 	c.Close()
 	<-served
+}
+
+func TestNoteIgnored(t *testing.T) {
+	var logged []string
+	w := New([]string{"net1", "net2"}, map[string]string{"net3": "OGVM_NET3_LINK=nat"}, nil, func(format string, args ...any) {
+		logged = append(logged, fmt.Sprintf(format, args...))
+	})
+	link := func(name string) netlink.Link { return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}} }
+	both := map[string]netlink.Link{"net1": link("net1"), "net3": link("net3"), "eth1": link("eth1")}
+	w.noteOthers(both)
+	w.noteOthers(both)
+	want := []string{
+		"warning: the interface eth1 is not connected to the VM: only interfaces named after its ports (net1, net2) are",
+		"warning: the interface net3 is not connected to the VM: OGVM_NET3_LINK=nat",
+	}
+	if strings.Join(logged, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("%q", logged)
+	}
+	if checkIgnored([]string{"net1"}, map[string]string{"net1": "x"}) == nil || checkIgnored([]string{"net1"}, map[string]string{"eth0": "x"}) == nil {
+		t.Fatal("invalid ignored ports accepted")
+	}
 }

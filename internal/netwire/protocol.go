@@ -21,6 +21,8 @@ const EnvFD = "_OGVM_LINKS_FD"
 // request is the runner's one request: the VM's ports.
 type request struct {
 	Ports []string `json:"ports"`
+	// Ignored maps other ports, whose interfaces are left alone, to why.
+	Ignored map[string]string `json:"ignored,omitempty"`
 	// Hello: the ports are only those the runner expects, sent before its
 	// preparation; TUN says whether it, and so QEMU, can open
 	// /dev/net/tun. The request proper follows.
@@ -112,7 +114,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 			return
 		}
 		req = request{}
-		if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil {
+		if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil || checkIgnored(req.Ports, req.Ignored) != nil {
 			logf("warning: the runner sent an invalid link request")
 			return
 		}
@@ -187,7 +189,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 			}
 		}
 	}()
-	New(req.Ports, taps, logf).Run(ctx, func(states []State) {
+	New(req.Ports, req.Ignored, taps, logf).Run(ctx, func(states []State) {
 		if send(message{States: states}) != nil {
 			cancel()
 		}
@@ -283,13 +285,15 @@ func Hello(conn *net.UnixConn, ports []string, tun bool) error {
 }
 
 // Request asks the supervisor on conn, from Take, for ports' TAPs, and
-// returns the client that follows their links. It takes over conn.
-func Request(conn *net.UnixConn, ports []string) (*Client, error) {
-	return newClient(conn, ports)
+// returns the client that follows their links. The interfaces named after
+// the ignored ports are left alone, with a warning saying why. It takes
+// over conn.
+func Request(conn *net.UnixConn, ports []string, ignored map[string]string) (*Client, error) {
+	return newClient(conn, ports, ignored)
 }
 
-func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
-	data, err := json.Marshal(request{Ports: ports})
+func newClient(conn *net.UnixConn, ports []string, ignored map[string]string) (*Client, error) {
+	data, err := json.Marshal(request{Ports: ports, Ignored: ignored})
 	if err != nil {
 		return nil, err
 	}
@@ -325,13 +329,14 @@ func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
 }
 
 // Watch reports ports' interfaces without wiring them, for a runner
-// without a supervisor; unwired says why they cannot be wired.
-func Watch(ports []string, unwired string, logf func(string, ...any)) *Client {
+// without a supervisor; unwired says why they cannot be wired. Interfaces
+// named after the ignored ports are reported as such.
+func Watch(ports []string, ignored map[string]string, unwired string, logf func(string, ...any)) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &Client{Unwired: unwired, stop: cancel, changed: make(chan struct{}, 1), done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
-		New(ports, nil, logf).Run(ctx, c.update)
+		New(ports, ignored, nil, logf).Run(ctx, c.update)
 	}()
 	return c
 }
