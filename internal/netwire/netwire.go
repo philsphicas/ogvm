@@ -171,6 +171,9 @@ type Wirer struct {
 	failed map[string]failure
 	// noted are the interfaces already reported as not connected.
 	noted map[string]bool
+	// known maps a port to the interface it was last wired with, or
+	// tried to be: only another one is new, and brought up.
+	known map[string]int
 	// stale maps interfaces that were wired, and no longer are, to their
 	// port, until their redirect is removed; meanwhile, neither that port
 	// nor the interface is wired again.
@@ -193,7 +196,7 @@ var retry = 30 * time.Second
 // port's interface to the port's TAP; without, it only reports them.
 func New(ports []string, taps TAPs, logf func(string, ...any)) *Wirer {
 	return &Wirer{ports: ports, taps: taps, privileged: taps != nil, logf: logf,
-		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[int]string{}}
+		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[int]string{}, known: map[string]int{}}
 }
 
 // Reconcile wires each port whose interface is present and not yet wired,
@@ -203,11 +206,19 @@ func (w *Wirer) Reconcile() ([]State, error) {
 	if err != nil {
 		return nil, err
 	}
+	owned := map[int]bool{}
+	for _, index := range w.taps {
+		owned[index] = true
+	}
 	byName := map[string]netlink.Link{}
 	byIndex := map[int]netlink.Link{}
 	for _, l := range links {
-		byName[l.Attrs().Name] = l
 		byIndex[l.Attrs().Index] = l
+		// A TAP of the wiring's is never a port's link, whatever its
+		// name.
+		if !owned[l.Attrs().Index] {
+			byName[l.Attrs().Name] = l
+		}
 	}
 	w.noteOthers(byName)
 	tapOf := func(p string) netlink.Link {
@@ -270,8 +281,10 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 			return s
 		}
 		// Only an interface new to the wiring is brought up: one that is
-		// being repaired was down by someone's choice.
-		if err := wire(link, tap, w.wired[p] != current); err != nil {
+		// being repaired, or tried again, was down by someone's choice.
+		up := w.known[p] != current.link
+		w.known[p] = current.link
+		if err := wire(link, tap, up); err != nil {
 			// Nothing half-wired stays.
 			if unredirect(link) != nil {
 				w.stale[current.link] = p

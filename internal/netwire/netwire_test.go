@@ -542,6 +542,21 @@ func TestRenameBetweenPorts(t *testing.T) {
 	if own, _, _ := ours(tap2); len(own) != 0 {
 		t.Fatalf("net2's TAP still leads somewhere: %v", own)
 	}
+
+	// A TAP renamed after a port is still no port's link.
+	if err := netlink.LinkSetDown(tap2); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(tap2, "net2"); err != nil {
+		t.Fatal(err)
+	}
+	s, err = w.Reconcile()
+	if err != nil || s[1].Present || !s[0].Wired {
+		t.Fatal(s, err)
+	}
+	if own, _, _ := ours(tap2); len(own) != 0 {
+		t.Fatalf("the renamed TAP was wired: %v", own)
+	}
 }
 
 // TestQuiesce keeps the container's stack off interfaces that may be
