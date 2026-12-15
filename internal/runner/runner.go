@@ -350,6 +350,9 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	return nil
 }
 
+// ignoredWithOptOut notes addressing that the opt-out leaves unapplied.
+const ignoredWithOptOut = "OGVM_NETn_ADDR and _GATEWAY are ignored: provisioning is opted out"
+
 // toRecorded converts requested addresses for vm.json.
 func toRecorded(addrs []config.Address) []vmdir.Address {
 	var recorded []vmdir.Address
@@ -776,8 +779,8 @@ func (r *runner) planProvisioning(m *machine) error {
 	// Opting out is possible only before a password change has started.
 	if r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == "" {
 		r.logf("first boot: %s is empty: provisioning nothing", config.EnvRootPassword)
-		if len(r.settings.Addressing()) > 0 {
-			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: provisioning is opted out")
+		if r.settings.AddressingSet() {
+			r.logf("note: %s", ignoredWithOptOut)
 		}
 		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		return m.vm.Save(r.dir)

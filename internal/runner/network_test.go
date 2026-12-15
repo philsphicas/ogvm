@@ -319,3 +319,17 @@ func TestProgressRecords(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestAddressingIgnoredWithOptOut(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	for _, env := range []map[string]string{{"OGVM_NET1_ADDR": "10.0.0.2/24"}, {"OGVM_NET1_ADDR": "bad"}, {"OGVM_NET1_GATEWAY": "10.0.0.1"}} {
+		env[config.EnvRootPassword] = ""
+		r, log := testRunner(t, env)
+		// A directory that cannot be saved to: the note comes first.
+		mach := &machine{model: m, vm: &vmdir.VM{}}
+		_ = r.planProvisioning(mach)
+		if !strings.Contains(log.String(), ignoredWithOptOut) {
+			t.Errorf("%v: %s", env, log.String())
+		}
+	}
+}

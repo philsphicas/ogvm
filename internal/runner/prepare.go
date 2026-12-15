@@ -112,6 +112,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	if s.OptOut {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		if s.AddressingSet() {
+			r.logf("note: %s", ignoredWithOptOut)
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())
