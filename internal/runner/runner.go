@@ -5,7 +5,9 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -337,6 +339,18 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
 		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
 	}
+	if s.StartupConfig != "" {
+		switch {
+		case p.OptedOut:
+			r.logf("note: %s is ignored: this VM was created with provisioning opted out", config.EnvStartupConfig)
+		case !p.StartupConfigApplied || r.startupConfigSum() != p.StartupConfig:
+			done := ""
+			if text := startupConfigText(p); text != "" {
+				done = " and " + text
+			}
+			r.logf("note: %s is ignored: first-boot provisioning was already done%s", config.EnvStartupConfig, done)
+		}
+	}
 	// Invalid ones count too: they no longer matter, but are not used.
 	if s.AddressingSet() {
 		requested := addressesText(toRecorded(s.Addressing()))
@@ -348,6 +362,29 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 		}
 	}
 	return nil
+}
+
+// startupConfigSum is the SHA256 of the startup config that
+// OGVM_STARTUP_CONFIG gives, or empty if there is none or it cannot be read.
+func (r *runner) startupConfigSum() string {
+	startup, err := r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+	if err != nil || startup == nil {
+		return ""
+	}
+	sum := sha256.Sum256(startup)
+	return hex.EncodeToString(sum[:])
+}
+
+// startupConfigText describes the startup config that provisioning p
+// applied, if any, as in "applied the startup config sha256 ...".
+func startupConfigText(p vmdir.Provisioning) string {
+	switch {
+	case p.StartupConfigApplied:
+		return "applied the startup config sha256 " + p.StartupConfig
+	case p.StartupConfigPartial:
+		return "may have applied part of the startup config sha256 " + p.StartupConfig + " (its import was interrupted)"
+	}
+	return ""
 }
 
 // ignoredWithOptOut notes addressing that the opt-out leaves unapplied.
@@ -806,6 +843,9 @@ func (r *runner) planProvisioning(m *machine) error {
 		if r.settings.AddressingSet() {
 			r.logf("note: %s", ignoredWithOptOut)
 		}
+		if r.settings.StartupConfig != "" {
+			r.logf("note: %s is ignored: provisioning is opted out", config.EnvStartupConfig)
+		}
 		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		return m.vm.Save(r.dir)
 	}
@@ -815,7 +855,10 @@ func (r *runner) planProvisioning(m *machine) error {
 		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
 		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gives %s", orNone(addressesText(p.Addresses)))
 	}
-	plan, err := r.provisioningPlan(p, m.model)
+	if (p.StartupConfigApplied || p.StartupConfigPartial) && r.settings.StartupConfig != "" && r.startupConfigSum() != p.StartupConfig {
+		r.logf("note: %s is ignored: first-boot provisioning already %s", config.EnvStartupConfig, startupConfigText(p))
+	}
+	plan, err := r.provisioningPlan(p, m.model, m.vm.Firmware.Version)
 	if err != nil {
 		return err
 	}
@@ -830,9 +873,10 @@ func (r *runner) optingOut(p vmdir.Provisioning) bool {
 }
 
 // provisioningPlan returns what pending first-boot provisioning p, not
-// opted out of, sets on a guest of model mod, from its records and the
-// settings, which it checks.
-func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provision.Plan, error) {
+// opted out of, sets on a guest of model mod running firmware version
+// (empty if not yet known), from its records and the settings, which it
+// checks.
+func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model, version string) (provision.Plan, error) {
 	// Only the steps still to do need their settings.
 	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: mod.FactoryStatic}
 	if !p.AddressesDone && p.Addresses == nil {
@@ -864,6 +908,16 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 			return provision.Plan{}, fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
 		}
 		plan.Hostname = hostname
+	}
+	if !p.StartupConfigApplied && !p.StartupConfigPartial {
+		startup, err := r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+		if err != nil {
+			return provision.Plan{}, err
+		}
+		if err := config.CheckStartupConfig(startup, mod.Name, version); err != nil {
+			return provision.Plan{}, err
+		}
+		plan.StartupConfig = startup
 	}
 	return plan, nil
 }
@@ -1454,7 +1508,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 // progressOf is provisioning's progress, as vm.json records it.
 func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
-		AddressesDone: p.AddressesDone}
+		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
+		StartupConfigPartial: p.StartupConfigPartial}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1470,6 +1525,9 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.RootPassword = progress.RootPassword
 	p.Hostname = progress.Hostname
 	p.AddressesDone = progress.AddressesDone
+	p.StartupConfig = progress.StartupConfig
+	p.StartupConfigApplied = progress.StartupConfigApplied
+	p.StartupConfigPartial = progress.StartupConfigPartial
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
 		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
@@ -1492,13 +1550,22 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 // cleanup releases it after waiting for the attempt).
 func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
+	var refused *provision.ConfigRefusedError
 	switch {
 	case res.err == nil:
+		p := m.vm.Provisioning
 		given := ""
-		if text := addressesText(m.vm.Provisioning.Addresses); text != "" {
+		if text := addressesText(p.Addresses); text != "" {
 			given = ", " + text
 		}
-		r.logf("first boot: provisioning complete: root password set%s, hostname %s; console logged out", given, m.vm.Provisioning.Hostname)
+		given += ", hostname " + p.Hostname
+		if text := startupConfigText(p); text != "" {
+			given += ", " + text
+		}
+		r.logf("first boot: provisioning complete: root password set%s; console logged out", given)
+		if p.StartupConfigPartial {
+			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
+		}
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
 	case errors.Is(res.err, console.ErrGuestGone):
 		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
@@ -1509,6 +1576,10 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		// Released by the boot's cleanup, once the guest is gone.
 		m.held = res.session
 		return
+	case errors.As(res.err, &refused):
+		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s and start ogvm again (restart the container): provisioning applies it then",
+			res.err, config.EnvStartupConfig)
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })

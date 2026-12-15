@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,6 +25,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -328,6 +330,83 @@ func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
 	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}
 	if err := r.planProvisioning(m); err != nil || m.vm.Provisioning.OptedOut || m.plan.RootPassword != "Opengear1" {
 		t.Fatalf("%v, %+v, %+v", err, m.vm.Provisioning, m.plan)
+	}
+}
+
+func TestStartupConfigIsCheckedBeforeBoot(t *testing.T) {
+	startup := "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\nogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
+	om, err := model.Lookup("OM2248-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineFor := func(p vmdir.Provisioning) *machine {
+		return &machine{model: om, vm: &vmdir.VM{Firmware: vmdir.Firmware{Version: "25.11.9"}, Provisioning: p}}
+	}
+	r, _ := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	m := machineFor(vmdir.Provisioning{})
+	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != startup {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	// One for another model, or missing, stops the run before the guest
+	// boots.
+	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: strings.Replace(startup, "OM2248-10G", "OM2216", 1)})
+	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), "SKU") {
+		t.Fatalf("another model: %v", err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: filepath.Join(t.TempDir(), "missing.cfg")})
+	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), config.EnvStartupConfig) {
+		t.Fatalf("missing: %v", err)
+	}
+	// Once applied, it is not read again.
+	sum := strings.Repeat("0", 64)
+	m = machineFor(vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", StartupConfig: sum, StartupConfigApplied: true})
+	if err := r.planProvisioning(m); err != nil || m.plan.StartupConfig != nil {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	// Applied, with the logout still to confirm, a changed one is noted.
+	r, log := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.planProvisioning(m); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning already applied the startup config sha256 "+sum) {
+		t.Fatalf("%v, log %q", err, log.String())
+	}
+	// With the opt-out, it is ignored, with a note.
+	r, log = testRunner(t, map[string]string{config.EnvRootPassword: "", config.EnvStartupConfig: startup})
+	m = &machine{vm: testVM()}
+	m.vm.Provisioning = vmdir.Provisioning{}
+	_ = r.planProvisioning(m)
+	if !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: provisioning is opted out") {
+		t.Fatalf("log %q", log.String())
+	}
+}
+
+func TestStartupConfigIgnoredOnceProvisioned(t *testing.T) {
+	startup := "ogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
+	sum := sha256.Sum256([]byte(startup))
+	vm := testVM()
+	vm.Provisioning.StartupConfig, vm.Provisioning.StartupConfigApplied = hex.EncodeToString(sum[:]), true
+	r, log := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.checkIdentity(vm); err != nil || log.Len() != 0 {
+		t.Fatalf("the startup config applied: %v, log %q", err, log.String())
+	}
+	r, log = testRunner(t, map[string]string{config.EnvStartupConfig: startup + "# changed\n"})
+	if err := r.checkIdentity(vm); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done and applied the startup config sha256 "+vm.Provisioning.StartupConfig) {
+		t.Fatalf("another: %v, log %q", err, log.String())
+	}
+	r, log = testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.checkIdentity(testVM()); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done\n") {
+		t.Fatalf("none applied: %v, log %q", err, log.String())
+	}
+}
+
+func TestRefusedStartupConfigWithAShellOpenKeepsTheConsole(t *testing.T) {
+	// The startup config was refused, then the logout was not confirmed:
+	// the console is held until the guest is gone, not released (which a
+	// nil session would make panic).
+	r, log := testRunner(t, map[string]string{})
+	m := &machine{vm: testVM()}
+	err := &provision.ShellOpenError{Err: &provision.ConfigRefusedError{Reason: "no"}}
+	r.finishProvisioning(provisioning{err: err}, m)
+	if !strings.Contains(log.String(), "the console stays closed to clients") {
+		t.Fatalf("log %q", log.String())
 	}
 }
 

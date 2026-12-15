@@ -137,3 +137,60 @@ func TestNodeAndGuestHostname(t *testing.T) {
 		t.Fatalf("an invalid node name needs OGVM_HOSTNAME: %v", err)
 	}
 }
+
+func TestLoadStartupConfig(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "startup.cfg")
+	config := "ogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
+	if err := os.WriteFile(file, []byte(config), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.cfg")
+	if err := os.Symlink(file, link); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{config, file, link} {
+		got, err := Settings{StartupConfig: value}.LoadStartupConfig(1024)
+		if err != nil || string(got) != config {
+			t.Fatalf("%q: got %q, %v", value, got, err)
+		}
+	}
+	if got, err := (Settings{}).LoadStartupConfig(1024); got != nil || err != nil {
+		t.Fatalf("unset: got %q, %v", got, err)
+	}
+	for _, name := range []string{"empty", "blank", "binary"} {
+		content := map[string]string{"empty": "", "blank": " \n", "binary": "a\x00b\n"}[name]
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for value, want := range map[string]string{
+		filepath.Join(dir, "missing"): "a path, since it has no line break",
+		filepath.Join(dir, "empty"):   "non-empty",
+		filepath.Join(dir, "blank"):   "is blank",
+		filepath.Join(dir, "binary"):  "is not text",
+		dir:                           "regular file",
+		"\n\n":                        "is blank",
+		strings.Repeat("x\n", 600):    "more than 1024",
+	} {
+		if _, err := (Settings{StartupConfig: value}).LoadStartupConfig(1024); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%.20q: got %v, want %q", value, err, want)
+		}
+	}
+}
+
+func TestCheckStartupConfig(t *testing.T) {
+	export := "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\nogcli --secrets=obfuscate merge users <<'END'\nSKU=\"OM2216\"\nEND\n"
+	if err := CheckStartupConfig([]byte(export), "OM2248-10G", "25.11.9"); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckStartupConfig([]byte(export), "OM2248-10G", ""); err != nil {
+		t.Fatalf("an unknown version: %v", err)
+	}
+	if err := CheckStartupConfig([]byte(export), "OM2248-10G-US", "25.11.9"); err == nil || !strings.Contains(err.Error(), "is for a OM2248-10G (its SKU line), but this VM is a OM2248-10G-US") {
+		t.Fatalf("another SKU: %v", err)
+	}
+	if err := CheckStartupConfig([]byte(" VERSION=\"25.11.8\" \r\n"+export), "OM2248-10G", "25.11.9"); err == nil || !strings.Contains(err.Error(), "firmware 25.11.8") {
+		t.Fatalf("another version: %v", err)
+	}
+}
