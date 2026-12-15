@@ -131,16 +131,19 @@ jobs:
               sed -E 's#/releases/download/([^/]+)/.*#/releases/tag/\1#' | sort -u | sed 's/^/- /'
             echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
           } >notes.md
-          # The tag must still name the commit built here.
+          # A draft first, with the assets: gh would delete a draft of its
+          # own if an upload failed, and a draft is never removed here.
+          # The binary's license notices go with it.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "ogvm $VERSION" --notes-file notes.md \
+            --prerelease --latest=false "$binary" "$licenses" SHA256SUMS LICENSE
+          # Published only if the tag still names the commit built here.
           tag=refs/tags/$GITHUB_REF_NAME
           commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
           if [ "$commit" != "$GITHUB_SHA" ]; then
-            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA"
+            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA; its draft release is left as it is"
             exit 1
           fi
-          # The binary's license notices go with it.
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "ogvm $VERSION" --notes-file notes.md \
-            --prerelease --latest=false "$binary" "$licenses" SHA256SUMS LICENSE
+          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false
 
   candidate:
     needs: publish
