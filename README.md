@@ -617,6 +617,8 @@ provisioned on its first boot like any new VM, from its own settings: root passw
 hostname, static addresses and startup config. Right after the root password changes,
 provisioning also has the firmware make the clone its own SSH certificate authority and
 host keys, HTTPS certificate and machine ID, the way its first boot made the golden image's.
+sshd and the web server use the new keys and certificate at once; services already running
+keep the golden image's machine ID until the clone next boots.
 A clone with provisioning opted out (`OGVM_ROOT_PASSWORD=`) keeps the golden image's.
 Clones share:
 
