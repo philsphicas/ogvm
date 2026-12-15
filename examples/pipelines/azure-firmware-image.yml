@@ -9,7 +9,9 @@
 # the blob and push to the registry. The image holds proprietary firmware:
 # push it only to a private registry.
 
+# Run by hand only: no CI or pull request triggers.
 trigger: none
+pr: none
 
 parameters:
   - name: bundle
