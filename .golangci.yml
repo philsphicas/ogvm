@@ -12,6 +12,7 @@ linters:
         - (*os.File).Close
         - (net.Conn).Close
         - (*net.UnixListener).Close
+        - (*github.com/philsphicas/ogvm/internal/listener.Listener).Close
         - (net.Conn).SetReadDeadline
         - (net.Conn).SetWriteDeadline
         - (net.Conn).SetDeadline
