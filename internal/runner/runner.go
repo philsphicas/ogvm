@@ -1021,7 +1021,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	case model.CM8100:
 		release := ""
 		if machine.Kernel, machine.Initrd, release, err = r.stageKernel(m, sel.Kernel); err != nil {
-			return 0, "", err
+			// As after an upgrade to a firmware with a new kernel.
+			return 0, "", fmt.Errorf("booting %s (firmware %s): %w", sel.Slot, sel.Version, err)
 		}
 		machine.DeviceTree, machine.UplinkMAC = m.deviceTree, m.vm.MAC(uplinkMAC)
 		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, sel.Version, release)
