@@ -260,6 +260,30 @@ func TestOwnConsoleDirectory(t *testing.T) {
 	}
 }
 
+func TestInsideSource(t *testing.T) {
+	list := mounts([]byte(`22 1 0:21 / / rw - overlay overlay rw
+30 22 8:1 /var/lib/docker/volumes/x/_data /data rw - ext4 /dev/sda1 rw
+31 22 8:1 /var/lib/docker/volumes/x/_data/consoles /consoles/og1 rw - ext4 /dev/sda1 rw
+32 22 8:1 /home/me/lab/consoles /consoles/og2 rw - ext4 /dev/sda1 rw
+33 22 8:2 /var/lib/docker/volumes/x/_data /other rw - ext4 /dev/sdb1 rw
+`))
+	for path, want := range map[string]bool{
+		// A bind mount of a directory in the VM directory, at any depth.
+		"/consoles/og1":     true,
+		"/consoles/og1/sub": true,
+		// Somewhere else in the same file system.
+		"/consoles/og2": false,
+		// The same path in another file system.
+		"/other": false,
+		// On the container's root file system.
+		"/consoles/og3": false,
+	} {
+		if got := insideSource(list, "/data", path); got != want {
+			t.Errorf("%s: %v, want %v", path, got, want)
+		}
+	}
+}
+
 func TestSeparateThroughABindMount(t *testing.T) {
 	if os.Geteuid() != 0 {
 		t.Skip("needs root")
@@ -282,5 +306,24 @@ func TestSeparateThroughABindMount(t *testing.T) {
 		if separate(data, path) {
 			t.Errorf("%s counted as separate", path)
 		}
+	}
+	// Any directory in the VM directory, whoever owns it, mounted on its
+	// own.
+	deep := filepath.Join(data, "a", "b")
+	other := filepath.Join(base, "other")
+	for _, d := range []string{deep, other} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chown(deep, 1234, 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Mount(deep, other, "", unix.MS_BIND, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Unmount(other, 0) }()
+	if separate(data, other) {
+		t.Errorf("%s counted as separate", other)
 	}
 }

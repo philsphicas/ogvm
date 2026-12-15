@@ -186,10 +186,39 @@ func searchable(info os.FileInfo, groups []uint32) (string, bool) {
 }
 
 // separate reports whether consoles is outside the VM directory dir under
-// every name: by its path, with symlinks resolved, and as a directory (a
-// bind mount of one of dir's own directories is the same directory).
+// every name: by its path, with symlinks resolved, as a directory (a bind
+// mount of one of dir's own directories is the same directory), and by
+// where in which file system each lies.
 func separate(dir, consoles string) bool {
-	return !inside(dir, consoles) && !inside(resolve(dir), resolve(consoles)) && !vmDirectory(dir, consoles)
+	if inside(dir, consoles) || inside(resolve(dir), resolve(consoles)) || vmDirectory(dir, consoles) {
+		return false
+	}
+	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	return err != nil || !insideSource(mounts(mountinfo), resolve(dir), resolve(consoles))
+}
+
+// insideSource reports whether path lies, in its file system, in dir, which
+// a bind mount can make look elsewhere. Both are absolute, with symlinks
+// resolved.
+func insideSource(list []mount, dir, path string) bool {
+	dirDevice, dirSource := source(list, dir)
+	device, src := source(list, path)
+	return dirDevice != "" && device == dirDevice && inside(dirSource, src)
+}
+
+// source returns the device of the file system that path, absolute with
+// symlinks resolved, is in, and its path there.
+func source(list []mount, path string) (device, src string) {
+	best := ""
+	for _, m := range list {
+		// The longest mount point that path is in; of mounts at the same
+		// point, the last.
+		if inside(m.point, path) && len(m.point) >= len(best) {
+			rel, _ := filepath.Rel(m.point, path)
+			best, device, src = m.point, m.device, filepath.Join(m.root, rel)
+		}
+	}
+	return device, src
 }
 
 // vmDirectory reports whether path, or any of its ancestors, is the VM

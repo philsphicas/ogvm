@@ -341,20 +341,35 @@ const containerConsoles = "/consoles"
 // mounted reports whether mountinfo (/proc/self/mountinfo) has a mount at
 // any of paths.
 func mounted(mountinfo []byte, paths ...string) bool {
+	for _, m := range mounts(mountinfo) {
+		if slices.Contains(paths, m.point) {
+			return true
+		}
+	}
+	return false
+}
+
+// mount is a line of mountinfo: the file system's device, the directory of
+// it that is mounted (root), and where.
+type mount struct {
+	device, root, point string
+}
+
+// mounts parses mountinfo, in its order: a later mount at a point hides an
+// earlier one.
+func mounts(mountinfo []byte) []mount {
+	// Space, tab, newline and backslash are escaped in octal.
+	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace
+	var list []mount
 	for _, line := range strings.Split(string(mountinfo), "\n") {
 		// Fields are separated by single ASCII spaces; others are escaped.
 		fields := strings.Split(line, " ")
 		if len(fields) < 5 {
 			continue
 		}
-		// The mount point, with space, tab, newline and backslash escaped
-		// in octal.
-		point := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[4])
-		if slices.Contains(paths, point) {
-			return true
-		}
+		list = append(list, mount{device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])})
 	}
-	return false
+	return list
 }
 
 // checkPaths checks, before anything is prepared, that QEMU can take the
