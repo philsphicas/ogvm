@@ -78,7 +78,7 @@ func CreateTAPs(ports []string, uid, gid int) (created []string, err error) {
 	for _, p := range ports {
 		name := TAPName(p)
 		if old, err := netlink.LinkByName(name); err == nil {
-			if old.Type() != "tuntap" {
+			if !isTAP(old) {
 				return created, fmt.Errorf("the interface %s exists, and is not a TAP", name)
 			}
 			if err := netlink.LinkDel(old); err != nil {
@@ -132,10 +132,16 @@ func removeAddrs(link netlink.Link) error {
 	return nil
 }
 
+// isTAP reports whether link is a TAP (not a TUN, or anything else).
+func isTAP(link netlink.Link) bool {
+	t, ok := link.(*netlink.Tuntap)
+	return ok && t.Mode == netlink.TUNTAP_MODE_TAP
+}
+
 // RemoveTAPs removes the named TAPs, and with them their filters.
 func RemoveTAPs(names []string) {
 	for _, name := range names {
-		if link, err := netlink.LinkByName(name); err == nil && link.Type() == "tuntap" {
+		if link, err := netlink.LinkByName(name); err == nil && isTAP(link) {
 			_ = netlink.LinkDel(link)
 		}
 	}
@@ -166,7 +172,7 @@ type failure struct {
 
 // retry is how long a port whose wiring failed waits before it is tried
 // again, unless its interface changes first.
-const retry = 30 * time.Second
+var retry = 30 * time.Second
 
 // New returns a Wirer for ports. With privileged, it joins each port's
 // interface to the port's TAP, which CreateTAPs made.
@@ -229,6 +235,9 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 			return s
 		}
 		if err := wire(link, tap); err != nil {
+			// Nothing half-wired stays.
+			_ = clearIngress(link)
+			_ = clearIngress(tap)
 			s.Error = err.Error()
 			w.failed[p] = failure{current.link, s.Error, time.Now()}
 			delete(w.wired, p)
@@ -242,15 +251,24 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 			s.Carrier = attrs.RawFlags&unix.IFF_LOWER_UP != 0 && attrs.Flags&net.FlagUp != 0
 		}
 	}
-	// An address added since is removed too.
+	// The rest is checked, and put right, on every pass; a port is wired
+	// only if it all holds.
 	for _, l := range []netlink.Link{link, tap} {
 		if err := removeAddrs(l); err != nil {
-			w.logf("warning: %v", err)
+			s.Error = err.Error()
+			return s
 		}
 	}
 	if tap.Attrs().MTU != attrs.MTU {
 		if err := netlink.LinkSetMTU(tap, attrs.MTU); err != nil {
-			w.logf("warning: setting the MTU of %s to %d: %v", TAPName(p), attrs.MTU, err)
+			s.Error = fmt.Sprintf("setting the MTU of %s to %d: %v", TAPName(p), attrs.MTU, err)
+			return s
+		}
+	}
+	if tap.Attrs().Flags&net.FlagUp == 0 {
+		if err := netlink.LinkSetUp(tap); err != nil {
+			s.Error = fmt.Sprintf("bringing %s up: %v", TAPName(p), err)
+			return s
 		}
 	}
 	s.Wired = true
@@ -335,7 +353,9 @@ func redirects(from, to netlink.Link) bool {
 			continue
 		}
 		for _, a := range m.Actions {
-			if r, ok := a.(*netlink.MirredAction); ok && r.Ifindex == to.Attrs().Index && r.MirredAction == netlink.TCA_EGRESS_REDIR {
+			// Every frame, of every protocol.
+			if r, ok := a.(*netlink.MirredAction); ok && r.Ifindex == to.Attrs().Index && r.MirredAction == netlink.TCA_EGRESS_REDIR &&
+				m.Protocol == unix.ETH_P_ALL {
 				return true
 			}
 		}
@@ -343,16 +363,19 @@ func redirects(from, to netlink.Link) bool {
 	return false
 }
 
-// clearIngress removes link's ingress (or clsact) qdisc, and with it its
-// filters.
+// clearIngress removes link's ingress qdisc, and with it its filters. A
+// clsact qdisc, which holds the ingress hook too, is someone else's, with
+// egress filters of its own: it is left alone, and makes wiring fail.
 func clearIngress(link netlink.Link) error {
 	qdiscs, err := netlink.QdiscList(link)
 	if err != nil {
 		return fmt.Errorf("listing the qdiscs of %s: %w", link.Attrs().Name, err)
 	}
 	for _, q := range qdiscs {
-		// clsact holds the ingress hook too.
-		if q.Type() == "ingress" || q.Type() == "clsact" {
+		if q.Type() == "clsact" {
+			return fmt.Errorf("%s has a clsact qdisc, whose ingress hook the wiring needs", link.Attrs().Name)
+		}
+		if q.Type() == "ingress" {
 			if err := netlink.QdiscDel(q); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) {
 				return fmt.Errorf("removing the ingress qdisc of %s: %w", link.Attrs().Name, err)
 			}

@@ -51,8 +51,10 @@ func TestWiring(t *testing.T) {
 		}
 		return
 	}
-	// An interface that is not a TAP is never taken for one.
-	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: TAPName("net3")}}); err != nil {
+	retry = time.Second
+	// An interface that is not a TAP, a TUN included, is never taken for
+	// one.
+	if err := netlink.LinkAdd(&netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: TAPName("net3")}, Mode: netlink.TUNTAP_MODE_TUN}); err != nil {
 		t.Fatal(err)
 	}
 	if created, err := CreateTAPs([]string{"net2", "net3"}, 0, 0); err == nil || created != nil {
@@ -123,8 +125,34 @@ func TestWiring(t *testing.T) {
 	}
 	await("net1's carrier on", func(s []State) bool { return s[0].Up() })
 
-	// A redirect that goes is restored.
+	// A redirect that goes, or passes only IPv4, is restored, and so is a
+	// TAP taken down.
 	if err := clearIngress(mustLink(t, TAPName("net1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := redirect(mustLink(t, TAPName("net1")), mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	filters, err := netlink.FilterList(mustLink(t, TAPName("net1")), ingress)
+	if err != nil || len(filters) != 1 {
+		t.Fatal(filters, err)
+	}
+	ipv4 := filters[0].(*netlink.MatchAll)
+	ipv4.Protocol = unix.ETH_P_IP
+	if err := clearIngress(mustLink(t, TAPName("net1"))); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: ipv4.LinkIndex, Handle: ingress, Parent: netlink.HANDLE_INGRESS}}); err != nil {
+		t.Fatal(err)
+	}
+	ipv4.Handle = 0
+	if err := netlink.FilterAdd(ipv4); err != nil {
+		t.Fatal(err)
+	}
+	if redirects(mustLink(t, TAPName("net1")), mustLink(t, "net1")) {
+		t.Fatal("an IPv4 redirect counts")
+	}
+	if err := netlink.LinkSetDown(mustLink(t, TAPName("net1"))); err != nil {
 		t.Fatal(err)
 	}
 	time.Sleep(resync + time.Second)
@@ -156,10 +184,25 @@ func TestWiring(t *testing.T) {
 	await("net1 wired again", func(s []State) bool { return s[0].Up() && s[0].MTU == 1500 })
 	checkFrames(t, "peer1", tap1)
 
-	// A link added later.
+	// A link added later, with a clsact qdisc that is not the wiring's to
+	// remove: it is wired once that goes.
 	tap2 := openTAP(t, TAPName("net2"))
 	defer tap2.Close()
-	addVeth(t, "net2", "peer2", 9500)
+	addVeth(t, "tmp2", "peer2", 9500)
+	clsact := &netlink.Clsact{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: mustLink(t, "tmp2").Attrs().Index, Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_CLSACT}}
+	if err := netlink.QdiscAdd(clsact); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetDown(mustLink(t, "tmp2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(mustLink(t, "tmp2"), "net2"); err != nil {
+		t.Fatal(err)
+	}
+	await("net2 refused", func(s []State) bool { return s[1].Present && !s[1].Wired && strings.Contains(s[1].Error, "clsact") })
+	if err := netlink.QdiscDel(clsact); err != nil {
+		t.Fatal(err)
+	}
 	await("net2 wired", func(s []State) bool { return s[0].Up() && s[1].Up() })
 	checkFrames(t, "peer2", tap2)
 }
