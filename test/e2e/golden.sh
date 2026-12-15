@@ -215,7 +215,7 @@ start=$(date +%s)
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 for c in c1 c2; do
 	wait_for 1800 "$c's first-boot provisioning" logged "$c" "provisioning complete"
-	logged "$c" "its own SSH keys, HTTPS certificate and machine ID" || fail "$c did not make its own identity"
+	logged "$c" "SSH keys, HTTPS certificate and machine ID made anew" || fail "$c did not make its own identity"
 done
 log "both clones provisioned in $(($(date +%s) - start)) s"
 for c in c1 c2; do
