@@ -85,8 +85,9 @@ type fakeGuest struct {
 	// refusing it.
 	importKilled bool
 	// corruptUpload: the base64 copy loses a character; chunkFails: writing
-	// it fails, as on a full /tmp.
-	corruptUpload, chunkFails bool
+	// it fails, as on a full /tmp; dirFails: making the directory for it
+	// fails.
+	corruptUpload, chunkFails, dirFails bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -148,6 +149,8 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		n, _ := strconv.Atoi(string(data))
 		g.imported = g.imported[:n]
 		return "SKU check passed\r\nrunning restore\r\nrestore successful\r\n", "0", true
+	case g.dirFails && strings.HasPrefix(command, freshGuestDir):
+		return "mkdir: cannot create directory: No space left on device\r\n", "1", true
 	default:
 		command = strings.ReplaceAll(strings.ReplaceAll(command, guestDir, dir), guestSnapshot, snapshot)
 		if g.chunkFails && strings.HasPrefix(command, "printf") {
@@ -1353,6 +1356,23 @@ func TestStartupConfigRestoreInterrupted(t *testing.T) {
 	g = rebooted(t, g)
 	got, _, err = runGuest(t, g, startupPlan, got)
 	if err != nil || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigRestoreNotStarted(t *testing.T) {
+	// The restore cannot start: the next boot tries again.
+	g := startupGuest(t, "Opengear1")
+	g.importHangs, g.importApplies = true, true
+	got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
+	g = rebooted(t, g)
+	g.dirFails = true
+	got, _, err := runGuest(t, g, startupPlan, got)
+	if err == nil || !strings.Contains(err.Error(), "preparing to restore") || got.StartupConfigPartial || got.Complete || got.StartupConfig != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g = rebooted(t, g)
+	if got, _, err = runGuest(t, g, startupPlan, got); err != nil || !got.StartupConfigApplied || len(g.imported) != 1 {
 		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
 	}
 }

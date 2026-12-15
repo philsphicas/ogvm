@@ -681,8 +681,11 @@ func importRefused(output string) bool {
 // it cannot, the guest keeps what that import applied, and the step ends.
 func (s *session) undoInterruptedImport() (bool, error) {
 	s.logf("first boot: the import of the startup config (sha256 %s) was interrupted; restoring the configuration from before it", s.progress.StartupConfig)
-	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then %[2]s && %[3]s; `+
-		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot, freshGuestDir, bounded("ogcli --no-color restore "+guestSnapshot)))
+	if _, err := s.command(freshGuestDir); err != nil {
+		return false, fmt.Errorf("preparing to restore the configuration from before the interrupted import of the startup config: %w", err)
+	}
+	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then %[2]s; `+
+		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot, bounded("ogcli --no-color restore "+guestSnapshot)))
 	var exit *exitError
 	if err != nil && !errors.As(err, &exit) {
 		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: %w", err)
