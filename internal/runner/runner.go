@@ -223,9 +223,10 @@ func Run(ctx context.Context, o Options) (err error) {
 	}
 	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
 	defer func() {
-		if err != nil && ctx.Err() != nil && onlyCancellation(err) {
+		if err != nil && ctx.Err() != nil && onlyCancellation(err) && !r.settings.GoldenMake {
 			// A stop requested while preparing or starting is a clean
-			// stop; an interrupted preparation is redone next time.
+			// stop; an interrupted preparation is redone next time. One
+			// that leaves a golden image unmade is a failure.
 			r.logf("stopped: %v", err)
 			err = nil
 		}
@@ -291,6 +292,9 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		// Before anything in the directory changes.
 		if err := refuseGolden(r.dir, vm); err != nil {
 			return nil, err
+		}
+		if r.settings.GoldenMake {
+			return nil, fmt.Errorf("%s makes a golden image in an empty directory, but %s holds a VM", config.EnvGoldenMake, r.dir)
 		}
 	}
 	// The directory is ogvm's: clean up after interruptions, and publish.
@@ -540,6 +544,9 @@ type machine struct {
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
+	// making: this run makes a golden image, which it powers off at its
+	// first login prompt.
+	making bool
 	// hold is the port whose carrier waits for first-boot provisioning,
 	// if any: see carrierHold.
 	hold string
@@ -555,7 +562,10 @@ type machine struct {
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string, servePorts bool) error {
-	m := &machine{vm: vm, lock: lock}
+	m := &machine{vm: vm, lock: lock, making: vm.Golden != nil}
+	if m.making {
+		r.logf("making a golden image: its first boot is not provisioned, and it powers off at its first login prompt")
+	}
 	var err error
 	if m.model, err = model.Lookup(vm.Model); err != nil {
 		return err
@@ -712,6 +722,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	failures := 0
 	for boot := 1; ; boot++ {
+		if ctx.Err() != nil && m.making {
+			return fmt.Errorf("stopped before the golden image was made: remove %s and make it again", r.dir)
+		}
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -719,10 +732,14 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		if err != nil {
 			return err
 		}
-		switch action {
-		case actionStop:
+		switch {
+		case action == actionStop && m.making:
+			return fmt.Errorf("stopped before the golden image was made: remove %s and make it again", r.dir)
+		case action == actionStop:
 			return nil
-		case actionPoweroff:
+		case action == actionPoweroff && m.making:
+			return r.finishGolden(ctx, m, slot)
+		case action == actionPoweroff:
 			r.logf("the guest powered off")
 			return nil
 		}
@@ -1157,9 +1174,23 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// A pending provisioning takes the console as the guest is attached,
 	// before any client input can reach it.
-	if m.vm.Provisioning.Complete {
+	var prompted chan error
+	switch {
+	case m.making:
+		// No client may touch the console of a golden image being made:
+		// it stays in its factory state. The boot's cleanup releases it.
+		var session *console.Session
+		attached, session = m.broker.AttachHeld(guestConsole, consoleLog)
+		m.held = session
+		prompted = make(chan error, 1)
+		timeout := provision.DefaultTimeouts.Boot
+		if !m.spec.KVM() {
+			timeout = provision.EmulatedTimeouts.Boot
+		}
+		go func() { prompted <- provision.AwaitLoginPrompt(session, timeout) }()
+	case m.vm.Provisioning.Complete:
 		attached = m.broker.Attach(guestConsole, consoleLog)
-	} else {
+	default:
 		var session *console.Session
 		attached, session = m.broker.AttachHeld(guestConsole, consoleLog)
 		provisioned = r.startProvisioning(m, session)
@@ -1223,8 +1254,41 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
 	// down, does not report a shutdown in time.
 	var tpmGone <-chan time.Time
+	// poweringOff: the golden image being made was asked to power off,
+	// which it must do by powerOffBy, when poweredOff fires.
+	poweringOff := false
+	var powerOffBy time.Time
+	var poweredOff <-chan time.Time
 	for {
 		select {
+		case err := <-prompted:
+			prompted = nil
+			if errors.Is(err, console.ErrGuestGone) {
+				// QEMU is exiting: its end is handled below.
+				continue
+			}
+			if err != nil {
+				// QEMU is stopped by the cleanup: the attempt is undone.
+				stopped = true
+				return 0, "", fmt.Errorf("making the golden image: %w", err)
+			}
+			r.logf("golden image: the first boot reached its login prompt; powering it off")
+			if _, err := call("system_powerdown", nil); err != nil {
+				if ctx.Err() != nil {
+					return stop()
+				}
+				stopped = true
+				return 0, "", fmt.Errorf("making the golden image: powering it off: %w", err)
+			}
+			poweringOff = true
+			wait := goldenPowerOff
+			if !m.spec.KVM() {
+				wait = goldenPowerOffEmulated
+			}
+			powerOffBy, poweredOff = time.Now().Add(wait), time.After(wait)
+		case <-poweredOff:
+			stopped = true
+			return 0, "", errors.New("making the golden image: the guest did not power off")
 		case <-ctx.Done():
 			return stop()
 		case e := <-q.Events:
@@ -1302,6 +1366,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			switch {
 			case ctx.Err() != nil:
 				return stop()
+			case m.making && reason == "guest-shutdown" && !poweringOff:
+				return 0, "", errors.New("making the golden image: the guest powered off before its first login prompt")
+			case m.making && reason == "guest-reset":
+				// A golden image is what one first boot left.
+				return 0, "", fmt.Errorf("making the golden image: the guest restarted during its first boot (see the serial log in %s)",
+					filepath.Join(r.dir, vmdir.LogsDir))
+			case m.making && (reason != "guest-shutdown" || vm.Err() != nil || time.Now().After(powerOffBy)):
+				return 0, "", fmt.Errorf("making the golden image: the guest did not power off in time (reason %q, %v)", reason, vm.Err())
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:

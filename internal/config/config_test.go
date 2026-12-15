@@ -37,6 +37,28 @@ func TestEmptyPasswordOptsOut(t *testing.T) {
 	}
 }
 
+func TestGoldenMake(t *testing.T) {
+	for _, env := range []map[string]string{{EnvGoldenMake: "1"}, {EnvGoldenMake: "1", EnvRootPassword: ""}} {
+		s, _, err := Parse(env, false)
+		if err != nil || !s.GoldenMake || !s.OptOut || s.RootPassword != "" {
+			t.Fatalf("%v: %+v, %v", env, s, err)
+		}
+	}
+	// A golden image is provisioned with nothing.
+	for name, env := range map[string]map[string]string{
+		"value":          {EnvGoldenMake: "yes"},
+		"password":       {EnvGoldenMake: "1", EnvRootPassword: "Opengear1"},
+		"hostname":       {EnvGoldenMake: "1", EnvHostname: "og1"},
+		"startup config": {EnvGoldenMake: "1", EnvStartupConfig: "x"},
+		"address":        {EnvGoldenMake: "1", "OGVM_NET1_ADDR": "10.0.1.2/24"},
+		"gateway":        {EnvGoldenMake: "1", "OGVM_NET1_GATEWAY": "10.0.1.1"},
+	} {
+		if _, _, err := Parse(env, false); err == nil || !strings.Contains(err.Error(), EnvGoldenMake) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestCheckProvisioning(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"control character": {EnvRootPassword: "a\nb"},

@@ -12,6 +12,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/philsphicas/ogvm/internal/disk/disktest"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/tool"
 )
@@ -173,39 +174,7 @@ func TestTrial(t *testing.T) {
 // without the tools.
 func bootDisk(t *testing.T, dir string, env map[string]string) (string, Tools) {
 	t.Helper()
-	tools := Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
-	if err := tool.Require("qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"); err != nil {
-		t.Skip(err)
-	}
-	block, err := encodeEnvironment(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tree := filepath.Join(dir, "tree")
-	if err := os.MkdirAll(filepath.Join(tree, "grub"), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(tree, "grub/grubenv"), block, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	boot, raw, qcow := filepath.Join(dir, "boot.ext4"), filepath.Join(dir, "disk.raw"), filepath.Join(dir, "disk.qcow2")
-	ctx := context.Background()
-	if err := sparseFile(boot, model.BootSectors*512); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-d", tree, boot); err != nil {
-		t.Fatal(err)
-	}
-	if err := sparseFile(raw, (model.BootStart+model.BootSectors)*512); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePartition(raw, model.Partition{Start: model.BootStart, Sectors: model.BootSectors}, boot); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, qcow); err != nil {
-		t.Fatal(err)
-	}
-	return qcow, tools
+	return disktest.BootDisk(t, dir, env), Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
 }
 
 // diskEnvironment reads the GRUB environment of a disk from bootDisk.
