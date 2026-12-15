@@ -26,8 +26,9 @@ type request struct {
 // message is what the supervisor sends: first the TAPs (or why there are
 // none), then the ports' states whenever they change.
 type message struct {
-	TAPs    map[string]string `json:"taps,omitempty"`
-	Unwired string            `json:"unwired,omitempty"`
+	// TAPs maps each port to its TAP's interface index.
+	TAPs    TAPs   `json:"taps,omitempty"`
+	Unwired string `json:"unwired,omitempty"`
 	// Unprivileged: Unwired is for want of CAP_NET_ADMIN or /dev/net/tun.
 	Unprivileged bool    `json:"unprivileged,omitempty"`
 	States       []State `json:"states,omitempty"`
@@ -59,8 +60,18 @@ func Pair() (*net.UnixConn, *os.File, error) {
 // privileges to create TAPs, it reports the interfaces only.
 func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(string, ...any)) {
 	defer func() { _ = conn.Close() }()
+	// Until the runner says which ports the VM has, which can take its
+	// preparation, interfaces that may be ports are kept quiet already.
+	quiet, stopQuiet := context.WithCancel(ctx)
+	quieted := make(chan struct{})
+	go func() {
+		defer close(quieted)
+		quiesce(quiet)
+	}()
 	buf := make([]byte, maxMessage)
 	n, err := conn.Read(buf)
+	stopQuiet()
+	<-quieted
 	if err != nil {
 		return
 	}
@@ -69,7 +80,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 		logf("warning: the runner sent an invalid link request")
 		return
 	}
-	reply := message{TAPs: map[string]string{}}
+	var reply message
 	var taps TAPs
 	lock, err := lockNamespace()
 	if err == nil {
@@ -83,9 +94,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 	} else {
 		taps = created
 		defer RemoveTAPs(created)
-		for _, p := range req.Ports {
-			reply.TAPs[p] = TAPName(p)
-		}
+		reply.TAPs = created
 	}
 	var mu sync.Mutex
 	send := func(m message) error {
@@ -150,9 +159,10 @@ func lockNamespace() (net.Listener, error) {
 
 // Client is the runner's side: the TAPs, and the latest states.
 type Client struct {
-	// TAPs maps each port to its TAP; nil if there are none, and Unwired
+	// TAPs maps each port to its TAP's interface index, which QEMU opens
+	// it by the name of; nil if there are none, and Unwired
 	// says why: for want of privileges, if Unprivileged.
-	TAPs         map[string]string
+	TAPs         TAPs
 	Unwired      string
 	Unprivileged bool
 
@@ -221,7 +231,7 @@ func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
 	if reply.Unwired == "" {
 		c.TAPs = reply.TAPs
 		for _, p := range ports {
-			if c.TAPs[p] != TAPName(p) {
+			if c.TAPs[p] <= 0 {
 				_ = conn.Close()
 				return nil, fmt.Errorf("the supervisor has no TAP for %s", p)
 			}

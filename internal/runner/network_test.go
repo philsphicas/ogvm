@@ -176,15 +176,19 @@ func TestApplyLinks(t *testing.T) {
 }
 
 func TestContainerBackendsFollowTheTAP(t *testing.T) {
+	lo, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Skip(err)
+	}
 	mach := &machine{links: &netwire.Client{}, ports: []port{
 		{name: "net1", backend: qemu.Backend{TAP: "ogvm-net1"}},
-		{name: "net2", backend: qemu.Backend{TAP: "ogvm-net2"}, state: netwire.State{Port: "net2", TAP: "renamed"}},
-		{name: "net3", backend: qemu.Backend{TAP: "ogvm-net3"}, state: netwire.State{Port: "net3"}},
+		{name: "net2", backend: qemu.Backend{TAP: "ogvm-net2"}, tapIndex: lo.Index},
+		{name: "net3", backend: qemu.Backend{TAP: "ogvm-net3"}, tapIndex: 1 << 30},
 	}}
 	got := mach.backends()
-	// No state yet: the name it was made with; renamed: the new name; gone:
-	// no backend.
-	if got[0].TAP != "ogvm-net1" || got[1].TAP != "renamed" || got[2].TAP != "" {
+	// Its index unknown: the name it was made with; renamed: its name now;
+	// gone: no backend.
+	if got[0].TAP != "ogvm-net1" || got[1].TAP != "lo" || got[2].TAP != "" {
 		t.Fatalf("%+v", got)
 	}
 }

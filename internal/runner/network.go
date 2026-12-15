@@ -30,6 +30,8 @@ type port struct {
 	carrier bool
 	// state is the port's link in the container.
 	state netwire.State
+	// tapIndex is the interface index of the port's TAP in the container.
+	tapIndex int
 }
 
 // wire decides what each of the model's ports is joined to for this run:
@@ -128,7 +130,8 @@ func (r *runner) wireContainer(m *machine) error {
 		return nil
 	}
 	for i, p := range m.ports {
-		m.ports[i].backend = qemu.Backend{TAP: client.TAPs[p.name]}
+		m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
+		m.ports[i].tapIndex = client.TAPs[p.name]
 	}
 	return nil
 }
@@ -200,14 +203,17 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 }
 
 // backends returns the ports' backends, for QEMU. A container's TAP is
-// opened by its name now: renamed, it is still the port's; gone, the port
-// has no backend.
+// known by its index, and QEMU opens it by its name as it is now: renamed,
+// it is still the port's; gone, the port has no backend.
 func (m *machine) backends() []qemu.Backend {
 	backends := make([]qemu.Backend, len(m.ports))
 	for i, p := range m.ports {
 		backends[i] = p.backend
-		if p.backend.TAP != "" && m.links != nil && p.state.Port != "" {
-			backends[i].TAP = p.state.TAP
+		if p.tapIndex > 0 {
+			backends[i].TAP = ""
+			if iface, err := net.InterfaceByIndex(p.tapIndex); err == nil {
+				backends[i].TAP = iface.Name
+			}
 		}
 	}
 	return backends

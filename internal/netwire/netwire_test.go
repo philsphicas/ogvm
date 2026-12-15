@@ -32,28 +32,38 @@ func TestCheckPorts(t *testing.T) {
 // netnsMarker is set in the test's own network namespace.
 const netnsMarker = "OGVM_NETWIRE_TEST_NETNS"
 
+// inNetns runs the test in a network namespace of its own: it reports
+// whether this is that run. It needs root; with OGVM_TEST_PRIVILEGED=1, as
+// in CI, it fails rather than skips without.
+func inNetns(t *testing.T) bool {
+	t.Helper()
+	if os.Getenv(netnsMarker) != "" {
+		return true
+	}
+	skip := t.Skipf
+	if os.Getenv("OGVM_TEST_PRIVILEGED") == "1" {
+		skip = t.Fatalf
+	}
+	if os.Geteuid() != 0 {
+		skip("needs root, for a network namespace of its own")
+	}
+	if out, err := exec.Command("unshare", "--net", "--", "true").CombinedOutput(); err != nil {
+		skip("cannot make a network namespace: %v: %s", err, out)
+	}
+	cmd := exec.Command("unshare", "--net", "--", os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+	cmd.Env = append(os.Environ(), netnsMarker+"=1")
+	out, err := cmd.CombinedOutput()
+	t.Logf("%s", out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return false
+}
+
 // TestWiring wires veth pairs to TAPs in a network namespace of its own:
 // it needs root, and skips without it.
 func TestWiring(t *testing.T) {
-	if os.Getenv(netnsMarker) == "" {
-		// CI requires it to run.
-		skip := t.Skipf
-		if os.Getenv("OGVM_TEST_PRIVILEGED") == "1" {
-			skip = t.Fatalf
-		}
-		if os.Geteuid() != 0 {
-			skip("needs root, for a network namespace of its own")
-		}
-		if out, err := exec.Command("unshare", "--net", "--", "true").CombinedOutput(); err != nil {
-			skip("cannot make a network namespace: %v: %s", err, out)
-		}
-		cmd := exec.Command("unshare", "--net", "--", os.Args[0], "-test.run=^TestWiring$", "-test.v")
-		cmd.Env = append(os.Environ(), netnsMarker+"=1")
-		out, err := cmd.CombinedOutput()
-		t.Logf("%s", out)
-		if err != nil {
-			t.Fatal(err)
-		}
+	if !inNetns(t) {
 		return
 	}
 	retry = time.Second
@@ -452,6 +462,10 @@ func TestProtocol(t *testing.T) {
 }
 
 func TestServeRejectsInvalidRequest(t *testing.T) {
+	// As root, the service would quiet this namespace's interfaces.
+	if os.Geteuid() == 0 && !inNetns(t) {
+		return
+	}
 	ours, theirs, err := Pair()
 	if err != nil {
 		t.Fatal(err)
@@ -491,4 +505,66 @@ func TestOneSupervisorPerNamespace(t *testing.T) {
 		t.Fatal("not released:", err)
 	}
 	_ = again.Close()
+}
+
+// TestRenameBetweenPorts renames a wired net2 to net1, with both TAPs in
+// place: one pass unwires it from net2's TAP before wiring it to net1's.
+func TestRenameBetweenPorts(t *testing.T) {
+	if !inNetns(t) {
+		return
+	}
+	ports := []string{"net1", "net2"}
+	taps, err := CreateTAPs(ports, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := New(ports, taps, t.Logf)
+	addVeth(t, "net2", "peer2", 1500)
+	if s, err := w.Reconcile(); err != nil || !s[1].Wired {
+		t.Fatal(s, err)
+	}
+	link := mustLink(t, "net2")
+	if err := netlink.LinkSetDown(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(link, "net1"); err != nil {
+		t.Fatal(err)
+	}
+	s, err := w.Reconcile()
+	if err != nil || !s[0].Wired || s[1].Present {
+		t.Fatal(s, err)
+	}
+	tap1, tap2 := mustLink(t, TAPName("net1")), mustLink(t, TAPName("net2"))
+	link = mustLink(t, "net1")
+	if !redirects(link, tap1) || !redirects(tap1, link) {
+		t.Fatal("net1 is not wired to its TAP")
+	}
+	if own, _, _ := ours(tap2); len(own) != 0 {
+		t.Fatalf("net2's TAP still leads somewhere: %v", own)
+	}
+}
+
+// TestQuiesce keeps the container's stack off interfaces that may be
+// ports, before the runner says which are.
+func TestQuiesce(t *testing.T) {
+	if !inNetns(t) {
+		return
+	}
+	addVeth(t, "net3", "peer3", 1500)
+	addVeth(t, "eth5", "peer5", 1500)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		quiesce(ctx)
+	}()
+	time.Sleep(time.Second)
+	cancel()
+	<-done
+	if addrs, _ := netlink.AddrList(mustLink(t, "net3"), netlink.FAMILY_ALL); len(addrs) != 0 {
+		t.Fatalf("net3 keeps %v", addrs)
+	}
+	if addrs, _ := netlink.AddrList(mustLink(t, "eth5"), netlink.FAMILY_V4); len(addrs) != 1 {
+		t.Fatalf("eth5, not a port, has %v", addrs)
+	}
 }

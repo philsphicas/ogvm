@@ -56,9 +56,6 @@ type State struct {
 	MTU int `json:"mtu,omitempty"`
 	// Error is why a present interface is not wired.
 	Error string `json:"error,omitempty"`
-	// TAP is the TAP's name now, which QEMU opens it by; empty if it is
-	// gone. The TAP keeps its index, which the wiring knows it by.
-	TAP string `json:"tap,omitempty"`
 }
 
 // Up reports whether the port should have carrier.
@@ -229,8 +226,9 @@ func (w *Wirer) Reconcile() ([]State, error) {
 		if ok && (link == nil || link.Attrs().Index != old.link || tap == nil || tap.Attrs().Index != old.tap) {
 			delete(w.wired, p)
 			w.stale[old.link] = p
-			if tap != nil {
-				_ = unredirect(tap)
+			// The TAP must not lead to the old interface either.
+			if tap != nil && unredirect(tap) != nil {
+				w.stale[tap.Attrs().Index] = p
 			}
 		}
 	}
@@ -244,9 +242,6 @@ func (w *Wirer) Reconcile() ([]State, error) {
 
 func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 	s := State{Port: p}
-	if tap != nil {
-		s.TAP = tap.Attrs().Name
-	}
 	if link == nil {
 		delete(w.failed, p)
 		return s
@@ -281,7 +276,9 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 			if unredirect(link) != nil {
 				w.stale[current.link] = p
 			}
-			_ = unredirect(tap)
+			if unredirect(tap) != nil {
+				w.stale[current.tap] = p
+			}
 			s.Error = err.Error()
 			w.failed[p] = failure{current.link, s.Error, time.Now()}
 			delete(w.wired, p)
@@ -511,6 +508,28 @@ func (w *Wirer) unwire() {
 		delete(w.wired, p)
 	}
 	w.unwireStale()
+}
+
+// quiesce keeps the container's own stack off every interface that may
+// be a port, net1 to net8, until ctx ends.
+func quiesce(ctx context.Context) {
+	tick := time.NewTicker(250 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		links, err := netlink.LinkList()
+		if err == nil {
+			for _, l := range links {
+				if portPattern.MatchString(l.Attrs().Name) {
+					_ = keepOff(l)
+				}
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+	}
 }
 
 // resync is how often Run reconciles without a link event.

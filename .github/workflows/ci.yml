@@ -22,11 +22,11 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race ./...
-      - name: Container link plumbing (as root, in a network namespace of its own)
+      - name: Container link plumbing (as root, in network namespaces of its own)
         run: |
           go test -c -o netwire.test ./internal/netwire
-          # It must run here, not skip.
-          sudo OGVM_TEST_PRIVILEGED=1 ./netwire.test -test.run '^TestWiring$' -test.v
+          # The privileged tests must run here, not skip.
+          sudo OGVM_TEST_PRIVILEGED=1 ./netwire.test -test.v
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
