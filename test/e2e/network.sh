@@ -110,11 +110,10 @@ log "deploying $LAB in $work"
 
 # Only net3's carrier waits for provisioning, which replaces its factory
 # address; net1 has carrier as the guest starts. One snapshot of ogvm show
-# settles it: the first with net1's carrier or provisioning no longer
-# pending.
+# settles it: the first with net1's carrier or provisioning done.
 snapshot() {
 	node og1 ogvm show >"$work/show" &&
-		{ grep -q "^net1 .*, carrier$" "$work/show" || ! grep -q "^Provisioning  *pending" "$work/show"; }
+		grep -Eq "^net1 .*, carrier$|^Provisioning  *(complete|opted)" "$work/show"
 }
 wait_for 300 "net1's carrier" snapshot
 grep -q "^Provisioning  *pending" "$work/show" || fail "net1 had no carrier before provisioning was done"
@@ -132,7 +131,8 @@ wait_for 60 "ping to net1's static address" node peer1 ping -c1 -W2 10.1.1.2
 wait_for 60 "SSH to net3" guest peer3 10.0.1.2 true
 guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "inet 10.0.1.2/30" || fail "net3 lacks 10.0.1.2/30"
 if guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "192.168.0.1"; then fail "net3 still has 192.168.0.1"; fi
-guest_has peer3 10.0.1.2 "ip -4 route show default" "via 10.0.1.1 dev net3" || fail "no default route via 10.0.1.1"
+# The firmware installs the gateway's route a little after the carrier.
+wait_for 120 "the default route via 10.0.1.1" guest_has peer3 10.0.1.2 "ip -4 route show default" "via 10.0.1.1 dev net3"
 
 log "LLDP both ways"
 node peer1 lldpd -I eth1,eth2
