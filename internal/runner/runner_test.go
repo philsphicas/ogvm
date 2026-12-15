@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -94,17 +95,75 @@ func TestCheckIdentity(t *testing.T) {
 
 func TestConsoleDir(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
-	if got, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") {
-		t.Fatal(got)
+	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
+		t.Fatal(got, ports)
+	}
+	// In a container, /consoles/NODE if /consoles or /consoles/NODE is a
+	// mount; else DIR/consoles, where the serial ports are empty jacks:
+	// nothing outside could reach them.
+	r.inContainer = true
+	t.Cleanup(func() { readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") } })
+	root := "22 1 0:21 / / rw - overlay overlay rw\n"
+	for extra, want := range map[string]string{
+		"": filepath.Join(r.dir, "consoles"),
+		"30 22 8:1 /lab/consoles /consoles rw - ext4 /dev/sda1 rw\n":         "/consoles/og1",
+		"30 22 8:1 /lab/consoles/og1 /consoles/og1 rw - ext4 /dev/sda1 rw\n": "/consoles/og1",
+		// Another node's directory is no mount of this one's.
+		"30 22 8:1 /lab/consoles/og2 /consoles/og2 rw - ext4 /dev/sda1 rw\n": filepath.Join(r.dir, "consoles"),
+	} {
+		readMountinfo = func() ([]byte, error) { return []byte(root + extra), nil }
+		got, ports, err := r.consoleDir()
+		if err != nil || got != want || ports != (want == "/consoles/og1") {
+			t.Errorf("%q: %s, ports %v, %v", extra, got, ports, err)
+		}
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "/somewhere"})
-	if got, _ := r.consoleDir(); got != "/somewhere" {
-		t.Fatal(got)
+	r.inContainer = true
+	if got, ports, _ := r.consoleDir(); got != "/somewhere" || !ports {
+		t.Fatal(got, ports)
 	}
 	// A relative directory is made absolute, so clients elsewhere find it.
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "consoles"})
-	if got, _ := r.consoleDir(); !filepath.IsAbs(got) {
+	if got, _, _ := r.consoleDir(); !filepath.IsAbs(got) {
 		t.Fatal(got)
+	}
+}
+
+func TestMounted(t *testing.T) {
+	mountinfo := []byte(`22 1 0:21 / / rw,relatime - overlay overlay rw
+36 22 8:1 /home/me/lab/clab-x/consoles /consoles rw,relatime - ext4 /dev/sda1 rw
+37 22 8:1 /home/me/my\040lab /my\040lab rw,relatime - ext4 /dev/sda1 rw
+` +
+		// mountinfo escapes only ASCII whitespace.
+		"38 36 8:1 /home/me/my\u00a0lab/consoles /consoles/og2 rw,relatime - ext4 /dev/sda1 rw\n")
+	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") || !mounted(mountinfo, "/consoles/og2") {
+		t.Fatal("a mount was missed")
+	}
+	if mounted(mountinfo, "/data", "/consoles/og1") {
+		t.Fatal("a directory counted as a mount")
+	}
+}
+
+func TestCheckConsoleDir(t *testing.T) {
+	dir := t.TempDir()
+	rundir := filepath.Join(dir, "tmp")
+	consoles := filepath.Join(dir, "consoles")
+	alias := filepath.Join(dir, "alias")
+	for _, d := range []string{rundir, consoles} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(rundir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConsoleDir(consoles, rundir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{rundir, alias} {
+		if err := checkConsoleDir(d, rundir); err == nil || !strings.Contains(err.Error(), "runtime directory") {
+			t.Fatalf("%s: %v", d, err)
+		}
 	}
 }
 
@@ -267,6 +326,59 @@ func TestMakeReachable(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
 		t.Fatal("created a directory through a symlink")
+	}
+}
+
+func TestPublisher(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 8)
+	var published atomic.Int32
+	p := startPublisher(func() {
+		started <- struct{}{}
+		<-release
+		published.Add(1)
+	})
+	p.Signal()
+	<-started
+	// While one publish is in progress, signals coalesce into one more.
+	for range 5 {
+		p.Signal()
+	}
+	release <- struct{}{}
+	<-started
+	stopped := make(chan struct{})
+	go func() {
+		p.Stop()
+		close(stopped)
+	}()
+	// Stop waits for the publish in progress.
+	select {
+	case <-stopped:
+		t.Fatal("Stop did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	p.Signal()
+	time.Sleep(50 * time.Millisecond)
+	if got := published.Load(); got != 2 {
+		t.Fatalf("%d publishes", got)
+	}
+}
+
+func TestPublishLastIsLast(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	r.publish(func(s *vmdir.Status) { s.State, s.ConnectedPorts = vmdir.StateRunning, []int{1} })
+	r.publishLast(nil)
+	// A late change, such as a serial port's, after the runner let go.
+	r.publish(func(s *vmdir.Status) { s.State, s.ConnectedPorts = vmdir.StateRunning, []int{2} })
+	status, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != vmdir.StateStopped || len(status.ConnectedPorts) != 0 {
+		t.Fatalf("status %s, connected %v", status.State, status.ConnectedPorts)
 	}
 }
 

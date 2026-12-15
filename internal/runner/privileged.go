@@ -16,6 +16,7 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/listener"
+	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
 // The container's ownership contract. ogvm run starts as root (the image's
@@ -27,10 +28,11 @@ import (
 //     must already be theirs.
 //   - A console directory under a mounted /consoles (/consoles/NODE), or
 //     OGVM_CONSOLES outside the VM directory, is created with mode 0755 and
-//     given to them, as is the lock the socket listeners share there
-//     (.lock). Its console.sock has mode 0660: anyone in RunnerGID, or
-//     root, can attach. A console directory inside the VM directory is the
-//     runner's to create.
+//     given to them, unless it is already theirs, as is the lock the
+//     socket listeners share there (.lock). Its sockets, console.sock and
+//     the serial ports' portNN.sock, have mode 0660: anyone in RunnerGID,
+//     or root, can connect. A console directory inside the VM directory is
+//     the runner's to create.
 //   - Ownership and modes are changed through a directory opened without
 //     following symlinks, so a symlink planted by the runner user cannot
 //     redirect them.
@@ -66,11 +68,11 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	}
 	// The same console directory the runner chooses; one inside the VM
 	// directory is the runner's to create.
-	consoles, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
+	consoles, _, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
 	if err != nil {
 		return 1, err
 	}
-	if inside(dir, consoles) {
+	if !separate(dir, consoles) {
 		consoles = ""
 	}
 	var groups []uint32
@@ -183,6 +185,96 @@ func searchable(info os.FileInfo, groups []uint32) (string, bool) {
 	return "o", mode&0o001 != 0
 }
 
+// separate reports whether consoles is outside the VM directory dir under
+// every name: by its path, with symlinks resolved, as a directory (a bind
+// mount of one of dir's own directories is the same directory), and by
+// where in which file system each lies.
+func separate(dir, consoles string) bool {
+	if inside(dir, consoles) || inside(resolve(dir), resolve(consoles)) || vmDirectory(dir, consoles) {
+		return false
+	}
+	// Without mountinfo, where it lies cannot be told: not separate.
+	mountinfo, err := readMountinfo()
+	return err == nil && !insideSource(mounts(mountinfo), resolve(dir), resolve(consoles))
+}
+
+// insideSource reports whether path lies, in its file system, in dir or in
+// a file system mounted below dir, which a bind mount can make look
+// elsewhere. Both are absolute, with symlinks resolved. If mountinfo does
+// not tell where either lies, it may: true.
+func insideSource(list []mount, dir, path string) bool {
+	device, src := source(list, path)
+	if dirDevice, _ := source(list, dir); device == "" || dirDevice == "" {
+		return true
+	}
+	roots := []string{dir}
+	for _, m := range list {
+		if visible, ok := lookup(list, m.point); ok && visible == m && inside(dir, m.point) {
+			roots = append(roots, m.point)
+		}
+	}
+	for _, root := range roots {
+		if rootDevice, rootSource := source(list, root); rootDevice == device && inside(rootSource, src) {
+			return true
+		}
+	}
+	return false
+}
+
+// source returns the device of the file system that path, absolute with
+// symlinks resolved, is in, and its path there; no device if mountinfo
+// does not tell.
+func source(list []mount, path string) (device, src string) {
+	m, ok := lookup(list, path)
+	if !ok {
+		return "", ""
+	}
+	rel, err := filepath.Rel(m.point, path)
+	if err != nil {
+		return "", ""
+	}
+	return m.device, filepath.Join(m.root, rel)
+}
+
+// vmDirectory reports whether path, or any of its ancestors, is the VM
+// directory dir or one of its own directories, under any name, such as a
+// bind mount.
+func vmDirectory(dir, path string) bool {
+	var own []os.FileInfo
+	for _, d := range []string{dir, filepath.Join(dir, vmdir.TmpDir), filepath.Join(dir, vmdir.TPMDir), filepath.Join(dir, vmdir.LogsDir)} {
+		if info, err := os.Stat(d); err == nil {
+			own = append(own, info)
+		}
+	}
+	for p := path; ; p = filepath.Dir(p) {
+		if info, err := os.Stat(p); err == nil {
+			for _, o := range own {
+				if os.SameFile(info, o) {
+					return true
+				}
+			}
+		}
+		if p == filepath.Dir(p) {
+			return false
+		}
+	}
+}
+
+// resolve returns path with the symlinks in its longest existing prefix
+// resolved.
+func resolve(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if p == filepath.Dir(p) {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
+}
+
 // inside reports whether path is dir or below it.
 func inside(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
@@ -220,9 +312,10 @@ func ownLock(dir string, dirFD int) error {
 }
 
 // own gives dir, which must not be a symlink, to the runner user and, with
-// a mode, sets its mode. With vmDir, an empty dir is given to them at mode
-// 0755, and any other must already be theirs: it is left as it is. Then,
-// if set, it calls then with the directory, open.
+// a mode, sets its mode; without vmDir, a dir that is already theirs is
+// left as it is. With vmDir, an empty dir is given to them at mode 0755,
+// and any other must already be theirs: it is left as it is. Then, if set,
+// it calls then with the directory, open.
 func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) error {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
@@ -260,7 +353,12 @@ func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) erro
 		// Others may reach the console in DIR/consoles.
 		mode = 0o755
 	}
-	if stat.Uid != RunnerUID || stat.Gid != RunnerGID {
+	// A console directory that is already the runner user's is theirs to
+	// keep as they like; it may also be one of their private directories
+	// under another name.
+	if !vmDir && stat.Uid == RunnerUID {
+		mode = 0
+	} else if stat.Uid != RunnerUID || stat.Gid != RunnerGID {
 		if err := unix.Fchown(fd, RunnerUID, RunnerGID); err != nil {
 			return fmt.Errorf("%s: %w", dir, err)
 		}

@@ -21,6 +21,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/runner"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -52,7 +53,8 @@ Environment:
   OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
                       tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_DIR            The VM directory.
-  OGVM_CONSOLES       The directory for console.sock.
+  OGVM_CONSOLES       The directory for console.sock and the serial ports'
+                      sockets, port01.sock to portNN.sock.
   OGVM_ASSETS         The asset store (QEMU, BIOS).
 
 Not affiliated with Opengear.
@@ -229,7 +231,7 @@ func show(out io.Writer, dir string) error {
 			}
 			row(port.Name, "%s", text)
 		}
-		row("Serial ports", "%d, not cabled", m.SerialPorts)
+		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
 	p := vm.Provisioning
 	switch {
@@ -309,6 +311,36 @@ func show(out io.Writer, dir string) error {
 		row("Console", "%s", status.Console)
 	}
 	return nil
+}
+
+// serialPorts describes the serial ports as the last run served them;
+// alive reports whether that run's runner is still running.
+func serialPorts(count int, status *vmdir.Status, alive bool) string {
+	switch {
+	case count == 0:
+		return "none"
+	case status == nil || status.Console == "":
+		return fmt.Sprint(count)
+	case status.SerialPorts == "":
+		return fmt.Sprintf("%d, empty jacks (served only with /consoles mounted)", count)
+	}
+	ports := fmt.Sprintf("%d, %s/port01.sock-%s", count, status.SerialPorts, serial.Socket(count))
+	switch {
+	case len(status.ConnectedPorts) == 0 && alive:
+		return ports + "; none connected"
+	case len(status.ConnectedPorts) == 0:
+		return ports
+	}
+	names := make([]string, len(status.ConnectedPorts))
+	for i, n := range status.ConnectedPorts {
+		names[i] = serial.Name(n)
+	}
+	label := "connected"
+	if !alive {
+		// Such as after the runner was killed.
+		label = "connected when last observed"
+	}
+	return ports + "; " + label + ": " + strings.Join(names, ", ")
 }
 
 func short(sum string) string {

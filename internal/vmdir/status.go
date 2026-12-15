@@ -42,6 +42,11 @@ type Status struct {
 	Error        string    `json:"error,omitempty"`
 	// Console is the console socket.
 	Console string `json:"console,omitempty"`
+	// SerialPorts is the directory of the serial ports' sockets,
+	// portNN.sock, or empty if the ports are empty jacks.
+	SerialPorts string `json:"serial_ports,omitempty"`
+	// ConnectedPorts lists the serial ports that have a client.
+	ConnectedPorts []int `json:"connected_ports,omitempty"`
 	// CPUs and MemoryMiB are the effective resources.
 	CPUs      int `json:"cpus,omitempty"`
 	MemoryMiB int `json:"memory_mib,omitempty"`
@@ -75,7 +80,7 @@ const maxStatusText = 1024
 func WriteStatus(dir string, s *Status) error {
 	s.Program, s.Updated = statusProgram, time.Now().UTC()
 	snapshot := *s
-	for _, text := range []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.Console} {
+	for _, text := range []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.Console, &snapshot.SerialPorts} {
 		if len(*text) > maxStatusText {
 			*text = strings.ToValidUTF8((*text)[:maxStatusText], "") + "..."
 		}
