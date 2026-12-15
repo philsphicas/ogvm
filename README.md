@@ -62,7 +62,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_CPUS` | vCPUs; default the model's (4). |
 | `OGVM_MEMORY` | Memory in MiB; default the model's (8192). |
 | `OGVM_DIR` | The VM directory. |
-| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
+| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`

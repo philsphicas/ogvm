@@ -83,10 +83,10 @@ func TestConsoleDir(t *testing.T) {
 	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
 		t.Fatal(got, ports)
 	}
-	// In a container without /consoles, the serial ports are empty jacks:
-	// nothing outside could reach them.
+	// In a container without /consoles mounted, the serial ports are
+	// empty jacks: nothing outside could reach them.
 	r.inContainer = true
-	if _, err := os.Stat("/consoles"); err != nil {
+	if mountinfo, _ := os.ReadFile("/proc/self/mountinfo"); !mounted(mountinfo, "/consoles", "/consoles/"+r.node) {
 		if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || ports {
 			t.Fatal(got, ports)
 		}
@@ -100,6 +100,19 @@ func TestConsoleDir(t *testing.T) {
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "consoles"})
 	if got, _, _ := r.consoleDir(); !filepath.IsAbs(got) {
 		t.Fatal(got)
+	}
+}
+
+func TestMounted(t *testing.T) {
+	mountinfo := []byte(`22 1 0:21 / / rw,relatime - overlay overlay rw
+36 22 8:1 /home/me/lab/clab-x/consoles /consoles rw,relatime - ext4 /dev/sda1 rw
+37 22 8:1 /home/me/my\040lab /my\040lab rw,relatime - ext4 /dev/sda1 rw
+`)
+	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") {
+		t.Fatal("a mount was missed")
+	}
+	if mounted(mountinfo, "/data", "/consoles/og1") {
+		t.Fatal("a directory counted as a mount")
 	}
 }
 

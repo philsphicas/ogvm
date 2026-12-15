@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -273,21 +274,45 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 }
 
 // consoleDir is where the console socket goes, as an absolute path:
-// OGVM_CONSOLES, else /consoles/NODE when /consoles is mounted in a
-// container, else DIR/consoles. ports reports whether the serial ports
-// listen there too: everywhere but a container's DIR/consoles, which
-// nothing outside the container reaches; there they are empty jacks.
+// OGVM_CONSOLES, else /consoles/NODE when /consoles (or /consoles/NODE) is
+// mounted in a container, else DIR/consoles. ports reports whether the
+// serial ports listen there too: everywhere but a container's
+// DIR/consoles, which nothing outside the container reaches; there they
+// are empty jacks.
 func (r *runner) consoleDir() (dir string, ports bool, err error) {
 	if dir := r.env[config.EnvConsoles]; dir != "" {
 		dir, err := filepath.Abs(dir)
 		return dir, true, err
 	}
 	if r.inContainer {
-		if info, err := os.Stat("/consoles"); err == nil && info.IsDir() {
-			return filepath.Join("/consoles", r.node), true, nil
+		node := filepath.Join(containerConsoles, r.node)
+		if mountinfo, err := os.ReadFile("/proc/self/mountinfo"); err == nil && mounted(mountinfo, containerConsoles, node) {
+			return node, true, nil
 		}
 	}
 	return filepath.Join(r.dir, vmdir.ConsolesDir), !r.inContainer, nil
+}
+
+// containerConsoles is where a lab's consoles directory is mounted in a
+// container.
+const containerConsoles = "/consoles"
+
+// mounted reports whether mountinfo (/proc/self/mountinfo) has a mount at
+// any of paths.
+func mounted(mountinfo []byte, paths ...string) bool {
+	for _, line := range strings.Split(string(mountinfo), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 5 {
+			continue
+		}
+		// The mount point, with space, tab, newline and backslash escaped
+		// in octal.
+		point := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[4])
+		if slices.Contains(paths, point) {
+			return true
+		}
+	}
+	return false
 }
 
 // checkPaths checks, before anything is prepared, that QEMU can take the
@@ -447,10 +472,32 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	defer m.broker.Close()
 	portsDir, portsNote := "", "empty jacks"
 	if ports && m.model.SerialPorts > 0 {
+		// Changes are published by a worker, which coalesces them and never
+		// holds up a port; it stops once the ports have closed.
+		changed, stopped := make(chan struct{}, 1), make(chan struct{})
+		var worker sync.WaitGroup
+		worker.Go(func() {
+			for {
+				select {
+				case <-changed:
+					r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.ports.Connected() })
+				case <-stopped:
+					return
+				}
+			}
+		})
+		defer func() {
+			close(stopped)
+			worker.Wait()
+		}()
 		m.ports = &serial.Ports{
 			Event: func(msg string) { r.logf("serial %s", msg) },
-			// Taken under the status lock, so the last change wins.
-			Change: func() { r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.ports.Connected() }) },
+			Change: func() {
+				select {
+				case changed <- struct{}{}:
+				default:
+				}
+			},
 		}
 		if err := m.ports.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {
 			return err
