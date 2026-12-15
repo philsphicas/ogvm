@@ -61,8 +61,11 @@ type runner struct {
 	version     string
 	log         io.Writer
 	settings    config.Settings
-	store       assets.Store
-	node        string
+	// golden is a clone's hold on its golden image (vmdir.LockShared),
+	// which the clone's children inherit.
+	golden *os.File
+	store  assets.Store
+	node   string
 	// links is the connection to the privileged supervisor, in a
 	// container, until the ports are wired.
 	links *net.UnixConn
@@ -219,6 +222,11 @@ func Run(ctx context.Context, o Options) (err error) {
 		return err
 	}
 	defer lock.Close()
+	defer func() {
+		if r.golden != nil {
+			r.golden.Close()
+		}
+	}()
 	pid := os.Getpid()
 	start, err := vmdir.ProcessStart(pid)
 	if err != nil {
@@ -305,6 +313,10 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		if r.settings.GoldenMake {
 			return nil, goldenMakeOnAVM(r.dir)
 		}
+		if r.settings.Golden != "" && vm.Clone == nil {
+			return nil, fmt.Errorf("%s clones a golden image into an empty directory, but %s holds a VM that is not a clone; unset %s or use another directory",
+				config.EnvGolden, r.dir, config.EnvGolden)
+		}
 	}
 	// The directory is ogvm's: clean up after interruptions, and publish.
 	if err := vmdir.CheckTmp(r.dir); err != nil {
@@ -326,6 +338,9 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		}
 		fallthrough
 	case vmdir.Empty:
+		if r.settings.Golden != "" {
+			return r.prepareClone(ctx)
+		}
 		return r.prepare(ctx)
 	}
 	if err := vmdir.FinishedStaging(r.dir); err != nil {
@@ -333,6 +348,11 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	}
 	if err := r.checkIdentity(vm); err != nil {
 		return nil, err
+	}
+	if vm.Clone != nil {
+		if err := r.checkClone(vm); err != nil {
+			return nil, err
+		}
 	}
 	return vm, nil
 }
@@ -556,6 +576,9 @@ type machine struct {
 	// making: this run makes a golden image, which it powers off at its
 	// first login prompt.
 	making bool
+	// backing is a clone's golden image's disk, which its disk is an
+	// overlay on.
+	backing string
 	// hold is the port whose carrier waits for first-boot provisioning,
 	// if any: see carrierHold.
 	hold string
@@ -633,6 +656,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	m.rundir = filepath.Join(r.dir, vmdir.TmpDir)
 	m.disk = filepath.Join(r.dir, vmdir.DiskFile)
+	if vm.Clone != nil {
+		m.backing = filepath.Join(vm.Clone.Golden, vmdir.DiskFile)
+	}
 	if err := os.MkdirAll(m.rundir, 0o700); err != nil {
 		return err
 	}
@@ -651,7 +677,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 	}
-	if err := disk.Check(ctx, m.disk, m.spec, m.tools); err != nil {
+	if err := disk.Check(ctx, m.disk, m.spec, m.tools, m.backing); err != nil {
 		return err
 	}
 	// Clean up after a runner that died: its disk work directories, the
@@ -821,6 +847,7 @@ func (r *runner) planProvisioning(m *machine) error {
 	if err != nil {
 		return err
 	}
+	plan.RegenerateIdentity = m.vm.Clone != nil
 	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
 		// Saved in this ogvm's schema, so that an ogvm without startup
 		// configs does not take over its first boot.
@@ -1080,7 +1107,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		cmd := exec.Command(name, args...)
 		cmd.Stdout, cmd.Stderr = processes.w, processes.w
 		cmd.Env = append(os.Environ(), "TMPDIR="+m.rundir)
-		c, err := qemu.Start(cmd, graceful, m.lock)
+		inherit := []*os.File{m.lock}
+		if r.golden != nil {
+			inherit = append(inherit, r.golden)
+		}
+		c, err := qemu.Start(cmd, graceful, inherit...)
 		if err == nil {
 			children = append(children, c)
 		}
@@ -1677,7 +1708,7 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
 		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
-		StartupConfigPartial: p.StartupConfigPartial}
+		StartupConfigPartial: p.StartupConfigPartial, IdentityRegenerated: p.IdentityRegenerated}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1696,6 +1727,7 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.StartupConfig = progress.StartupConfig
 	p.StartupConfigApplied = progress.StartupConfigApplied
 	p.StartupConfigPartial = progress.StartupConfigPartial
+	p.IdentityRegenerated = progress.IdentityRegenerated
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
 		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
@@ -1725,6 +1757,9 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		given := ""
 		if text := addressesText(p.Addresses); text != "" {
 			given = ", " + text
+		}
+		if p.IdentityRegenerated {
+			given = ", its own SSH keys, HTTPS certificate and machine ID" + given
 		}
 		given += ", hostname " + p.Hostname
 		if text := startupConfigText(p); text != "" {

@@ -397,6 +397,37 @@ func TestSelectionBooted(t *testing.T) {
 	}
 }
 
+func TestCheckBacking(t *testing.T) {
+	dir := t.TempDir()
+	golden, tools := bootDisk(t, dir, initialEnvironment())
+	spec := model.Spec{DiskBytes: (model.BootStart + model.BootSectors) * 512}
+	ctx := context.Background()
+	overlay := func(name, backing, format string) string {
+		path := filepath.Join(dir, name)
+		if _, err := tool.Run(ctx, nil, 0, "qemu-img", "create", "-q", "-f", "qcow2", "-b", backing, "-F", format, path); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	clone := overlay("clone.qcow2", golden, "qcow2")
+	for _, tc := range []struct {
+		name, disk, backing string
+		ok                  bool
+	}{
+		{"a standalone disk", golden, "", true},
+		{"a clone", clone, golden, true},
+		{"a clone taken for a standalone disk", clone, "", false},
+		{"a standalone disk taken for a clone", golden, golden, false},
+		{"a clone of another disk", clone, filepath.Join(dir, "other.qcow2"), false},
+		{"a clone of a clone", overlay("chain.qcow2", clone, "qcow2"), clone, false},
+		{"a clone of a raw disk", overlay("raw.qcow2", golden, "raw"), golden, false},
+	} {
+		if err := Check(ctx, tc.disk, spec, tools, tc.backing); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+	}
+}
+
 func TestUnwindAgain(t *testing.T) {
 	attempted := maps.Clone(initialEnvironment())
 	attempted["platypus_0_TRY"] = "1"
@@ -425,5 +456,36 @@ func TestUnwindAgain(t *testing.T) {
 				t.Fatalf("Unwind = %v, %v; Again = %v, want %v", got, err, s.Again(), c.want)
 			}
 		})
+	}
+}
+
+func TestBootedSlot(t *testing.T) {
+	installed := map[string]string{"ORDER": "platypus_1 platypus_0",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	booted := maps.Clone(installed)
+	booted["platypus_1_BOOTED"] = "1"
+	trying := maps.Clone(booted)
+	trying["platypus_1_TRY"] = "1"
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{"booted", booted, "platypus_1"},
+		{"a new VM", initialEnvironment(), ""},
+		{"a new slot", installed, ""},
+		{"an unsettled attempt", trying, ""},
+	} {
+		dir := t.TempDir()
+		diskPath, tools := bootDisk(t, dir, tc.env)
+		before := diskEnvironment(t, diskPath, tools)
+		got, err := BootedSlot(context.Background(), diskPath, t.TempDir(), tools)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("%s: %q, %v", tc.name, got, err)
+		}
+		if after := diskEnvironment(t, diskPath, tools); !maps.Equal(before, after) {
+			t.Errorf("%s: the environment changed", tc.name)
+		}
 	}
 }

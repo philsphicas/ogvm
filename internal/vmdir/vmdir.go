@@ -314,3 +314,28 @@ func Lock(dir string) (*os.File, error) {
 	}
 	return f, nil
 }
+
+// LockShared takes a shared hold on the lock of dir, a golden image, which
+// is typically read-only: the lock must exist, and is not created. Clones
+// hold it while they run, so that the golden image cannot run meanwhile
+// (Lock takes it exclusively); many clones can hold it at once.
+func LockShared(dir string) (*os.File, error) {
+	path := filepath.Join(dir, LockFile)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK|syscall.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the lock %s: %w", path, err)
+	}
+	f := os.NewFile(uintptr(fd), path)
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		f.Close()
+		return nil, fmt.Errorf("the lock %s is not a regular file", path)
+	}
+	if err := syscall.Flock(fd, syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("%s: %w", dir, ErrLocked)
+		}
+		return nil, fmt.Errorf("cannot take the lock %s: %w", path, err)
+	}
+	return f, nil
+}

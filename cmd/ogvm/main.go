@@ -285,6 +285,8 @@ func show(out io.Writer, dir string) error {
 	}
 	p := vm.Provisioning
 	switch {
+	case p.OptedOut && vm.Clone != nil:
+		row("Provisioning", "opted out (factory root password; the golden image's SSH keys, HTTPS certificate and machine ID)")
 	case p.OptedOut:
 		row("Provisioning", "opted out (factory root password)")
 	case p.Complete:
@@ -299,11 +301,18 @@ func show(out io.Writer, dir string) error {
 		case p.StartupConfigPartial:
 			startup = ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
 		}
-		row("Provisioning", "complete: root password set%s, hostname %s%s", given, p.Hostname, startup)
+		identity := ""
+		if p.IdentityRegenerated {
+			identity = ", its own SSH keys, HTTPS certificate and machine ID"
+		}
+		row("Provisioning", "complete: root password set%s%s, hostname %s%s", identity, given, p.Hostname, startup)
 	default:
 		var done []string
 		if p.RootPassword != "" {
 			done = append(done, "root password set")
+		}
+		if p.IdentityRegenerated {
+			done = append(done, "its own SSH keys, HTTPS certificate and machine ID")
 		}
 		for _, a := range p.Addresses {
 			if a.Applied {

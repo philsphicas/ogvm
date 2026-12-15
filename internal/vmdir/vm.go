@@ -164,6 +164,9 @@ type Provisioning struct {
 	// StartupConfigPartial: its import was interrupted and could not be
 	// applied again, so the guest may hold only part of it.
 	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
+	// IdentityRegenerated: a clone made its own SSH keys, HTTPS
+	// certificate and machine ID, in place of its golden image's.
+	IdentityRegenerated bool `json:"identity_regenerated,omitempty"`
 	// Complete: every step is done and the console was logged out.
 	Complete bool `json:"complete,omitempty"`
 }
@@ -362,7 +365,7 @@ func (vm *VM) validate() error {
 func (vm *VM) validateGolden() error {
 	g, c := vm.Golden, vm.Clone
 	switch {
-	case g == nil && c == nil:
+	case g == nil && c == nil && !vm.Provisioning.IdentityRegenerated:
 		return nil
 	case vm.Schema <= StartupConfigSchema:
 		return fmt.Errorf("schema %d with a golden image or clone record", vm.Schema)
@@ -376,6 +379,8 @@ func (vm *VM) validateGolden() error {
 		return errors.New("a made golden image without a valid made time, disk_sha256 or tpm_sha256")
 	case g != nil && g.State != GoldenMaking && g.State != GoldenMade:
 		return fmt.Errorf("unknown golden image state %q", g.State)
+	case c == nil && vm.Provisioning.IdentityRegenerated:
+		return errors.New("an identity regenerated, but not a clone")
 	case c != nil && (!filepath.IsAbs(c.Golden) || filepath.Clean(c.Golden) != c.Golden || !idPattern.MatchString(c.InstanceID) ||
 		!sha256Pattern.MatchString(c.DiskSHA256) || c.DiskSize <= 0 || c.DiskModTime.IsZero()):
 		return errors.New("invalid clone record")

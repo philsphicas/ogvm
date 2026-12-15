@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -211,29 +212,38 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 }
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
-	// A golden image, being made: it never runs again.
-	golden := t.TempDir()
-	vm := testVM()
-	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
-	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
-	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
-	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
-	vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, &vmdir.Golden{State: vmdir.GoldenMaking}
-	if err := vm.Save(golden); err != nil {
-		t.Fatal(err)
+	// Golden images, being made and made: hello reads only their records.
+	golden := func(g *vmdir.Golden) string {
+		dir := t.TempDir()
+		vm := testVM()
+		vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+		vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
+		vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+		vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+		vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, g
+		if err := vm.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		return dir
 	}
+	making := golden(&vmdir.Golden{State: vmdir.GoldenMaking})
+	made := golden(&vmdir.Golden{State: vmdir.GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: strings.Repeat("1", 64), TPMSHA256: strings.Repeat("2", 64)})
 	for _, tc := range []struct {
 		dir   string
 		env   map[string]string
 		hello bool
 	}{
-		{golden, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
+		{making, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
+		{"", map[string]string{config.EnvGolden: made}, true},
+		{"", map[string]string{config.EnvGolden: made, "OGVM_MODEL": "OM2216"}, false},
+		{"", map[string]string{config.EnvGolden: made, "OGVM_MEMORY": "4096"}, false},
+		{"", map[string]string{config.EnvGolden: "/missing", "OGVM_MODEL": "OM2248-10G"}, false},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
