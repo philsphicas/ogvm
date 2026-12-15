@@ -9,11 +9,12 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 
 ## Status
 
-Work in progress. This version runs the **OM2248-10G** (x86, under KVM). Its network
-ports are linked to the container's interfaces `net1`-`net3` (such as containerlab
-links), or natively to host TAPs or QEMU's user-mode NAT. Its 48 serial ports listen on
-Unix sockets, which a patch panel cables to other consoles (see
-[Serial ports](#serial-ports)). CM8100 and the other models come later.
+Work in progress. This version runs the **OM2248-10G** (x86, under KVM) and the
+**CM8148-10G** (32-bit ARM, emulated; see [CM8100](#cm8100)). Their network ports are
+linked to the container's interfaces `net1`-`netN` (such as containerlab links), or
+natively to host TAPs or QEMU's user-mode NAT. Their 48 serial ports listen on Unix
+sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
+The other models come later.
 
 ## Quick start (container)
 
@@ -28,6 +29,9 @@ docker logs -f og1             # preparation, boot and first-boot provisioning
 docker exec -it og1 ogvm console   # the Opengear's console; Ctrl+] detaches
 docker exec og1 ogvm show
 ```
+
+A CM8148-10G needs no `/dev/kvm`: use a CM81xx bundle and `-e OGVM_MODEL=CM8148-10G`
+instead, and expect its first boot to take about ten minutes.
 
 On its first start the container verifies the bundle, builds the VM's disk in `/data`
 and boots it. First-boot provisioning then logs in on the console, does the firmware's
@@ -57,14 +61,14 @@ with a suggestion when one is a likely typo.
 
 | Variable | |
 |---|---|
-| `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G`. |
+| `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G` or `CM8148-10G`. |
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
-| `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's (4). |
-| `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's (8192). |
+| `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
+| `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
@@ -85,9 +89,13 @@ static addresses refuses one whose `vm.json` this version has written.
 
 ## Network ports
 
-Every port of the model always exists in the VM, as on the hardware (OM2248-10G: `net1`
-and `net2`, 10G SFP+; `net3`, 1G copper). A port without a link has no carrier. Port
-numbers are checked against the model.
+Every port of the model always exists in the VM, as on the hardware. A port without a
+link has no carrier. Port numbers are checked against the model.
+
+| Model | Ports |
+|---|---|
+| OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
+| CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
 Linked ports get carrier only once first-boot provisioning is done, so the factory static
 address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
@@ -102,7 +110,7 @@ provisioning, after the password change and before the hostname:
 - On the factory-static port, it replaces the factory's static address, in the same
   connection. On any other port, it adds a static connection.
 - DHCP, IPv6 autoconfiguration, other connections and firewall zones are left as they
-  are. (`net1` and `net3` are in the `wan` zone, `net2` in `lan`.)
+  are. (`net1` and `net3` are in the `wan` zone, `net2` and `net4` in `lan`.)
 - `OGVM_NETn_GATEWAY` needs `OGVM_NETn_ADDR` on the same port and must be another host in
   its prefix: the other address of a /31; a /32 cannot have one. At most one port has a
   gateway.
@@ -158,7 +166,7 @@ Natively, `OGVM_NETn_LINK` links port `netn` to:
 |---|---|
 | unset | Nothing: no carrier. |
 | `tap:NAME` | An existing TAP that belongs to the user running ogvm, such as one made with `sudo ip tuntap add NAME mode tap user $USER && sudo ip link set NAME up`. Add it to a bridge, or route it, as you like. |
-| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest, whose factory configuration runs DHCP on every port, gets an address in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
+| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest, whose factory configuration runs DHCP on every port, gets an address in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24, `net4` 10.0.5.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
 | `nat:ssh=PORT,https=PORT` | NAT, also forwarding `127.0.0.1:PORT` on the host to the guest's SSH (22) or HTTPS (443); either may be left out. A host port can be forwarded only once. |
 
 ```sh
@@ -168,7 +176,8 @@ ssh -p 2222 root@127.0.0.1
 
 ### How the firmware uses its ports
 
-Observed on an OM2248-10G with firmware 25.11.9.
+Observed on an OM2248-10G with firmware 25.11.9; on a CM8148-10G with firmware 26.11.0,
+the default routes' metrics and the reachability below were checked, and match.
 
 **Routing.** For each port `netn` with a gateway, the firmware installs a default route:
 with metric 110000000+n for a static gateway (`OGVM_NETn_GATEWAY`), 111000000+n for one
@@ -181,14 +190,18 @@ per port, selected by firewall mark.
 **Reachability.** SSH (22) and HTTPS (443) answer on every port, in both firewall zones,
 at static and DHCP addresses alike; HTTP (80) does not.
 
-| Port | Zone | Direct: SSH, HTTPS | `nat` forwards: SSH, HTTPS |
-|---|---|---|---|
-| `net1` | `wan` | yes, yes | yes, yes |
-| `net2` | `lan` | yes, yes | yes, yes |
-| `net3` | `wan` | yes, yes | yes, yes |
+| Model | Port | Zone | Direct: SSH, HTTPS | `nat` forwards: SSH, HTTPS |
+|---|---|---|---|---|
+| OM2248-10G | `net1` | `wan` | yes, yes | yes, yes |
+| OM2248-10G | `net2` | `lan` | yes, yes | yes, yes |
+| OM2248-10G | `net3` | `wan` | yes, yes | yes, yes |
+| CM8148-10G | `net1` | `wan` | yes, yes | yes, yes |
+| CM8148-10G | `net2` | `lan` | yes, yes | yes, yes |
+| CM8148-10G | `net3` | `wan` | yes, yes | yes, yes |
+| CM8148-10G | `net4` | `lan` | yes, yes | yes, yes |
 
 On `nat`, the guest also reaches out (DNS and HTTPS through QEMU). Keep static addresses
-out of the `nat` subnets (10.0.2.0/24 to 10.0.4.0/24): an address that overlaps another
+out of the `nat` subnets (10.0.2.0/24 to 10.0.5.0/24): an address that overlaps another
 port's `nat` subnet sends that port's replies out of the wrong port.
 
 **LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
@@ -249,6 +262,37 @@ alone, and the socket's group (1000, or a setgid directory's) has only the lab's
 it. ogvm creates or takes over a console directory that way, but leaves one that already
 belongs to 1000 as it is.
 
+## CM8100
+
+The CM8148-10G runs on QEMU's `virt` machine under emulation (TCG), so it needs no
+`/dev/kvm`, but it is slow: with 4 vCPUs, a first boot reaches the end of provisioning in
+about ten minutes and later boots reach the login prompt in about three. More vCPUs boot
+faster (`OGVM_CPUS=4` takes about half the time of the default 2); give the container at
+least as many CPUs as the guest.
+
+The firmware's own kernel supports only the hardware's SoC, which QEMU doesn't model. So
+each boot checks the slot's signed kernel, as the hardware's boot loader does, takes its
+release and the initramfs built into it, and boots the ogvm kernel for that release
+(upstream Linux at the same version, from
+[ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)) with that initramfs. The
+firmware's root file system and early boot are unchanged. `vm.json` pins the ogvm kernel
+for each release the VM boots; if the VM boots a release this ogvm has no kernel for, such
+as after an upgrade to newer firmware, ogvm stops with an error naming it. A device tree
+presents the machine as the hardware: the ports where the firmware expects them, the
+serial cards' buses, the unit's model and serial number, and the firmware's signing
+certificate.
+
+Differences from the hardware:
+
+- A Cortex-A15 rather than a Cortex-A9.
+- The switch isn't emulated: `net1` and `net2` are separate ports, and the switch's
+  internal uplink (`sw0`) leads nowhere.
+- The USB console ports and cellular modems aren't emulated.
+- To boot faster, the guest runs without CPU vulnerability mitigations and without
+  address space randomization of its processes' memory maps (`mitigations=off
+  norandmaps`). These protect the guest's processes from each other and from exploits
+  over the network, not the host; keep CM8100 VMs off untrusted networks.
+
 ## In the container
 
 The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root to
@@ -266,8 +310,8 @@ directory's group if it is setgid.
 
 Started with `docker run --user` and a user other than root, `ogvm run` runs as that user
 from the start, so nothing is done as root: that user needs a `/data` it can write (the
-image's belongs to 1000) and access to `/dev/kvm`, typically with `--group-add` and the GID
-that owns `/dev/kvm` on the host (`stat -c %g /dev/kvm`).
+image's belongs to 1000) and, for an OM2200, access to `/dev/kvm`, typically with
+`--group-add` and the GID that owns `/dev/kvm` on the host (`stat -c %g /dev/kvm`).
 
 The image is based on Azure Linux 3.0, with ogvm built by Microsoft Go; both are pinned by
 digest, and the `GO_IMAGE` and `BASE_IMAGE` build arguments of
@@ -298,7 +342,7 @@ og1:
   kind: linux
   image: ogvm:dev
   restart-policy: "no"          # kind linux would restart an Opengear powered off
-  devices: [/dev/kvm, /dev/net/tun]   # /dev/net/tun and NET_ADMIN: network links
+  devices: [/dev/kvm, /dev/net/tun]   # /dev/kvm: OM2200 only; /dev/net/tun and NET_ADMIN: network links
   cap-add: [NET_ADMIN]
   env:
     OGVM_MODEL: OM2248-10G
@@ -339,10 +383,11 @@ containerlab deploy -t serial.clab.yml
 
 ## Running natively
 
-ogvm needs Linux with KVM, `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and `squashfs-tools`,
-and an asset store. Built with [Microsoft Go](https://github.com/microsoft/go), as in the
-image, it uses the system's OpenSSL for its cryptography, so it also needs glibc and
-OpenSSL 3 (`libcrypto.so.3`). Built with upstream Go, it is a static binary.
+ogvm needs Linux (with KVM for an OM2200), `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and
+`squashfs-tools`, and an asset store. Built with
+[Microsoft Go](https://github.com/microsoft/go), as in the image, it uses the system's
+OpenSSL for its cryptography, so it also needs glibc and OpenSSL 3 (`libcrypto.so.3`).
+Built with upstream Go, it is a static binary.
 
 ```sh
 make build assets              # build/ogvm, and the assets in ~/.cache/ogvm
@@ -365,6 +410,17 @@ boot, a peer going down and up, and a link removed and added again:
 ```sh
 make image
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/network.sh
+```
+
+[`test/e2e/cm8100.sh`](test/e2e/cm8100.sh) runs a CM8148-10G the same way, with Linux
+peers on `net1`, `net2` and `net3` and serial port 1 cabled through console-xconnect to a
+peer's console. It checks first-boot provisioning (including one interrupted by a killed
+container), the switch ports with `ogcli`, the serial port's carrier and data both ways,
+the console, a guest reboot, and a restarted and a recreated container keeping the VM's
+identity:
+
+```sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
 ```
 
 ## License
