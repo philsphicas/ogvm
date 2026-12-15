@@ -55,7 +55,7 @@ docker exec og1 ogvm show
 ```
 
 A CM8148-10G needs no `/dev/kvm`: use a CM81xx bundle and `-e OGVM_MODEL=CM8148-10G`
-instead, and expect its first boot to take about ten minutes.
+instead. See [CM8100](#cm8100) for boot times and CPU requirements.
 
 On its first start the container verifies the bundle, builds the VM's disk in `/data`
 and boots it. First-boot provisioning then logs in on the console, does the firmware's
@@ -349,10 +349,11 @@ belongs to 1000 as it is.
 ## CM8100
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
-`/dev/kvm`, but they are slow: with 4 vCPUs, a first boot reaches the end of provisioning in
-about ten minutes and later boots reach the login prompt in about three. More vCPUs boot
-faster (`OGVM_CPUS=4` takes about half the time of the default 2); give the container at
-least as many CPUs as the guest.
+`/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G running firmware 26.11.0 took about
+12 minutes from an empty VM directory to the end of provisioning with 4 vCPUs
+(`OGVM_CPUS=4`). A restart reached the login prompt in under five minutes. With the
+default 2 vCPUs on a busy host, first boot took about 26 minutes. Give the container
+at least as many CPUs as the guest.
 
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
 limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it
@@ -371,6 +372,10 @@ as after an upgrade to newer firmware, ogvm stops with an error naming it. A dev
 presents the machine as the hardware: the ports where the firmware expects them, the
 serial cards' buses, the unit's model and serial number, and the firmware's signing
 certificate.
+
+The ogvm kernel has the drivers built in. ogvm prevents it from loading the firmware's
+modules and from running `modprobe` on demand. Otherwise the kernel can run `modprobe`
+thousands of times during first-boot configuration, enough to make it time out.
 
 Differences from the hardware:
 

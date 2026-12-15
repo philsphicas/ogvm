@@ -171,6 +171,13 @@ id=$(identity)
 log "og1 is instance $id"
 
 wait_for 300 "SSH to net3" guest true
+# Disabling module loading alone still lets the kernel spend minutes
+# running modprobe during first-boot configuration.
+guest '[ "$(cat /proc/sys/kernel/modules_disabled)" = 1 ] &&
+	helper=$(cat /proc/sys/kernel/modprobe) && [ ! -x "$helper" ]' ||
+	fail "the guest kernel can still load modules or run its module helper"
+guest 'systemctl is-active --quiet tpm2-abrmd.service' ||
+	fail "the TPM broker did not start"
 guest_has "ip -4 addr show dev net3" "inet 10.0.1.2/30" || fail "net3 lacks 10.0.1.2/30"
 if guest_has "ip -4 addr show dev net3" "192.168.0.1"; then fail "net3 still has 192.168.0.1"; fi
 wait_for 120 "the default route via 10.0.1.1" guest_has "ip -4 route show default" "via 10.0.1.1 dev net3"
