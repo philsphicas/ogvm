@@ -105,6 +105,17 @@ func TestParse(t *testing.T) {
 	if _, err := Parse(zImage(t, damaged)); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Errorf("an archive damaged before its init: %v", err)
 	}
+	// So is one whose first member's name is cut short.
+	cut := newcEntry("bin", 0o40755, nil)
+	copy(cut[94:102], "00000003")
+	if _, err := Parse(zImage(t, append(cut, archive("init")...))); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("an archive whose first name is cut short: %v", err)
+	}
+	// A name longer than a path can be is not scanned.
+	long0 := newcEntry(strings.Repeat("n", 5000), 0o100644, nil)
+	if _, err := Parse(zImage(t, append(long0, archive("init")...))); err == nil {
+		t.Error("an overlong name was accepted")
+	}
 	// So is one without a trailer, which is walked once.
 	var long []byte
 	for range 10000 {

@@ -234,6 +234,16 @@ func (t *Tree) Encode() ([]byte, error) {
 	if t.Root == nil {
 		return nil, errors.New("no root node")
 	}
+	for _, r := range t.Reserved {
+		if r == (Reservation{}) {
+			return nil, errors.New("a memory reservation of nothing at 0 would end the list")
+		}
+	}
+	if size, err := t.size(); err != nil {
+		return nil, err
+	} else if size > MaxSize {
+		return nil, fmt.Errorf("the device tree would be more than %d bytes", MaxSize)
+	}
 	var structure, strs bytes.Buffer
 	offsets := map[string]uint32{}
 	put := func(v uint32) { _ = binary.Write(&structure, binary.BigEndian, v) }
@@ -303,6 +313,38 @@ func (t *Tree) Encode() ([]byte, error) {
 	copy(out[structOff:], structure.Bytes())
 	copy(out[stringsOff:], strs.Bytes())
 	return out, nil
+}
+
+// size returns what Encode would write, at least, before writing any of it;
+// it stops counting past MaxSize.
+func (t *Tree) size() (int, error) {
+	names := map[string]bool{}
+	size := headerSize + 16*(len(t.Reserved)+1) + 4
+	padded := func(n int) int { return (n + 3) &^ 3 }
+	var count func(n *Node, depth int) error
+	count = func(n *Node, depth int) error {
+		if depth > maxDepth {
+			return errors.New("device tree nested too deeply")
+		}
+		size += 4 + padded(len(n.Name)+1) + 4
+		for _, p := range n.Properties {
+			size += 12 + padded(len(p.Value))
+			if !names[p.Name] {
+				names[p.Name] = true
+				size += len(p.Name) + 1
+			}
+			if size > MaxSize {
+				return nil
+			}
+		}
+		for _, c := range n.Children {
+			if err := count(c, depth+1); err != nil || size > MaxSize {
+				return err
+			}
+		}
+		return nil
+	}
+	return size, count(t.Root, 0)
 }
 
 // split splits an absolute path into its node names.

@@ -215,6 +215,17 @@ func TestParseInvalid(t *testing.T) {
 	if _, err := deep.Encode(); err == nil {
 		t.Error("encoded a tree nested too deeply")
 	}
+	if _, err := (&Tree{Root: &Node{}, Reserved: []Reservation{{}, {1, 1}}}).Encode(); err == nil {
+		t.Error("encoded a reservation that ends the list")
+	}
+	// Distinct long names are refused before any is written.
+	big := &Node{}
+	for i := range 2000 {
+		big.Properties = append(big.Properties, Property{Name: strings.Repeat("n", 4000-i)})
+	}
+	if _, err := (&Tree{Root: big}).Encode(); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Errorf("an oversized tree: %v", err)
+	}
 }
 
 func TestEdit(t *testing.T) {
