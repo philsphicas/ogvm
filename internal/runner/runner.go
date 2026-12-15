@@ -579,6 +579,9 @@ type machine struct {
 	output *bootOutput
 	// wrote is whether the guest wrote to its disk in the last boot.
 	wrote diskWrites
+	// retried is whether the last boot's slot kept its trial: the VM had
+	// never booted, and the boot ended before the firmware marked it.
+	retried bool
 	// links follows the container's links.
 	links *netwire.Client
 }
@@ -778,17 +781,26 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		if !good && m.output != nil && !m.output.spoke() {
 			if unsealFailure(m.wrote) {
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote)
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried)
 			}
 			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
-		if good {
+		switch {
+		case good:
 			failures = 0
-			r.logf("the guest rebooted; starting it again")
-		} else {
-			if failures++; failures >= 3 {
-				return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			if m.vm.NeverBooted {
+				if err := r.booted(m); err != nil {
+					return err
+				}
 			}
+			r.logf("the guest rebooted; starting it again")
+		case failures+1 >= 3:
+			return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+		case m.retried:
+			failures++
+			r.logf("the guest rebooted before the firmware marked %s booted. The VM has never booted, so this is no sign against its firmware: %s keeps its trial; starting it again", slot, slot)
+		default:
+			failures++
 			r.logf("the guest rebooted before the firmware marked %s booted; starting it again, from the slot its boot order now picks", slot)
 		}
 		r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
@@ -942,6 +954,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err != nil {
 		return 0, "", err
 	}
+	m.retried = false
+	if m.vm.NeverBooted && sel.Booted() {
+		if err := r.booted(m); err != nil {
+			return 0, "", err
+		}
+	}
+	// A reboot before the VM's first boot finished gives the slot its trial
+	// back (as Unwind does, if the firmware did not mark it). Read now:
+	// provisioning replaces m.vm while the guest runs.
+	neverBooted, retry := m.vm.NeverBooted, false
 	stamp := time.Now().UTC().Format("20060102T150405.000000Z")
 	logs := filepath.Join(r.dir, vmdir.LogsDir)
 	defer pruneLogs(logs, 10)
@@ -990,11 +1012,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// undoes the attempt (disk.Recover).
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
-		case stopped:
+		case stopped || retry:
 			var recovery disk.Recovery
 			if recovery, undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools); recovery == disk.TrialEnded {
 				r.logTrialEnded("this run", sel.Slot)
 			}
+			m.retried = retry && recovery == disk.Undone
 		}
 		if undo == nil && ctx.Err() == nil {
 			undo = disk.Settled(m.rundir)
@@ -1332,6 +1355,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 						m.wrote = diskUnwritten
 					}
 				}
+				retry = neverBooted
 				return actionReboot, sel.Slot, nil
 			}
 			// Not the guest's doing: the attempt is undone.
@@ -1461,9 +1485,28 @@ func (s diskStamp) changedFrom(t diskStamp) bool {
 // Without evidence of a write, it is taken as a failure.
 func unsealFailure(wrote diskWrites) bool { return wrote != diskWritten }
 
+// booted records that the VM has booted: from now on, a failed boot uses up
+// its slot's trial.
+func (r *runner) booted(m *machine) error {
+	next := *m.vm
+	next.NeverBooted = false
+	if err := next.Save(r.dir); err != nil {
+		return err
+	}
+	*m.vm = next
+	return nil
+}
+
 // quietRestartError explains a stop after a quiet restart, in which the
-// guest, as wrote says, did not write to its disk.
-func quietRestartError(slot, logs string, wrote diskWrites) error {
+// guest, as wrote says, did not write to its disk. retried: the slot kept
+// its trial, as the VM had never booted.
+func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error {
+	stopped := "Stopped so as not to use up the other slot's trial too"
+	next := "the next start boots the other slot if it is still good"
+	if retried {
+		stopped = "Stopped rather than retry at once"
+		next = fmt.Sprintf("the VM has never booted, so %s kept its trial, and the next start boots it again", slot)
+	}
 	what := "before printing anything but kernel messages or writing to its disk"
 	if wrote == diskUnknown {
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
@@ -1471,9 +1514,8 @@ func quietRestartError(slot, logs string, wrote diskWrites) error {
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
 		"Likely causes: the firmware could not unseal its disk keys from the TPM, because the VM's virtual hardware (such as its CPUs or memory) "+
 		"or its TPM state is not what it was when it sealed them; or the firmware restarted itself early in its boot. "+
-		"Stopped so as not to use up the other slot's trial too. Check that the VM directory and its settings are as they were, "+
-		"then start it again: the next start boots the other slot if it is still good",
-		slot, what, logs)
+		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
+		slot, what, logs, stopped, next)
 }
 
 // stampDisk returns the disk image's stamp.

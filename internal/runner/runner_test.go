@@ -768,9 +768,16 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote)
+		err := quietRestartError("platypus_0", "/data/logs", wrote, false)
 		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
 			t.Errorf("%v: %v", wrote, err)
 		}
+	}
+}
+
+func TestQuietRestartErrorAfterARetry(t *testing.T) {
+	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true)
+	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
+		t.Fatal(err)
 	}
 }

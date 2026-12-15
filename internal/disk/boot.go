@@ -375,6 +375,21 @@ type Selection struct {
 	previous []byte
 }
 
+// Booted reports whether, before this attempt, a slot was marked booted,
+// even one since marked bad.
+func (s *Selection) Booted() bool {
+	env, err := parseEnvironment(s.previous)
+	if err != nil {
+		return false
+	}
+	for _, slot := range Slots {
+		if env[slot+"_BOOTED"] == "1" {
+			return true
+		}
+	}
+	return false
+}
+
 // attemptFile records the boot attempt in the runtime directory from before
 // Prepare changes the GRUB environment until the attempt is settled, so a
 // runner that dies meanwhile can be recovered from (Recover).

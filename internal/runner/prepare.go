@@ -133,8 +133,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		Model: m.Name, Platform: string(m.Platform),
 		Firmware: vmdir.Firmware{Version: manifest.Version, BundleSHA256: sum,
 			SignerSHA256: bundle.CertPin(cert), SignerCertificate: string(bundle.EncodeCertificate(cert))},
-		Assets:    pinned,
-		Resources: &vmdir.Resources{CPUs: cpus, MemoryMiB: mem},
+		Assets:      pinned,
+		Resources:   &vmdir.Resources{CPUs: cpus, MemoryMiB: mem},
+		NeverBooted: true,
 	}
 	if s.OptOut {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}

@@ -405,3 +405,25 @@ func TestViewChanges(t *testing.T) {
 		t.Fatalf("run-0 holds the wrong data: %v", err)
 	}
 }
+
+func TestSelectionBooted(t *testing.T) {
+	for name, c := range map[string]struct {
+		edit func(map[string]string)
+		want bool
+	}{
+		"a new VM":                 {func(map[string]string) {}, false},
+		"a slot that booted":       {func(env map[string]string) { env["platypus_1_BOOTED"] = "1" }, true},
+		"a slot that failed":       {func(env map[string]string) { env["platypus_0_TRY"] = "1" }, false},
+		"a booted slot marked bad": {func(env map[string]string) { env["platypus_0_BOOTED"], env["platypus_0_OK"] = "1", "0" }, true},
+	} {
+		env := initialEnvironment()
+		c.edit(env)
+		block, err := encodeEnvironment(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&Selection{previous: block}).Booted(); got != c.want {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+}
