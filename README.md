@@ -125,8 +125,9 @@ the group that owns `/dev/kvm`; it then runs the VM, QEMU and the software TPM a
 owned by another user is given to 1000 at mode 0755; a non-empty one must already belong
 to 1000 and is left as it is. A console directory outside `/data` (`/consoles/NODE`, or
 `OGVM_CONSOLES`) that doesn't already belong to 1000 is given to 1000:1000 at mode 0755,
-so point it at a directory used only for that; one that does is left as it is. The sockets in it have mode 0660: root and members of group
-1000 can connect.
+so point it at a directory used only for that; one that does is left as it is. The
+sockets in it have mode 0660: root and members of group 1000 can connect, or of the
+directory's group if it is setgid.
 
 Started with `docker run --user` and a user other than root, `ogvm run` runs as that user
 from the start, so nothing is done as root: that user needs a `/data` it can write (the
