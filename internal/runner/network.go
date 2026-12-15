@@ -106,6 +106,9 @@ func (r *runner) hello() {
 			// running is refused by the lock.
 			return
 		}
+		if checkTPM(r.dir, vm) != nil {
+			return
+		}
 		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)

@@ -222,12 +222,19 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 	if err := vm.Save(golden); err != nil {
 		t.Fatal(err)
 	}
+	// A VM whose TPM state is missing.
+	noTPM := t.TempDir()
+	vm.Golden, vm.TPMInitialized = nil, true
+	if err := vm.Save(noTPM); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		dir   string
 		env   map[string]string
 		hello bool
 	}{
 		{golden, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
+		{noTPM, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},

@@ -334,7 +334,40 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	if err := r.checkIdentity(vm); err != nil {
 		return nil, err
 	}
+	// Before the boot environment, the networking or QEMU are touched.
+	if err := checkTPM(r.dir, vm); err != nil {
+		return nil, err
+	}
 	return vm, nil
+}
+
+// checkTPM refuses to run vm, in dir, without the TPM state it needs: the
+// guest's disk keys are sealed to it, and a new TPM cannot unseal them.
+func checkTPM(dir string, vm *vmdir.VM) error {
+	if !vm.NeedsTPMState() {
+		return nil
+	}
+	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	info, err := os.Lstat(path)
+	if entries, dirErr := os.ReadDir(filepath.Dir(path)); !vm.TPMInitialized && dirErr == nil && len(entries) == 0 {
+		// Inferred, from an ogvm that did not record it, but swtpm, which
+		// leaves its lock and state wherever it runs, never ran here.
+		return nil
+	}
+	switch {
+	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
+		return nil
+	case err == nil && info.Mode().IsRegular():
+		err = errors.New("it is empty")
+	case err == nil:
+		err = errors.New("it is not a regular file")
+	case errors.Is(err, os.ErrNotExist):
+		err = errors.New("it is missing")
+	}
+	return fmt.Errorf("this VM's software TPM was initialized, but its state %s cannot be used: %v. "+
+		"The guest's disk keys are sealed to that TPM state, so the VM cannot boot without it; its disk and boot slots are untouched. "+
+		"Restore the TPM state that matches the disk (stop the VM and back up or restore its whole directory together), or recreate the VM",
+		path, err)
 }
 
 // checkIdentity refuses settings that contradict the VM's identity, and
@@ -1227,6 +1260,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	defer q.Close()
+	// QEMU has connected to the TPM, which made its state as it started;
+	// the guest has not run yet. Provisioning is not running either: it
+	// starts below, and the last boot's has finished.
+	if !m.vm.TPMInitialized {
+		if err := r.tpmInitialized(m); err != nil {
+			return 0, "", err
+		}
+	}
 	// QMP calls give way to a stop.
 	call := func(command string, arguments any) (json.RawMessage, error) {
 		type reply struct {
@@ -1589,6 +1630,26 @@ func unsealFailure(wrote diskWrites) bool { return wrote != diskWritten }
 func (r *runner) booted(m *machine) error {
 	next := *m.vm
 	next.NeverBooted = false
+	if err := next.Save(r.dir); err != nil {
+		return err
+	}
+	*m.vm = next
+	return nil
+}
+
+// tpmInitialized records that the VM's TPM has made its state: from now on,
+// the VM does not run without it.
+func (r *runner) tpmInitialized(m *machine) error {
+	path := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	info, err := os.Lstat(path)
+	if err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
+		err = errors.New("it is empty or not a regular file")
+	}
+	if err != nil {
+		return fmt.Errorf("the software TPM started, but made no state: %w", err)
+	}
+	next := *m.vm
+	next.TPMInitialized = true
 	if err := next.Save(r.dir); err != nil {
 		return err
 	}
