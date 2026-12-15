@@ -14,9 +14,10 @@
 //     message: anything written would reach the device at the other end of
 //     a cable as input.
 //   - While no QEMU is running, a client's input is discarded.
-//   - Neither side stalls the other for long: output a client does not take
-//     in time, and input the guest does not take in time, is dropped, as on
-//     a serial line without flow control.
+//   - Neither side stalls the other: each side's reader never waits for the
+//     other side's writes. Up to 1 MiB waits for a side that is not taking
+//     data; beyond that it is dropped, as on a serial line without flow
+//     control.
 package serial
 
 import (
@@ -38,8 +39,56 @@ func Name(n int) string { return fmt.Sprintf("port%02d", n) }
 // for QEMU's side, in the runtime directory.
 func Socket(n int) string { return Name(n) + ".sock" }
 
-// writeTimeout bounds a write to either side; the rest is dropped.
-const writeTimeout = 5 * time.Second
+// queueChunks bounds the data waiting for either side, in reads of up to
+// 4 KiB.
+const queueChunks = 256
+
+// end is one side of a port's connection: the client, or QEMU. Its writer
+// takes queued data, so that the other side's reader never waits for it.
+type end struct {
+	conn net.Conn
+	out  chan []byte
+	done chan struct{}
+	once sync.Once
+}
+
+func newEnd(conn net.Conn) *end {
+	e := &end{conn: conn, out: make(chan []byte, queueChunks), done: make(chan struct{})}
+	go e.write()
+	return e
+}
+
+// send queues data, dropping it if the side is not keeping up.
+func (e *end) send(data []byte) {
+	select {
+	case e.out <- data:
+	default:
+	}
+}
+
+func (e *end) write() {
+	for {
+		select {
+		case data := <-e.out:
+			if _, err := e.conn.Write(data); err != nil {
+				// Gone: its reader sees the connection end.
+				e.close()
+				return
+			}
+		case <-e.done:
+			return
+		}
+	}
+}
+
+// close closes the connection, discarding what is queued.
+func (e *end) close() {
+	e.stop()
+	e.conn.Close()
+}
+
+// stop stops writing, discarding what is queued.
+func (e *end) stop() { e.once.Do(func() { close(e.done) }) }
 
 // Ports are the serial ports' listeners. Set the callbacks before Listen.
 type Ports struct {
@@ -61,10 +110,10 @@ type port struct {
 
 	mu sync.Mutex
 	// client is the connected client, if any.
-	client net.Conn
+	client *end
 	// guest is the connection to QEMU's side of the port, while there is
 	// a client and a QEMU.
-	guest net.Conn
+	guest *end
 	// qemu is the running QEMU's socket for the port, or empty.
 	qemu   string
 	closed bool
@@ -102,10 +151,10 @@ func (p *Ports) Close() {
 		port.closed = true
 		port.l.Close()
 		if port.client != nil {
-			port.client.Close()
+			port.client.close()
 		}
 		if port.guest != nil {
-			port.guest.Close()
+			port.guest.close()
 		}
 		port.mu.Unlock()
 	}
@@ -129,14 +178,15 @@ func (p *Ports) Attach(rundir string) {
 	p.event(events...)
 }
 
-// Detach disconnects the ports from QEMU, which has stopped. Clients stay
-// connected, for the next QEMU.
+// Detach disconnects the ports from QEMU, which has exited: input is no
+// longer sent to it, and its last output is still read to the end. Clients
+// stay connected, for the next QEMU.
 func (p *Ports) Detach() {
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = ""
 		if port.guest != nil {
-			port.guest.Close()
+			port.guest.stop()
 			port.guest = nil
 		}
 		port.mu.Unlock()
@@ -179,7 +229,8 @@ func (port *port) admit(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	port.client = conn
+	client := newEnd(conn)
+	port.client = client
 	var failed error
 	if port.qemu != "" {
 		failed = port.connect()
@@ -190,34 +241,33 @@ func (port *port) admit(conn net.Conn) {
 		port.ports.event(failed.Error())
 	}
 	port.ports.changed()
-	go port.fromClient(conn)
+	go port.fromClient(client)
 }
 
 // connect connects to QEMU's side of the port, for the client. port.mu is
 // held.
 func (port *port) connect() error {
-	guest, err := net.DialTimeout("unix", port.qemu, 3*time.Second)
+	conn, err := net.DialTimeout("unix", port.qemu, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("%s: cannot connect to QEMU, so the guest sees no carrier: %w", Name(port.n), err)
 	}
-	port.guest = guest
-	go port.fromGuest(guest, port.client)
+	port.guest = newEnd(conn)
+	go port.fromGuest(port.guest, port.client)
 	return nil
 }
 
 // fromClient passes the client's input to the guest until the client
 // disconnects, then unplugs the cable: carrier drops.
-func (port *port) fromClient(client net.Conn) {
+func (port *port) fromClient(client *end) {
 	buf := make([]byte, 4096)
 	for {
-		n, err := client.Read(buf)
+		n, err := client.conn.Read(buf)
 		if n > 0 {
 			port.mu.Lock()
 			guest := port.guest
 			port.mu.Unlock()
 			if guest != nil {
-				guest.SetWriteDeadline(time.Now().Add(writeTimeout))
-				_, _ = guest.Write(buf[:n])
+				guest.send(append([]byte(nil), buf[:n]...))
 			}
 		}
 		if err != nil {
@@ -228,29 +278,25 @@ func (port *port) fromClient(client net.Conn) {
 	if port.client == client {
 		port.client = nil
 		if port.guest != nil {
-			port.guest.Close()
+			port.guest.close()
 			port.guest = nil
 		}
 	}
 	port.mu.Unlock()
-	client.Close()
+	client.close()
 	port.ports.event(Name(port.n) + ": disconnected")
 	port.ports.changed()
 }
 
 // fromGuest passes the guest's output to client until the connection to
-// QEMU ends.
-func (port *port) fromGuest(guest, client net.Conn) {
+// QEMU ends. Every QEMU's output for a client goes through its one writer,
+// in order.
+func (port *port) fromGuest(guest, client *end) {
 	buf := make([]byte, 4096)
 	for {
-		n, err := guest.Read(buf)
+		n, err := guest.conn.Read(buf)
 		if n > 0 {
-			client.SetWriteDeadline(time.Now().Add(writeTimeout))
-			if _, err := client.Write(buf[:n]); err != nil && !errors.Is(err, os.ErrDeadlineExceeded) {
-				// The client is gone: fromClient unplugs the cable.
-				client.Close()
-				break
-			}
+			client.send(append([]byte(nil), buf[:n]...))
 		}
 		if err != nil {
 			break
@@ -261,5 +307,5 @@ func (port *port) fromGuest(guest, client net.Conn) {
 		port.guest = nil
 	}
 	port.mu.Unlock()
-	guest.Close()
+	guest.close()
 }

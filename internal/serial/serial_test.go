@@ -7,7 +7,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
@@ -195,8 +194,8 @@ func TestCableStaysAcrossQEMURelaunch(t *testing.T) {
 	p.Attach(first.rundir)
 	client := dial(t, dir, 1)
 	guest := first.carrier(t)
+	guest.Close()
 	p.Detach()
-	closed(t, guest)
 	second := newQEMU(t, 1)
 	p.Attach(second.rundir)
 	guest = second.carrier(t)
@@ -205,18 +204,25 @@ func TestCableStaysAcrossQEMURelaunch(t *testing.T) {
 }
 
 func TestOneClientAtATime(t *testing.T) {
-	var mu sync.Mutex
-	var events []string
-	p := &Ports{Event: func(msg string) {
-		mu.Lock()
-		events = append(events, msg)
-		mu.Unlock()
-	}}
+	events := make(chan string, 8)
+	p := &Ports{Event: func(msg string) { events <- msg }}
 	dir := listen(t, p, 1)
 	q := newQEMU(t, 1)
 	p.Attach(q.rundir)
+	expect := func(want string) {
+		t.Helper()
+		select {
+		case msg := <-events:
+			if msg != want {
+				t.Fatalf("got %q, want %q", msg, want)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("no %q", want)
+		}
+	}
 	first := dial(t, dir, 1)
 	guest := q.carrier(t)
+	expect("port01: connected")
 	// The second is disconnected without a word, which would reach the
 	// device at the other end of the first's cable.
 	second := dial(t, dir, 1)
@@ -226,24 +232,81 @@ func TestOneClientAtATime(t *testing.T) {
 	readUntil(t, guest, "still here")
 	first.Close()
 	closed(t, guest)
+	expect("port01: disconnected")
 	// The port is free again.
-	third := dial(t, dir, 1)
+	dial(t, dir, 1)
 	q.carrier(t)
-	third.Close()
-	want := []string{"port01: connected", "port01: disconnected", "port01: connected", "port01: disconnected"}
-	for range 300 {
-		mu.Lock()
-		got := slices.Clone(events)
-		mu.Unlock()
-		if len(got) >= len(want) {
-			if !slices.Equal(got, want) {
-				t.Fatalf("events %q", got)
-			}
+	expect("port01: connected")
+}
+
+// unplugged waits until the port has no client.
+func unplugged(t *testing.T, p *Ports) {
+	t.Helper()
+	for range 100 {
+		if len(p.Connected()) == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatal("events missing")
+	t.Fatal("the port still has its client")
+}
+
+func TestStalledGuestNeitherBlocksNorDelaysUnplugging(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	// The guest takes no input: what does not fit is dropped, and the
+	// client's writes go through.
+	client.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := client.Write(make([]byte, 8<<20)); err != nil {
+		t.Fatalf("the client was held up: %v", err)
+	}
+	// Output still flows the other way.
+	write(t, guest, "login: ")
+	readUntil(t, client, "login: ")
+	client.Close()
+	unplugged(t, p)
+	dial(t, dir, 1)
+	q.carrier(t)
+}
+
+func TestStalledClientNeitherBlocksNorDelaysUnplugging(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	// The client reads nothing: the guest's output is dropped, not held.
+	guest.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	if _, err := guest.Write(make([]byte, 8<<20)); err != nil {
+		t.Fatalf("the guest was held up: %v", err)
+	}
+	write(t, client, "typed")
+	readUntil(t, guest, "typed")
+	client.Close()
+	closed(t, guest)
+	unplugged(t, p)
+}
+
+func TestOutputStaysInOrderAcrossQEMURelaunch(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	first := newQEMU(t, 1)
+	p.Attach(first.rundir)
+	client := dial(t, dir, 1)
+	guest := first.carrier(t)
+	write(t, guest, "shutting down\r\n")
+	// QEMU exits; its last output is still delivered.
+	guest.Close()
+	p.Detach()
+	second := newQEMU(t, 1)
+	p.Attach(second.rundir)
+	write(t, second.carrier(t), "booting\r\n")
+	readUntil(t, client, "shutting down\r\nbooting\r\n")
 }
 
 func TestUnreachableQEMUIsReported(t *testing.T) {
