@@ -607,3 +607,41 @@ func TestModeAllows(t *testing.T) {
 		}
 	}
 }
+
+// TestLockTakenOnRequest has the namespace's lock held when the service
+// starts, and released before the runner asks: the service takes it then.
+func TestLockTakenOnRequest(t *testing.T) {
+	if os.Geteuid() == 0 && !inNetns(t) {
+		return
+	}
+	other, err := lockNamespace()
+	if err != nil {
+		t.Skipf("the namespace's lock is taken: %v", err)
+	}
+	ours, theirs, err := Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.FileConn(theirs)
+	theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		Serve(context.Background(), ours, 1000, 1000, nil, nil, t.Logf)
+	}()
+	time.Sleep(200 * time.Millisecond)
+	_ = other.Close()
+	c, err := Request(conn.(*net.UnixConn), []string{"net1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without privileges, TAPs fail, but not for the lock.
+	if strings.Contains(c.Unwired, "another ogvm run") {
+		t.Fatal(c.Unwired)
+	}
+	c.Close()
+	<-served
+}

@@ -66,10 +66,12 @@ func Pair() (*net.UnixConn, *os.File, error) {
 func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, groups []uint32, expected []string, logf func(string, ...any)) {
 	defer func() { _ = conn.Close() }()
 	lock, lockErr := lockNamespace()
-	if lockErr == nil {
-		// Released after the TAPs are removed.
-		defer func() { _ = lock.Close() }()
-	}
+	// Released after the TAPs are removed.
+	defer func() {
+		if lock != nil {
+			_ = lock.Close()
+		}
+	}()
 	quiet, stopQuiet := context.WithCancel(ctx)
 	quieted := make(chan struct{})
 	go func() {
@@ -89,6 +91,18 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, groups []uint3
 	if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil {
 		logf("warning: the runner sent an invalid link request")
 		return
+	}
+	// The runner asks once it holds its VM directory's lock. Another
+	// supervisor that held the namespace's, as for a second start of the
+	// same directory that has since lost, may be about to go: wait a
+	// little for it.
+	for end := time.Now().Add(lockWait); lockErr != nil && time.Now().Before(end); {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(100 * time.Millisecond):
+		}
+		lock, lockErr = lockNamespace()
 	}
 	var reply message
 	var taps TAPs
@@ -146,6 +160,10 @@ func unprivileged() bool {
 	}
 	return data[0].Effective&(1<<unix.CAP_NET_ADMIN) == 0
 }
+
+// lockWait is how long a supervisor whose runner asks for TAPs waits for
+// the namespace's lock.
+var lockWait = 5 * time.Second
 
 // tunUsable reports whether /dev/net/tun's mode lets uid, with group gid
 // and supplementary groups, open it for reading and writing, as QEMU does.
