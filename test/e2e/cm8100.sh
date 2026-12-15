@@ -204,7 +204,9 @@ log "a guest reboot"
 guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &' 
 wait_for 120 "the reboot" logged "the guest rebooted; starting it again"
 wait_for 1200 "SSH after the reboot" guest true
-wait_for 600 "the switch ports after the reboot" switch_ports
+# Emulated, the firmware may still be reapplying its connections minutes
+# after it answers SSH.
+wait_for 900 "the switch ports after the reboot" switch_ports
 wait_for 120 "carrier on port01 after the reboot" carrier port01
 
 log "a restarted container"
@@ -221,7 +223,7 @@ deploy
 wait_for 1200 "SSH after recreating the container" guest true
 [ "$(identity)" = "$id" ] || fail "the recreated container has another identity"
 if logged "first boot:"; then fail "the recreated container provisioned again"; fi
-wait_for 600 "the switch ports after recreating the container" switch_ports
+wait_for 900 "the switch ports after recreating the container" switch_ports
 wait_for 120 "carrier on port01 after recreating the container" carrier port01
 
 log "PASS"
