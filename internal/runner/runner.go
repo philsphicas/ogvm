@@ -336,7 +336,7 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 	}
 	if r.inContainer {
 		node := filepath.Join(containerConsoles, r.node)
-		if mountinfo, err := os.ReadFile("/proc/self/mountinfo"); err == nil && mounted(mountinfo, containerConsoles, node) {
+		if mountinfo, err := readMountinfo(); err == nil && mounted(mountinfo, containerConsoles, node) {
 			return node, true, nil
 		}
 	}
@@ -347,25 +347,28 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 // container.
 const containerConsoles = "/consoles"
 
-// mounted reports whether mountinfo (/proc/self/mountinfo) has a mount at
-// any of paths.
+// readMountinfo reads this process's mountinfo.
+var readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
+
+// mounted reports whether mountinfo (/proc/self/mountinfo) has a visible
+// mount at any of paths.
 func mounted(mountinfo []byte, paths ...string) bool {
-	for _, m := range mounts(mountinfo) {
-		if slices.Contains(paths, m.point) {
+	list := mounts(mountinfo)
+	for _, path := range paths {
+		if m, ok := lookup(list, path); ok && m.point == path {
 			return true
 		}
 	}
 	return false
 }
 
-// mount is a line of mountinfo: the file system's device, the directory of
-// it that is mounted (root), and where.
+// mount is a line of mountinfo: its ID and its parent's, the file system's
+// device, the directory of it that is mounted (root), and where.
 type mount struct {
-	device, root, point string
+	id, parent, device, root, point string
 }
 
-// mounts parses mountinfo and returns the mounts that are visible: a later
-// mount at a point hides the earlier ones at or below it.
+// mounts parses mountinfo.
 func mounts(mountinfo []byte) []mount {
 	// Space, tab, newline and backslash are escaped in octal.
 	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace
@@ -376,11 +379,52 @@ func mounts(mountinfo []byte) []mount {
 		if len(fields) < 5 {
 			continue
 		}
-		m := mount{device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])}
-		list = slices.DeleteFunc(list, func(earlier mount) bool { return inside(m.point, earlier.point) })
-		list = append(list, m)
+		list = append(list, mount{id: fields[0], parent: fields[1], device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])})
 	}
 	return list
+}
+
+// lookup returns the mount that path, absolute and clean, lies in, as the
+// kernel finds it: from the root mount, entering at each step of the path
+// the mounts on that point whose parent is the current one, the topmost of
+// a stack last. A mount hidden by another over a directory above it is
+// never entered, whatever order mountinfo lists them in.
+func lookup(list []mount, path string) (mount, bool) {
+	ids := map[string]bool{}
+	for _, m := range list {
+		ids[m.id] = true
+	}
+	cur := -1
+	for i, m := range list {
+		if m.point == "/" && !ids[m.parent] {
+			cur = i
+			break
+		}
+	}
+	if cur < 0 {
+		return mount{}, false
+	}
+	entered := map[int]bool{cur: true}
+	prefix, rest := "/", strings.TrimPrefix(path, "/")
+	for {
+		for {
+			next := -1
+			for i, m := range list {
+				if m.parent == list[cur].id && m.point == prefix && !entered[i] {
+					next = i
+				}
+			}
+			if next < 0 {
+				break
+			}
+			cur, entered[next] = next, true
+		}
+		if rest == "" {
+			return list[cur], true
+		}
+		part, after, _ := strings.Cut(rest, "/")
+		prefix, rest = filepath.Join(prefix, part), after
+	}
 }
 
 // checkPaths checks, before anything is prepared, that QEMU can take the

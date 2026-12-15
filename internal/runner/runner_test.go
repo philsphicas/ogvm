@@ -98,12 +98,23 @@ func TestConsoleDir(t *testing.T) {
 	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
 		t.Fatal(got, ports)
 	}
-	// In a container without /consoles mounted, the serial ports are
-	// empty jacks: nothing outside could reach them.
+	// In a container, /consoles/NODE if /consoles or /consoles/NODE is a
+	// mount; else DIR/consoles, where the serial ports are empty jacks:
+	// nothing outside could reach them.
 	r.inContainer = true
-	if mountinfo, _ := os.ReadFile("/proc/self/mountinfo"); !mounted(mountinfo, "/consoles", "/consoles/"+r.node) {
-		if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || ports {
-			t.Fatal(got, ports)
+	t.Cleanup(func() { readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") } })
+	root := "22 1 0:21 / / rw - overlay overlay rw\n"
+	for extra, want := range map[string]string{
+		"": filepath.Join(r.dir, "consoles"),
+		"30 22 8:1 /lab/consoles /consoles rw - ext4 /dev/sda1 rw\n":         "/consoles/og1",
+		"30 22 8:1 /lab/consoles/og1 /consoles/og1 rw - ext4 /dev/sda1 rw\n": "/consoles/og1",
+		// Another node's directory is no mount of this one's.
+		"30 22 8:1 /lab/consoles/og2 /consoles/og2 rw - ext4 /dev/sda1 rw\n": filepath.Join(r.dir, "consoles"),
+	} {
+		readMountinfo = func() ([]byte, error) { return []byte(root + extra), nil }
+		got, ports, err := r.consoleDir()
+		if err != nil || got != want || ports != (want == "/consoles/og1") {
+			t.Errorf("%q: %s, ports %v, %v", extra, got, ports, err)
 		}
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "/somewhere"})
@@ -124,7 +135,7 @@ func TestMounted(t *testing.T) {
 37 22 8:1 /home/me/my\040lab /my\040lab rw,relatime - ext4 /dev/sda1 rw
 ` +
 		// mountinfo escapes only ASCII whitespace.
-		"38 22 8:1 /home/me/my\u00a0lab/consoles /consoles/og2 rw,relatime - ext4 /dev/sda1 rw\n")
+		"38 36 8:1 /home/me/my\u00a0lab/consoles /consoles/og2 rw,relatime - ext4 /dev/sda1 rw\n")
 	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") || !mounted(mountinfo, "/consoles/og2") {
 		t.Fatal("a mount was missed")
 	}
