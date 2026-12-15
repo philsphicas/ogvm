@@ -107,8 +107,10 @@ func TestMounted(t *testing.T) {
 	mountinfo := []byte(`22 1 0:21 / / rw,relatime - overlay overlay rw
 36 22 8:1 /home/me/lab/clab-x/consoles /consoles rw,relatime - ext4 /dev/sda1 rw
 37 22 8:1 /home/me/my\040lab /my\040lab rw,relatime - ext4 /dev/sda1 rw
-`)
-	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") {
+` +
+		// mountinfo escapes only ASCII whitespace.
+		"38 22 8:1 /home/me/my\u00a0lab/consoles /consoles/og2 rw,relatime - ext4 /dev/sda1 rw\n")
+	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") || !mounted(mountinfo, "/consoles/og2") {
 		t.Fatal("a mount was missed")
 	}
 	if mounted(mountinfo, "/data", "/consoles/og1") {

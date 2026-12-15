@@ -301,7 +301,8 @@ const containerConsoles = "/consoles"
 // any of paths.
 func mounted(mountinfo []byte, paths ...string) bool {
 	for _, line := range strings.Split(string(mountinfo), "\n") {
-		fields := strings.Fields(line)
+		// Fields are separated by single ASCII spaces; others are escaped.
+		fields := strings.Split(line, " ")
 		if len(fields) < 5 {
 			continue
 		}

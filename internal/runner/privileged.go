@@ -71,7 +71,9 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if inside(dir, consoles) {
+	// Under any name: a symlink must not make one of the VM directory's
+	// own directories look like a console directory to give away.
+	if inside(resolve(dir), resolve(consoles)) {
 		consoles = ""
 	}
 	var groups []uint32
@@ -182,6 +184,21 @@ func searchable(info os.FileInfo, groups []uint32) (string, bool) {
 		return "g", mode&0o010 != 0
 	}
 	return "o", mode&0o001 != 0
+}
+
+// resolve returns path with the symlinks in its longest existing prefix
+// resolved.
+func resolve(path string) string {
+	rest := ""
+	for p := path; ; p = filepath.Dir(p) {
+		if resolved, err := filepath.EvalSymlinks(p); err == nil {
+			return filepath.Join(resolved, rest)
+		}
+		if p == filepath.Dir(p) {
+			return path
+		}
+		rest = filepath.Join(filepath.Base(p), rest)
+	}
 }
 
 // inside reports whether path is dir or below it.

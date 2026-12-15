@@ -29,6 +29,29 @@ func TestInside(t *testing.T) {
 	}
 }
 
+func TestResolve(t *testing.T) {
+	base := t.TempDir()
+	data := filepath.Join(base, "data")
+	if err := os.MkdirAll(filepath.Join(data, "tmp"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(data, alias); err != nil {
+		t.Fatal(err)
+	}
+	resolved := resolve(data)
+	// An alias of the VM directory's tmp, and a directory still to be made
+	// below the alias, are inside the VM directory.
+	for _, path := range []string{filepath.Join(alias, "tmp"), filepath.Join(alias, "new", "consoles")} {
+		if !inside(resolved, resolve(path)) {
+			t.Errorf("%s: resolved to %s", path, resolve(path))
+		}
+	}
+	if inside(resolved, resolve(filepath.Join(base, "consoles"))) {
+		t.Error("a directory beside it counted as inside")
+	}
+}
+
 func TestOwnRefusesASymlink(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")
