@@ -224,7 +224,7 @@ func TestConcurrentListenersClaimOnce(t *testing.T) {
 func TestLockUnderAStrictUmask(t *testing.T) {
 	// The lock is opened again however little the umask left of its mode.
 	dir := t.TempDir()
-	old := syscall.Umask(0o377)
+	old := syscall.Umask(0o422)
 	defer syscall.Umask(old)
 	for range 2 {
 		l, err := Listen(filepath.Join(dir, "port01.sock"), 0o660)

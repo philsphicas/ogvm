@@ -437,9 +437,10 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   guest isn't running, input is discarded.
 - There's no flow control: up to 1 MiB waits for a side that isn't taking data, and
   beyond that it's dropped, so one side never holds up the other.
-- Natively, and in a container with `/consoles` mounted (or `OGVM_CONSOLES` set), the
+- Natively, and in a container with a `/consoles` (a mount) or `OGVM_CONSOLES` set, the
   ports listen. In a container without either, nothing outside could reach them, so they
-  are empty jacks.
+  are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
+  mounting only another node's leaves this node's sockets inside the container.
 - `ogvm show` lists the ports that have a client. The console can be cabled too, for
   example to another Opengear's port; `ogvm console` then reports it as in use.
 

@@ -54,11 +54,14 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
 	lockPath := filepath.Join(filepath.Dir(path), LockFile)
-	// Read-only: a flock needs no more, whatever mode the umask gave it.
+	// Read-only: a flock needs no more.
 	lock, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC, 0o600)
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: lockPath, Err: err}
 	}
+	// Readable by its owner, whatever the umask; one of another user's,
+	// which the container's supervisor hands over, is left as it is.
+	_ = unix.Fchmod(lock, 0o600)
 	defer func() {
 		if err != nil {
 			_ = unix.Close(lock)
@@ -91,12 +94,15 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 	// Close removes the socket itself, under the lock.
 	l.SetUnlinkOnClose(false)
 	info, err := os.Lstat(path)
-	if err == nil {
-		err = os.Chmod(path, mode)
-	}
 	if err != nil {
 		l.Close()
-		_ = os.Remove(path)
+		return nil, err
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		if now, statErr := os.Lstat(path); statErr == nil && os.SameFile(now, info) {
+			_ = os.Remove(path)
+		}
+		l.Close()
 		return nil, err
 	}
 	return &Listener{UnixListener: l, path: path, info: info, lock: lock}, nil

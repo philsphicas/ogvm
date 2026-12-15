@@ -461,8 +461,12 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 	if r.inContainer {
 		// The image has no /consoles: it exists only if the lab's consoles
 		// directory, or a node's directory in it, is mounted there.
-		if info, err := os.Stat(containerConsoles); err == nil && info.IsDir() {
+		info, err := os.Stat(containerConsoles)
+		if err == nil && info.IsDir() {
 			return filepath.Join(containerConsoles, r.node), true, nil
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
 		}
 	}
 	return filepath.Join(r.dir, vmdir.ConsolesDir), !r.inContainer, nil
