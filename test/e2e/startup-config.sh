@@ -116,6 +116,14 @@ as() {
 }
 guest() { as root LabRoot-2026 "$@"; }
 lldp_on() { guest 'ogcli get services/lldp' | grep -q 'enabled=true'; }
+# net3_settled: net3 has its address and the gateway's route. (The firmware
+# settles net3 for a minute or so after its carrier comes up, and SSH may
+# briefly stop answering meanwhile.)
+net3_settled() {
+	guest 'ip -4 addr show dev net3' | grep -q 'inet 10.0.1.2/30' &&
+		guest 'ip -4 route show default' | grep -q 'via 10.0.1.1 dev net3'
+}
+operator_logs_in() { as operator Operator-2026 true; }
 # net1_address_once: net1's static address from the startup config is
 # there, once. (Emulated, the firmware may still be applying connections
 # minutes after it answers SSH.)
@@ -196,11 +204,11 @@ logged "provisioning complete: root password set, net3 10.0.1.2/30 via 10.0.1.1,
 
 log "the startup config's settings"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true
+wait_for 300 "net3 to settle, with OGVM_NET3_ADDR and its gateway" net3_settled
 if as root Opengear1 true 2>/dev/null; then fail "root's password is still Opengear1"; fi
-as operator Operator-2026 true || fail "the startup config's user cannot log in"
+wait_for 120 "the startup config's user to log in" operator_logs_in
 wait_for 600 "LLDP on" lldp_on
 wait_for 600 "net1's static address, once" net1_address_once
-guest 'ip -4 addr show dev net3' | grep -q 'inet 10.0.1.2/30' || fail "net3 lost OGVM_NET3_ADDR"
 wait_for 120 "ping to net1's address from the startup config" node peer1 ping -c1 -W2 10.1.1.2
 node og1 ogvm show | grep -q "startup config applied (sha256 $sum)" || fail "ogvm show does not report the startup config"
 
