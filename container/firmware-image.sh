@@ -17,17 +17,27 @@ bundle=$(realpath "$1")
 base=${2:-ogvm:dev}
 [ -f "$bundle" ] || { echo "$bundle is not a file" >&2; exit 1; }
 
+# A private copy of the bundle, read and built from, so that a change to
+# the original cannot make the image differ from its tag. The build context
+# holds it alone, whatever is beside the original (such as a .dockerignore).
+context=$(mktemp -d)
+trap 'rm -rf "$context"' EXIT
+trap 'exit 1' HUP INT TERM
+cp "$bundle" "$context/firmware.raucb"
+
 # The bundle goes to the container on its input, so that this works with a
 # remote Docker daemon too.
 manifest=$(docker run -i --rm --network none --entrypoint sh "$base" \
-	-c 'cat >/tmp/firmware.raucb && unsquashfs -cat /tmp/firmware.raucb manifest.raucm' <"$bundle")
-# field KEY: the value of KEY in the manifest's [update] section, trimmed.
+	-c 'cat >/tmp/firmware.raucb && unsquashfs -cat /tmp/firmware.raucb manifest.raucm' <"$context/firmware.raucb")
+# field KEY: the value of KEY in the manifest's [update] section, trimmed,
+# with each run of whitespace in it made one space.
 field() {
 	printf '%s\n' "$manifest" | awk -v key="$1" '
-		/^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+		/^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
 		section == "[update]" && index($0, "=") {
 			k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
-			gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+			gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+			gsub(/[[:space:]]+/, " ", v)
 			if (k == key) { print v; exit }
 		}'
 }
@@ -41,13 +51,6 @@ ogvm=$(docker run --rm "$base" version | sed -n 's/^ogvm //p')
 printf '%s\n' "$firmware" | grep -Eqx '[0-9A-Za-z._-]+' || { echo "unexpected firmware version '$firmware'" >&2; exit 1; }
 printf '%s\n' "$ogvm" | grep -Eqx '[0-9A-Za-z._-]+' || { echo "unexpected ogvm version '$ogvm'" >&2; exit 1; }
 tag=ogvm-$platform:$firmware-ogvm$ogvm
-
-# The build context holds the bundle alone, whatever is beside it (such as
-# a .dockerignore): a hard link if it can be, else a copy.
-context=$(mktemp -d)
-trap 'rm -rf "$context"' EXIT
-trap 'exit 1' HUP INT TERM
-ln "$bundle" "$context/firmware.raucb" 2>/dev/null || cp "$bundle" "$context/firmware.raucb"
 
 docker build -f "$(dirname "$0")/firmware.Dockerfile" --build-arg BASE="$base" \
 	-t "$tag" -t "ogvm-$platform:$firmware" "$context"

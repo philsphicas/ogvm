@@ -60,13 +60,15 @@ jobs:
           # manifest, read with the base image's unsquashfs.
           manifest=$(docker run --rm --network none --entrypoint unsquashfs \
             -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" -cat /firmware.raucb manifest.raucm)
-          # field KEY: the value of KEY in the manifest's [update] section, trimmed.
+          # field KEY: the value of KEY in the manifest's [update] section, trimmed,
+          # with each run of whitespace in it made one space.
           field() {
             printf '%s\n' "$manifest" | awk -v key="$1" '
-              /^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+              /^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
               section == "[update]" && index($0, "=") {
                 k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
-                gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+                gsub(/[[:space:]]+/, " ", v)
                 if (k == key) { print v; exit }
               }'
           }
