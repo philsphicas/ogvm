@@ -33,8 +33,8 @@ fi
 IMAGE=${IMAGE:-ogvm:dev}
 LAB=${LAB:-ogvm-e2e-up}
 MEMORY=${OGVM_MEMORY:-4096}
-PEER_IMAGE=ogvm-e2e-peer:latest
 here=$(cd "$(dirname "$0")" && pwd)
+PEER_IMAGE=ogvm-e2e-peer:$(sha256sum <"$here/peer/Dockerfile" | cut -c1-12)
 from=$(realpath "$OGVM_FIRMWARE")
 to=$(realpath "$OGVM_UPGRADE")
 og1=clab-$LAB-og1
@@ -91,10 +91,12 @@ node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
 boots() { docker logs "$og1" 2>&1 | grep -c '^ogvm: booting ' || true; }
 booted_more() { [ "$(boots)" -gt "$1" ]; }
 logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
-# guest COMMAND: run COMMAND on the Opengear over SSH from web.
+# guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
+# after two minutes, so that a guest that stalls cannot hold up wait_for.
 guest() {
-	node web sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-		-o LogLevel=ERROR -o ConnectTimeout=5 root@10.0.1.2 "$@"
+	timeout 120 docker exec "clab-$LAB-web" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
+		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 root@10.0.1.2 "$@"
 }
 version_of() {
 	docker run --rm --entrypoint unsquashfs -v "$1:/bundle.raucb:ro" "$IMAGE" -cat /bundle.raucb manifest.raucm |
