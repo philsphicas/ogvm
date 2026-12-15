@@ -186,13 +186,22 @@ xc:
 ```
 
 The node name (`og1`) names its console directory and is the default hostname.
-containerlab checks that bind sources exist, so create them before the first deploy, for
-example `mkdir -p clab-LAB/consoles clab-LAB/og1/data`; `containerlab destroy --cleanup`
+containerlab checks that bind sources exist, so create them, next to the topology file,
+before the first deploy: `clab-LAB/consoles` and each Opengear's `clab-LAB/NODE/data`,
+here `mkdir -p clab-LAB/consoles clab-LAB/og1/data`; `containerlab destroy --cleanup`
 removes them with the VM. To recable, edit `XC_CABLES` and deploy again: containerlab
 recreates the panel, which unplugs and replugs its cables.
+
 [`examples/containerlab/serial.clab.yml`](examples/containerlab/serial.clab.yml) is a
 complete lab: two Opengears and a cEOS switch with a console socket from
-[ceos-serial-console](https://github.com/philsphicas/ceos-serial-console).
+[ceos-serial-console](https://github.com/philsphicas/ceos-serial-console). Its first lines
+list what to put next to it, and the directories to create:
+
+```sh
+cd examples/containerlab
+mkdir -p clab-serial/consoles/ceos1 clab-serial/og1/data clab-serial/og2/data
+containerlab deploy -t serial.clab.yml
+```
 
 ## Running natively
 
