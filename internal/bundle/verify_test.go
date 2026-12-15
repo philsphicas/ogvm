@@ -233,6 +233,12 @@ func TestVerifyBundleRejectsTampering(t *testing.T) {
 			s.digestSet = derContainer(t, 0, asn1.TagSequence, der(t, oidSHA256), der(t, 1))
 			return s.bundle(t)
 		}, cert},
+		{"an unknown digest declared too", "unsupported CMS digest algorithm", func() []byte {
+			s := base
+			s.digestSet = append(derContainer(t, 0, asn1.TagSequence, der(t, oidSHA256), []byte{5, 0}),
+				derContainer(t, 0, asn1.TagSequence, der(t, asn1.ObjectIdentifier{1, 2, 3, 4}), []byte{5, 0})...)
+			return s.bundle(t)
+		}, cert},
 		{"signed by another certificate", "not the sole signer", func() []byte {
 			s := base
 			s.sid = &x509.Certificate{RawIssuer: other.RawIssuer, SerialNumber: big.NewInt(2)}

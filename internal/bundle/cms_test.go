@@ -288,9 +288,25 @@ func TestCheckAttributes(t *testing.T) {
 		"not an attribute": {0x00},
 		"no values":        attribute(set{contentType, nil}),
 		"values not a SET": attribute(sequence{contentType, []asn1.ObjectIdentifier{{1, 2, 3}}}),
+		"truncated value":  {0x30, 0x07, 0x06, 0x02, 0x2a, 0x03, 0x31, 0x01, 0x00},
+		"trailing field":   append(attribute(set{contentType, []asn1.ObjectIdentifier{{1, 2, 3}}})[:0:0], fieldAfterSet(t, attribute(set{contentType, []asn1.ObjectIdentifier{{1, 2, 3}}}))...),
 	} {
 		if err := checkAttributes(data); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
+}
+
+// fieldAfterSet adds a NULL after the values SET of a DER attribute.
+func fieldAfterSet(t *testing.T, attribute []byte) []byte {
+	t.Helper()
+	var raw asn1.RawValue
+	if _, err := asn1.Unmarshal(attribute, &raw); err != nil {
+		t.Fatal(err)
+	}
+	data, err := asn1.Marshal(asn1.RawValue{Class: asn1.ClassUniversal, Tag: asn1.TagSequence, IsCompound: true, Bytes: append(raw.Bytes, 5, 0)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
 }
