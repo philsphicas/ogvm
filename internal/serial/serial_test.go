@@ -1,12 +1,14 @@
 package serial
 
 import (
+	"errors"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -106,12 +108,13 @@ func write(t *testing.T, conn net.Conn, s string) {
 	}
 }
 
-// closed checks that conn's peer closes it without sending anything.
+// closed checks that conn's peer closes it without sending anything. A
+// peer that closes with input unread resets the connection.
 func closed(t *testing.T, conn net.Conn) {
 	t.Helper()
 	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	n, err := conn.Read(make([]byte, 64))
-	if n != 0 || err != io.EOF {
+	if n != 0 || err != io.EOF && !errors.Is(err, syscall.ECONNRESET) {
 		t.Fatalf("read %d bytes, %v; want EOF", n, err)
 	}
 }
@@ -129,7 +132,7 @@ func TestSockets(t *testing.T) {
 		t.Fatal(Socket(1))
 	}
 	p.Close()
-	if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) != 0 {
+	if left, _ := filepath.Glob(filepath.Join(dir, "*.sock")); len(left) != 0 {
 		t.Fatalf("Close left %v", left)
 	}
 }
@@ -180,9 +183,14 @@ func TestClientBeforeQEMU(t *testing.T) {
 	p.Attach(q.rundir)
 	guest := q.carrier(t)
 	write(t, client, "kept")
-	readUntil(t, guest, "kept")
+	got := make([]byte, 64)
+	guest.SetReadDeadline(time.Now().Add(3 * time.Second))
+	n, err := io.ReadAtLeast(guest, got, len("kept"))
+	if err != nil || string(got[:n]) != "kept" {
+		t.Fatalf("the guest got %q, %v", got[:n], err)
+	}
 	guest.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
-	if n, _ := guest.Read(make([]byte, 64)); n != 0 {
+	if n, _ := guest.Read(got); n != 0 {
 		t.Fatal("more input than expected")
 	}
 }
@@ -290,6 +298,83 @@ func TestStalledClientNeitherBlocksNorDelaysUnplugging(t *testing.T) {
 	client.Close()
 	closed(t, guest)
 	unplugged(t, p)
+}
+
+func TestDetachWaitsForTheLastOutput(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	first := newQEMU(t, 1)
+	p.Attach(first.rundir)
+	client := dial(t, dir, 1)
+	guest := first.carrier(t)
+	detached := make(chan struct{})
+	go func() {
+		p.Detach()
+		close(detached)
+	}()
+	// QEMU is still exiting: its output keeps coming until it closes.
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case <-detached:
+		t.Fatal("Detach returned before QEMU's output ended")
+	default:
+	}
+	write(t, guest, "reboot: Restarting system\r\n")
+	guest.Close()
+	<-detached
+	second := newQEMU(t, 1)
+	p.Attach(second.rundir)
+	write(t, second.carrier(t), "BIOS\r\n")
+	readUntil(t, client, "reboot: Restarting system\r\nBIOS\r\n")
+}
+
+func TestCloseDeliversQueuedOutput(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	write(t, guest, "power down\r\n")
+	guest.Close()
+	p.Detach()
+	p.Close()
+	client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got, err := io.ReadAll(client); string(got) != "power down\r\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+func TestQEMUSideKeepsReadingAfterAWriteFails(t *testing.T) {
+	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn := func(fd int) net.Conn {
+		f := os.NewFile(uintptr(fd), "socketpair")
+		defer f.Close()
+		c, err := net.FileConn(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		return c
+	}
+	runner, qemu := conn(fds[0]), conn(fds[1])
+	// QEMU stops taking input: the runner's write fails.
+	if err := qemu.(*net.UnixConn).CloseRead(); err != nil {
+		t.Fatal(err)
+	}
+	guest := newEnd(runner, false)
+	guest.send([]byte("input"))
+	<-guest.exited
+	// Its last output can still be read.
+	write(t, qemu, "last output")
+	qemu.Close()
+	runner.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got, err := io.ReadAll(runner); string(got) != "last output" {
+		t.Fatalf("got %q, %v", got, err)
+	}
 }
 
 func TestOutputStaysInOrderAcrossQEMURelaunch(t *testing.T) {

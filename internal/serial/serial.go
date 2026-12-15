@@ -48,12 +48,22 @@ const queueChunks = 256
 type end struct {
 	conn net.Conn
 	out  chan []byte
-	done chan struct{}
-	once sync.Once
+	// client is true for a client, which is closed when a write fails, so
+	// that its reader sees the end. QEMU's side only stops writing: its
+	// reader still reads QEMU's last output.
+	client bool
+	// done stops the writer, discarding what is queued; flushing makes it
+	// write what is queued, then stop.
+	done, flushing      chan struct{}
+	stopOnce, flushOnce sync.Once
+	// exited closes when the writer stops, and read when the reader of
+	// this side's connection does.
+	exited, read chan struct{}
 }
 
-func newEnd(conn net.Conn) *end {
-	e := &end{conn: conn, out: make(chan []byte, queueChunks), done: make(chan struct{})}
+func newEnd(conn net.Conn, client bool) *end {
+	e := &end{conn: conn, out: make(chan []byte, queueChunks), client: client,
+		done: make(chan struct{}), flushing: make(chan struct{}), exited: make(chan struct{}), read: make(chan struct{})}
 	go e.write()
 	return e
 }
@@ -67,13 +77,28 @@ func (e *end) send(data []byte) {
 }
 
 func (e *end) write() {
+	defer close(e.exited)
 	for {
 		select {
+		case <-e.done:
+			return
+		default:
+		}
+		select {
 		case data := <-e.out:
-			if _, err := e.conn.Write(data); err != nil {
-				// Gone: its reader sees the connection end.
-				e.close()
+			if !e.put(data) {
 				return
+			}
+		case <-e.flushing:
+			for {
+				select {
+				case data := <-e.out:
+					if !e.put(data) {
+						return
+					}
+				default:
+					return
+				}
 			}
 		case <-e.done:
 			return
@@ -81,14 +106,43 @@ func (e *end) write() {
 	}
 }
 
+// put writes data, and reports whether the side is still there.
+func (e *end) put(data []byte) bool {
+	if _, err := e.conn.Write(data); err != nil {
+		if e.client {
+			e.conn.Close()
+		}
+		return false
+	}
+	return true
+}
+
+// stop stops writing, discarding what is queued.
+func (e *end) stop() { e.stopOnce.Do(func() { close(e.done) }) }
+
 // close closes the connection, discarding what is queued.
 func (e *end) close() {
 	e.stop()
 	e.conn.Close()
 }
 
-// stop stops writing, discarding what is queued.
-func (e *end) stop() { e.once.Do(func() { close(e.done) }) }
+// flush writes what is queued, until deadline at the latest, then closes
+// the connection.
+func (e *end) flush(deadline time.Time) {
+	e.conn.SetWriteDeadline(deadline)
+	e.flushOnce.Do(func() { close(e.flushing) })
+	timer := time.NewTimer(time.Until(deadline))
+	defer timer.Stop()
+	select {
+	case <-e.exited:
+	case <-timer.C:
+	}
+	e.close()
+}
+
+// drainTimeout bounds the wait for an exited QEMU's last output, and for
+// clients to take what is queued for them when the ports close.
+const drainTimeout = time.Second
 
 // Ports are the serial ports' listeners. Set the callbacks before Listen.
 type Ports struct {
@@ -144,20 +198,28 @@ func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
 }
 
 // Close stops serving: it removes the sockets, if they are still the
-// ports', and disconnects every client.
+// ports', and disconnects every client once it has taken what is queued for
+// it, or after drainTimeout.
 func (p *Ports) Close() {
+	var clients []*end
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.closed = true
 		port.l.Close()
 		if port.client != nil {
-			port.client.close()
+			clients = append(clients, port.client)
 		}
 		if port.guest != nil {
 			port.guest.close()
 		}
 		port.mu.Unlock()
 	}
+	deadline := time.Now().Add(drainTimeout)
+	var wg sync.WaitGroup
+	for _, client := range clients {
+		wg.Go(func() { client.flush(deadline) })
+	}
+	wg.Wait()
 }
 
 // Attach connects the ports to a new QEMU, whose port sockets are in rundir:
@@ -179,17 +241,35 @@ func (p *Ports) Attach(rundir string) {
 }
 
 // Detach disconnects the ports from QEMU, which has exited: input is no
-// longer sent to it, and its last output is still read to the end. Clients
-// stay connected, for the next QEMU.
+// longer sent to it, and its last output is read to the end (for at most
+// drainTimeout) before Detach returns, so it reaches clients before the
+// next QEMU's. Clients stay connected, for the next QEMU.
 func (p *Ports) Detach() {
+	var guests []*end
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = ""
 		if port.guest != nil {
 			port.guest.stop()
+			guests = append(guests, port.guest)
 			port.guest = nil
 		}
 		port.mu.Unlock()
+	}
+	timer := time.NewTimer(drainTimeout)
+	defer timer.Stop()
+	expired := false
+	for _, guest := range guests {
+		if !expired {
+			select {
+			case <-guest.read:
+				continue
+			case <-timer.C:
+				expired = true
+			}
+		}
+		guest.close()
+		<-guest.read
 	}
 }
 
@@ -229,7 +309,7 @@ func (port *port) admit(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	client := newEnd(conn)
+	client := newEnd(conn, true)
 	port.client = client
 	var failed error
 	if port.qemu != "" {
@@ -251,7 +331,7 @@ func (port *port) connect() error {
 	if err != nil {
 		return fmt.Errorf("%s: cannot connect to QEMU, so the guest sees no carrier: %w", Name(port.n), err)
 	}
-	port.guest = newEnd(conn)
+	port.guest = newEnd(conn, false)
 	go port.fromGuest(port.guest, port.client)
 	return nil
 }
@@ -259,6 +339,7 @@ func (port *port) connect() error {
 // fromClient passes the client's input to the guest until the client
 // disconnects, then unplugs the cable: carrier drops.
 func (port *port) fromClient(client *end) {
+	defer close(client.read)
 	buf := make([]byte, 4096)
 	for {
 		n, err := client.conn.Read(buf)
@@ -292,6 +373,7 @@ func (port *port) fromClient(client *end) {
 // QEMU ends. Every QEMU's output for a client goes through its one writer,
 // in order.
 func (port *port) fromGuest(guest, client *end) {
+	defer close(guest.read)
 	buf := make([]byte, 4096)
 	for {
 		n, err := guest.conn.Read(buf)
