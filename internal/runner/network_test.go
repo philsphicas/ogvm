@@ -211,16 +211,29 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 }
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
+	// A golden image, being made: it never runs again.
+	golden := t.TempDir()
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+	vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, &vmdir.Golden{State: vmdir.GoldenMaking}
+	if err := vm.Save(golden); err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
+		dir   string
 		env   map[string]string
 		hello bool
 	}{
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
+		{golden, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
@@ -232,6 +245,9 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		r, _ := testRunner(t, tc.env)
+		if tc.dir != "" {
+			r.dir = tc.dir
+		}
 		r.links = conn.(*net.UnixConn)
 		r.hello()
 		_ = r.links.Close()

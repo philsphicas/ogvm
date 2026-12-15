@@ -101,6 +101,11 @@ func (r *runner) hello() {
 	name := r.settings.Model
 	var provisioning vmdir.Provisioning
 	if vm, err := vmdir.Load(r.dir); err == nil {
+		if vm.Golden != nil {
+			// A golden image never runs; one being made that is still
+			// running is refused by the lock.
+			return
+		}
 		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
