@@ -1,0 +1,311 @@
+package netwire
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
+)
+
+func TestCheckPorts(t *testing.T) {
+	if err := CheckPorts([]string{"net1", "net2", "net3"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][]string{nil, {"eth1"}, {"net0"}, {"net1", "net1"}, {"net1;"}, make([]string, 9)} {
+		if CheckPorts(bad) == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+}
+
+// netnsMarker is set in the test's own network namespace.
+const netnsMarker = "OGVM_NETWIRE_TEST_NETNS"
+
+// TestWiring wires veth pairs to TAPs in a network namespace of its own:
+// it needs root, and skips without it.
+func TestWiring(t *testing.T) {
+	if os.Getenv(netnsMarker) == "" {
+		if os.Geteuid() != 0 {
+			t.Skip("needs root, for a network namespace of its own")
+		}
+		if out, err := exec.Command("unshare", "--net", "--", "true").CombinedOutput(); err != nil {
+			t.Skipf("cannot make a network namespace: %v: %s", err, out)
+		}
+		cmd := exec.Command("unshare", "--net", "--", os.Args[0], "-test.run=^TestWiring$", "-test.v")
+		cmd.Env = append(os.Environ(), netnsMarker+"=1")
+		out, err := cmd.CombinedOutput()
+		t.Logf("%s", out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	ports := []string{"net1", "net2"}
+	if err := CreateTAPs(ports, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	states := make(chan []State, 64)
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan struct{})
+	defer func() { cancel(); <-ran }()
+	go func() {
+		defer close(ran)
+		New(ports, true, t.Logf).Run(ctx, func(s []State) {
+			select {
+			case states <- s:
+			case <-ctx.Done():
+			}
+		})
+	}()
+	await := func(what string, ok func([]State) bool) {
+		t.Helper()
+		deadline := time.After(10 * time.Second)
+		for {
+			select {
+			case s := <-states:
+				if ok(s) {
+					return
+				}
+			case <-deadline:
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	await("the first states", func(s []State) bool { return len(s) == 2 && !s[0].Present && !s[1].Present })
+
+	// QEMU's side of net1's TAP.
+	tap1 := openTAP(t, TAPName("net1"))
+	defer tap1.Close()
+	addVeth(t, "net1", "peer1", 9500)
+	await("net1 wired", func(s []State) bool { return s[0].Up() && s[0].MTU == 9500 })
+	if link, err := netlink.LinkByName(TAPName("net1")); err != nil || link.Attrs().MTU != 9500 {
+		t.Fatalf("the TAP's MTU: %v", err)
+	}
+	// The container's own stack stays off both.
+	for _, name := range []string{"net1", TAPName("net1")} {
+		if addrs, _ := netlink.AddrList(mustLink(t, name), netlink.FAMILY_V6); len(addrs) != 0 {
+			t.Errorf("%s has IPv6 addresses: %v", name, addrs)
+		}
+	}
+	checkFrames(t, "peer1", tap1)
+
+	// The peer going down takes the carrier away.
+	if err := netlink.LinkSetDown(mustLink(t, "peer1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1's carrier off", func(s []State) bool { return s[0].Present && s[0].Wired && !s[0].Carrier })
+	if err := netlink.LinkSetUp(mustLink(t, "peer1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1's carrier on", func(s []State) bool { return s[0].Up() })
+
+	// Removed, then added again.
+	if err := netlink.LinkDel(mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1 gone", func(s []State) bool { return !s[0].Present })
+	addVeth(t, "net1", "peer1", 1500)
+	await("net1 wired again", func(s []State) bool { return s[0].Up() && s[0].MTU == 1500 })
+	checkFrames(t, "peer1", tap1)
+
+	// A link added later.
+	tap2 := openTAP(t, TAPName("net2"))
+	defer tap2.Close()
+	addVeth(t, "net2", "peer2", 9500)
+	await("net2 wired", func(s []State) bool { return s[0].Up() && s[1].Up() })
+	checkFrames(t, "peer2", tap2)
+}
+
+func mustLink(t *testing.T, name string) netlink.Link {
+	t.Helper()
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return link
+}
+
+func addVeth(t *testing.T, name, peer string, mtu int) {
+	t.Helper()
+	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu}, PeerName: peer}
+	if err := netlink.LinkAdd(veth); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{name, peer} {
+		if err := netlink.LinkSetUp(mustLink(t, n)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// openTAP attaches to a TAP, as QEMU does.
+func openTAP(t *testing.T, name string) *os.File {
+	t.Helper()
+	fd, err := unix.Open("/dev/net/tun", unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifr, err := unix.NewIfreq(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ifr.SetUint16(unix.IFF_TAP | unix.IFF_NO_PI)
+	if err := unix.IoctlIfreq(fd, unix.TUNSETIFF, ifr); err != nil {
+		t.Fatal(err)
+	}
+	return os.NewFile(uintptr(fd), name)
+}
+
+// checkFrames passes an LLDP frame from the peer to the TAP, and a frame
+// back.
+func checkFrames(t *testing.T, peer string, tap *os.File) {
+	t.Helper()
+	link := mustLink(t, peer)
+	sock, err := unix.Socket(unix.AF_PACKET, unix.SOCK_RAW|unix.SOCK_CLOEXEC, int(htons(unix.ETH_P_ALL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = unix.Close(sock) }()
+	if err := unix.Bind(sock, &unix.SockaddrLinklayer{Protocol: htons(unix.ETH_P_ALL), Ifindex: link.Attrs().Index}); err != nil {
+		t.Fatal(err)
+	}
+	src := link.Attrs().HardwareAddr
+	// LLDP, to the nearest-bridge address, which a bridge would not pass.
+	lldp := frame(net.HardwareAddr{0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e}, src, 0x88cc, "lldp from "+peer)
+	if err := unix.Sendto(sock, lldp, 0, &unix.SockaddrLinklayer{Ifindex: link.Attrs().Index, Halen: 6}); err != nil {
+		t.Fatal(err)
+	}
+	if err := receive(func(b []byte) (int, error) { return tap.Read(b) }, tap.SetReadDeadline, lldp); err != nil {
+		t.Fatalf("%s to its TAP: %v", peer, err)
+	}
+	back := frame(src, net.HardwareAddr{0x52, 0, 0, 0, 0, 1}, 0x88b5, "back to "+peer)
+	if _, err := tap.Write(back); err != nil {
+		t.Fatal(err)
+	}
+	tv := unix.NsecToTimeval(int64(200 * time.Millisecond))
+	if err := unix.SetsockoptTimeval(sock, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		t.Fatal(err)
+	}
+	err = receive(func(b []byte) (int, error) {
+		n, _, err := unix.Recvfrom(sock, b, 0)
+		if errors.Is(err, unix.EAGAIN) {
+			err = os.ErrDeadlineExceeded
+		}
+		return n, err
+	}, func(time.Time) error { return nil }, back)
+	if err != nil {
+		t.Fatalf("the TAP to %s: %v", peer, err)
+	}
+}
+
+func receive(read func([]byte) (int, error), deadline func(time.Time) error, want []byte) error {
+	end := time.Now().Add(5 * time.Second)
+	buf := make([]byte, 65536)
+	for time.Now().Before(end) {
+		_ = deadline(time.Now().Add(200 * time.Millisecond))
+		n, err := read(buf)
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if n >= len(want) && bytes.Equal(buf[:len(want)], want) {
+			return nil
+		}
+	}
+	return fmt.Errorf("the frame did not arrive")
+}
+
+func frame(dst, src net.HardwareAddr, ethertype uint16, payload string) []byte {
+	f := append(slices.Clone([]byte(dst)), src...)
+	f = binary.BigEndian.AppendUint16(f, ethertype)
+	f = append(f, payload...)
+	for len(f) < 60 {
+		f = append(f, 0)
+	}
+	return f
+}
+
+func htons(v uint16) uint16 { return v<<8 | v>>8 }
+
+// TestProtocol runs the supervisor's service without the privileges to
+// create TAPs: the runner learns why, and still gets the ports' states.
+func TestProtocol(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("as root, the service would create TAPs in this network namespace")
+	}
+	ours, theirs, err := Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.FileConn(theirs)
+	theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		Serve(context.Background(), ours, 1000, 1000, t.Logf)
+	}()
+	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.TAPs != nil || c.Unwired == "" {
+		t.Fatalf("TAPs %v, unwired %q", c.TAPs, c.Unwired)
+	}
+	select {
+	case <-c.Changed():
+	case <-time.After(10 * time.Second):
+		t.Fatal("no states")
+	}
+	if s := c.States(); len(s) != 2 || s[0].Port != "net1" || s[1].Port != "net2" {
+		t.Fatalf("%+v", s)
+	}
+	// The runner going ends the service.
+	c.Close()
+	select {
+	case <-served:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service did not end")
+	}
+}
+
+func TestServeRejectsInvalidRequest(t *testing.T) {
+	ours, theirs, err := Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.FileConn(theirs)
+	theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	var logged []string
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Serve(context.Background(), ours, 1000, 1000, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+	}()
+	if _, err := conn.Write([]byte(`{"ports":["eth0"]}`)); err != nil {
+		t.Fatal(err)
+	}
+	<-done
+	if len(logged) != 1 || !strings.Contains(logged[0], "invalid link request") {
+		t.Fatal(logged)
+	}
+}

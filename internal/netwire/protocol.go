@@ -1,0 +1,248 @@
+package netwire
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+// EnvFD names the environment variable through which the privileged
+// supervisor hands the runner its end of their connection.
+const EnvFD = "_OGVM_LINKS_FD"
+
+// request is the runner's one request: the VM's ports.
+type request struct {
+	Ports []string `json:"ports"`
+}
+
+// message is what the supervisor sends: first the TAPs (or why there are
+// none), then the ports' states whenever they change.
+type message struct {
+	TAPs    map[string]string `json:"taps,omitempty"`
+	Unwired string            `json:"unwired,omitempty"`
+	States  []State           `json:"states,omitempty"`
+}
+
+// maxMessage bounds a message.
+const maxMessage = 64 * 1024
+
+// Pair returns a connected pair of sockets: the supervisor's, and the
+// runner's as a file for it to inherit.
+func Pair() (*net.UnixConn, *os.File, error) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	ours := os.NewFile(uintptr(fds[0]), "links")
+	defer ours.Close()
+	conn, err := net.FileConn(ours)
+	if err != nil {
+		_ = unix.Close(fds[1])
+		return nil, nil, err
+	}
+	return conn.(*net.UnixConn), os.NewFile(uintptr(fds[1]), "links"), nil
+}
+
+// Serve answers the runner on conn until ctx ends or the runner goes: it
+// creates the requested ports' TAPs, owned by uid and gid, and wires them
+// to the container's interfaces as they come and go. Without the
+// privileges to create TAPs, it reports the interfaces only.
+func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(string, ...any)) {
+	defer func() { _ = conn.Close() }()
+	buf := make([]byte, maxMessage)
+	n, err := conn.Read(buf)
+	if err != nil {
+		return
+	}
+	var req request
+	if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil {
+		logf("warning: the runner sent an invalid link request")
+		return
+	}
+	reply := message{TAPs: map[string]string{}}
+	privileged := true
+	if err := CreateTAPs(req.Ports, uid, gid); err != nil {
+		RemoveTAPs(req.Ports)
+		privileged = false
+		reply = message{Unwired: err.Error()}
+	} else {
+		defer RemoveTAPs(req.Ports)
+		for _, p := range req.Ports {
+			reply.TAPs[p] = TAPName(p)
+		}
+	}
+	var mu sync.Mutex
+	send := func(m message) error {
+		data, err := json.Marshal(m)
+		if err != nil {
+			return err
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		_, err = conn.Write(data)
+		return err
+	}
+	if send(reply) != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// The runner closing its end ends the service.
+	go func() {
+		for {
+			if _, err := conn.Read(buf); err != nil {
+				cancel()
+				return
+			}
+		}
+	}()
+	New(req.Ports, privileged, logf).Run(ctx, func(states []State) {
+		if send(message{States: states}) != nil {
+			cancel()
+		}
+	})
+}
+
+// Client is the runner's side: the TAPs, and the latest states.
+type Client struct {
+	// TAPs maps each port to its TAP; nil if there are none, and Unwired
+	// says why.
+	TAPs    map[string]string
+	Unwired string
+
+	conn    *net.UnixConn
+	stop    func()
+	mu      sync.Mutex
+	states  []State
+	changed chan struct{}
+	done    chan struct{}
+}
+
+// Take takes the connection the supervisor handed down, if any, so that
+// no child inherits it. It returns nil, nil without a supervisor.
+func Take() (*net.UnixConn, error) {
+	value, ok := os.LookupEnv(EnvFD)
+	if !ok {
+		return nil, nil
+	}
+	_ = os.Unsetenv(EnvFD)
+	fd, err := strconv.Atoi(value)
+	if err != nil || fd < 3 {
+		return nil, fmt.Errorf("invalid %s %q", EnvFD, value)
+	}
+	file := os.NewFile(uintptr(fd), "links")
+	conn, err := net.FileConn(file)
+	file.Close()
+	if err != nil {
+		return nil, fmt.Errorf("the supervisor's connection: %w", err)
+	}
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("the supervisor's connection is not a Unix socket")
+	}
+	return uc, nil
+}
+
+// Request asks the supervisor on conn, from Take, for ports' TAPs, and
+// returns the client that follows their links. It takes over conn.
+func Request(conn *net.UnixConn, ports []string) (*Client, error) {
+	return newClient(conn, ports)
+}
+
+func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
+	data, err := json.Marshal(request{Ports: ports})
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.Write(data); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("asking the supervisor for TAPs: %w", err)
+	}
+	buf := make([]byte, maxMessage)
+	_ = conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+	n, err := conn.Read(buf)
+	_ = conn.SetReadDeadline(time.Time{})
+	var reply message
+	if err == nil {
+		err = json.Unmarshal(buf[:n], &reply)
+	}
+	if err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("the supervisor's TAPs: %w", err)
+	}
+	c := &Client{Unwired: reply.Unwired, conn: conn, changed: make(chan struct{}, 1), done: make(chan struct{})}
+	if reply.Unwired == "" {
+		c.TAPs = reply.TAPs
+		for _, p := range ports {
+			if c.TAPs[p] != TAPName(p) {
+				_ = conn.Close()
+				return nil, fmt.Errorf("the supervisor has no TAP for %s", p)
+			}
+		}
+	}
+	c.stop = func() { _ = conn.Close() }
+	go c.read(buf)
+	return c, nil
+}
+
+// Watch reports ports' interfaces without wiring them, for a runner
+// without a supervisor; unwired says why they cannot be wired.
+func Watch(ports []string, unwired string, logf func(string, ...any)) *Client {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &Client{Unwired: unwired, stop: cancel, changed: make(chan struct{}, 1), done: make(chan struct{})}
+	go func() {
+		defer close(c.done)
+		New(ports, false, logf).Run(ctx, c.update)
+	}()
+	return c
+}
+
+func (c *Client) update(states []State) {
+	c.mu.Lock()
+	c.states = states
+	c.mu.Unlock()
+	select {
+	case c.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (c *Client) read(buf []byte) {
+	defer close(c.done)
+	for {
+		n, err := c.conn.Read(buf)
+		if err != nil {
+			return
+		}
+		var m message
+		if json.Unmarshal(buf[:n], &m) != nil || m.States == nil {
+			continue
+		}
+		c.update(m.States)
+	}
+}
+
+// States returns the latest states; nil before the first.
+func (c *Client) States() []State {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.states
+}
+
+// Changed signals new states.
+func (c *Client) Changed() <-chan struct{} { return c.changed }
+
+// Done closes when the states stop: the supervisor's connection ended.
+func (c *Client) Done() <-chan struct{} { return c.done }
+
+// Close ends the connection, which ends the supervisor's service.
+func (c *Client) Close() { c.stop(); <-c.done }

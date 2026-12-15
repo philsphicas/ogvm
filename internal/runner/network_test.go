@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/netwire"
 )
 
 func TestWire(t *testing.T) {
@@ -125,5 +126,50 @@ func TestShellQuote(t *testing.T) {
 		if got := shellQuote(in); got != want {
 			t.Errorf("%q: %s", in, got)
 		}
+	}
+}
+
+func TestApplyLinks(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	r, log := testRunner(t, map[string]string{})
+	mach := &machine{model: m, vm: testVM()}
+	r.inContainer = true
+	mach.ports = []port{{name: "net1"}, {name: "net2"}, {name: "net3"}}
+	states := func(s ...netwire.State) []netwire.State {
+		all := []netwire.State{{Port: "net1"}, {Port: "net2"}, {Port: "net3"}}
+		for _, st := range s {
+			all[st.Port[3]-'1'] = st
+		}
+		return all
+	}
+	step := func(wired bool, want string, s ...netwire.State) {
+		t.Helper()
+		log.Reset()
+		r.applyLinks(mach, states(s...), wired, "that needs privileges")
+		if got := strings.TrimSpace(log.String()); got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	}
+	step(true, "")
+	step(true, "ogvm: net2: linked to the container's net2 (MTU 9500); carrier once first-boot provisioning is done",
+		netwire.State{Port: "net2", Present: true, Wired: true, Carrier: true, MTU: 9500})
+	if !mach.ports[1].linked || mach.ports[0].linked || mach.ports[1].link != "the container's net2, MTU 9500" {
+		t.Fatalf("%+v", mach.ports)
+	}
+	mach.provisioned = true
+	step(true, "ogvm: net2: the link's peer is down", netwire.State{Port: "net2", Present: true, Wired: true, MTU: 9500})
+	if mach.ports[1].linked {
+		t.Fatal("linked without carrier")
+	}
+	step(true, "ogvm: net2: the container's net2 is gone")
+	if mach.ports[1].link != "" {
+		t.Fatal(mach.ports[1].link)
+	}
+	step(true, "ogvm: warning: net3: cannot wire the container's net3: boom",
+		netwire.State{Port: "net3", Present: true, Error: "boom"})
+	step(false, "ogvm: warning: the container has a link net1, but it cannot be wired to the VM: that needs privileges; recreate the container so",
+		netwire.State{Port: "net1", Present: true, Carrier: true}, netwire.State{Port: "net3", Present: true, Error: "boom"})
+	if mach.ports[0].linked {
+		t.Fatal("an unwired link has carrier")
 	}
 }

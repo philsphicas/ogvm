@@ -30,6 +30,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/serial"
@@ -63,6 +64,9 @@ type runner struct {
 	previous *vmdir.Status
 	store    assets.Store
 	node     string
+	// links is the connection to the privileged supervisor, in a
+	// container, until the ports are wired.
+	links *net.UnixConn
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -152,6 +156,15 @@ func Run(ctx context.Context, o Options) (err error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	r := &runner{dir: o.Dir, env: o.Env, inContainer: o.InContainer, version: o.Version, log: o.Log}
+	// Before any child is started, which would inherit it.
+	if r.links, err = netwire.Take(); err != nil {
+		return err
+	}
+	defer func() {
+		if r.links != nil {
+			_ = r.links.Close()
+		}
+	}()
 	var warnings []string
 	r.settings, warnings, err = config.Parse(o.Env, o.InContainer)
 	for _, w := range warnings {
@@ -519,6 +532,8 @@ type machine struct {
 	provisioned bool
 	// output watches the last boot's console output.
 	output *bootOutput
+	// links follows the container's links.
+	links *netwire.Client
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string, servePorts bool) error {
@@ -551,6 +566,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	if err := r.wire(m); err != nil {
 		return err
+	}
+	if m.links != nil {
+		defer m.links.Close()
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
@@ -994,6 +1012,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
+	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
 		if ctx.Err() != nil {
 			return stop()
@@ -1045,6 +1064,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	r.logf("booting %s (firmware %s); serial log %s", sel.Slot, sel.Version, serialLog.path)
 
 	reason := ""
+	var linksChanged <-chan struct{}
+	if m.links != nil {
+		linksChanged = m.links.Changed()
+	}
 	tpmDone := tpm.Done()
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
 	// down, does not report a shutdown in time.
@@ -1056,6 +1079,24 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case e := <-q.Events:
 			if e.Event == "SHUTDOWN" {
 				reason, _ = e.Data["reason"].(string)
+			}
+		case <-linksChanged:
+			if r.updateLinks(m) {
+				if err := r.setCarrier(m, call); err != nil {
+					if ctx.Err() != nil {
+						return stop()
+					}
+					var refused *qemu.Error
+					if !errors.As(err, &refused) {
+						// QMP is closing or stuck: closed, its end is
+						// handled below either way.
+						q.Close()
+						continue
+					}
+					// QEMU is stopped by the cleanup: the attempt is undone.
+					stopped = true
+					return 0, "", err
+				}
 			}
 		case res := <-provisioned:
 			provisioned = nil
