@@ -949,7 +949,7 @@ type bootOutput struct {
 
 // kernelLine matches a kernel message, or the kernel's notice as it
 // restarts or halts.
-var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\] |reboot: |ACPI: PM: )`)
+var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\]( |$)|reboot: |ACPI: PM: )`)
 
 func (o *bootOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()

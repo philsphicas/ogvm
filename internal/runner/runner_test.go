@@ -301,8 +301,9 @@ func TestLastRun(t *testing.T) {
 
 func TestBootOutput(t *testing.T) {
 	for output, want := range map[string]bool{
-		"":                              false,
-		"reboot: Restarting system\r\n": false,
+		"": false,
+		"[    2.345678] \r\nreboot: Restarting system\r\n":          false,
+		"reboot: Restarting system\r\n":                             false,
 		"[    2.345678] dm: error\r\nreboot: Restarting system\r\n": false,
 		"\r\r\r\nom2248-10g login: ":                                true,
 		"Welcome\r\n":                                               true,
