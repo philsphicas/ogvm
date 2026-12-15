@@ -185,7 +185,9 @@ Linked ports get carrier as the guest starts. The one exception: when `OGVM_NETn
 replaces the factory static address (192.168.0.1/24 on `net3`, or `net1` on models without
 `net3`), that port gets carrier only once first-boot provisioning is done, so the factory
 address never appears on its link. The firmware accepts configuration on a port without
-carrier and applies its addresses once carrier comes up.
+carrier and applies its addresses once carrier comes up. A port with carrier during
+provisioning may drop its connection for a few seconds as the firmware reloads its
+network configuration after the address and hostname steps.
 
 ### Static addresses
 

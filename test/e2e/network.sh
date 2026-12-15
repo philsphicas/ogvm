@@ -132,10 +132,13 @@ docker logs "clab-$LAB-og1" 2>&1 |
 wait_for 120 "ping to net3's static address" node peer3 ping -c1 -W2 10.0.1.2
 wait_for 60 "ping to net1's static address" node peer1 ping -c1 -W2 10.1.1.2
 wait_for 60 "SSH to net3" guest peer3 10.0.1.2 true
-guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "inet 10.0.1.2/30" || fail "net3 lacks 10.0.1.2/30"
-if guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "192.168.0.1"; then fail "net3 still has 192.168.0.1"; fi
-# The firmware installs the gateway's route a little after the carrier.
+# The firmware settles net3 for a minute or so after its carrier comes up:
+# it installs the gateway's route, and SSH may briefly stop answering.
 wait_for 120 "the default route via 10.0.1.1" guest_has peer3 10.0.1.2 "ip -4 route show default" "via 10.0.1.1 dev net3"
+net3_addresses() { guest peer3 10.0.1.2 "ip -4 addr show dev net3" >"$work/net3"; }
+wait_for 60 "net3's addresses" net3_addresses
+grep -q "inet 10.0.1.2/30" "$work/net3" || fail "net3 lacks 10.0.1.2/30"
+if grep -q "192.168.0.1" "$work/net3"; then fail "net3 still has 192.168.0.1"; fi
 
 log "LLDP both ways"
 node peer1 lldpd -I eth1,eth2
