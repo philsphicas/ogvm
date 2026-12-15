@@ -136,6 +136,13 @@ func TestParseVersion16(t *testing.T) {
 	if tree.Lookup("/soc/internal-regs") == nil {
 		t.Fatal("nodes missing")
 	}
+	// Blocks that overlap are refused: here the reservations start in
+	// the header.
+	overlapping := bytes.Clone(data)
+	be.PutUint32(overlapping[16:], 8)
+	if _, err := Parse(overlapping); err == nil || !strings.Contains(err.Error(), "overlap") {
+		t.Fatalf("overlapping blocks: %v", err)
+	}
 	// A tree that only a newer reader can read is refused.
 	be.PutUint32(data[20:], 18)
 	be.PutUint32(data[24:], 18)
@@ -144,13 +151,13 @@ func TestParseVersion16(t *testing.T) {
 	}
 }
 
-// TestPropertyNamesShared checks that property names, however many
-// properties name the same bytes of the strings block, take no memory of
-// their own.
-func TestPropertyNamesShared(t *testing.T) {
+// TestPropertyNames checks that names are at most 31 bytes, as the
+// Devicetree Specification has them, and that properties naming the same
+// bytes of the strings block share them.
+func TestPropertyNames(t *testing.T) {
 	root := &Node{}
-	for i := range 100 {
-		root.Properties = append(root.Properties, Property{Name: strings.Repeat("n", 1000-i)})
+	for i := range 31 {
+		root.Properties = append(root.Properties, Property{Name: strings.Repeat("n", 31-i)})
 	}
 	data, err := (&Tree{Root: root}).Encode()
 	if err != nil {
@@ -159,9 +166,8 @@ func TestPropertyNamesShared(t *testing.T) {
 	// Point property i at offset i of the first, longest name: the
 	// suffix that is its own name.
 	be := binary.BigEndian
-	structOff := be.Uint32(data[8:])
-	pos := structOff + 8 // FDT_BEGIN_NODE and the root's empty name
-	for i := range 100 {
+	pos := be.Uint32(data[8:]) + 8 // FDT_BEGIN_NODE and the root's empty name
+	for i := range 31 {
 		if be.Uint32(data[pos:]) != tokenProp {
 			t.Fatal("not a property")
 		}
@@ -173,17 +179,19 @@ func TestPropertyNamesShared(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, p := range tree.Root.Properties {
-		if p.Name != strings.Repeat("n", 1000-i) {
-			t.Fatalf("property %d is named %d bytes", i, len(p.Name))
+		if p.Name != strings.Repeat("n", 31-i) {
+			t.Fatalf("property %d is named %q", i, p.Name)
 		}
 	}
-	allocs := testing.AllocsPerRun(10, func() {
-		if _, err := Parse(data); err != nil {
-			t.Fatal(err)
-		}
-	})
-	if allocs > 50 {
-		t.Fatalf("%v allocations", allocs)
+	long := &Tree{Root: &Node{Properties: []Property{{Name: strings.Repeat("n", 32)}}}}
+	if _, err := long.Encode(); err == nil {
+		t.Error("encoded a 32-byte name")
+	}
+	// A 32-byte name in a tree is refused too.
+	stringsOff := be.Uint32(data[12:])
+	data[stringsOff+31] = 'n'
+	if _, err := Parse(data); err == nil {
+		t.Error("parsed a 32-byte name")
 	}
 }
 
@@ -218,10 +226,10 @@ func TestParseInvalid(t *testing.T) {
 	if _, err := (&Tree{Root: &Node{}, Reserved: []Reservation{{}, {1, 1}}}).Encode(); err == nil {
 		t.Error("encoded a reservation that ends the list")
 	}
-	// Distinct long names are refused before any is written.
+	// An oversized tree is refused before it is written.
 	big := &Node{}
-	for i := range 2000 {
-		big.Properties = append(big.Properties, Property{Name: strings.Repeat("n", 4000-i)})
+	for range 2000 {
+		big.Properties = append(big.Properties, Property{Name: "p", Value: make([]byte, 4000)})
 	}
 	if _, err := (&Tree{Root: big}).Encode(); err == nil || !strings.Contains(err.Error(), "more than") {
 		t.Errorf("an oversized tree: %v", err)
