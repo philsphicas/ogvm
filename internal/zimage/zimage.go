@@ -8,9 +8,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"errors"
+	"fmt"
 	"io"
 	"regexp"
 	"strconv"
+	"strings"
 )
 
 // Kernel is what a firmware kernel holds.
@@ -64,21 +66,23 @@ func decompress(zimage []byte) ([]byte, error) {
 		if err != nil {
 			continue
 		}
+		// The decompressor's own data follows the stream, which must be
+		// complete: its checksum and size are checked at its end.
 		reader.Multistream(false)
 		image, err := io.ReadAll(io.LimitReader(reader, maxImage+1))
 		if len(image) > maxImage {
 			return nil, errors.New("the firmware kernel's image is too large")
 		}
-		// The decompressor's own data may follow the stream.
-		if (err == nil || errors.Is(err, io.ErrUnexpectedEOF)) && banner.Match(image) {
+		if err == nil && banner.Match(image) {
 			return image, nil
 		}
 	}
 }
 
 // newcArchive walks a newc ("070701") cpio archive at offset in image and
-// returns its end and whether it has a regular file init at its top. ok is
-// false for anything but a complete archive ending in TRAILER!!!.
+// returns its end and whether its last entry for the top-level init is a
+// regular file. ok is false for anything but a complete archive ending in
+// TRAILER!!!.
 func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
 	// newc pads headers and data to four bytes from the archive's start.
 	align := func(n int) int { return offset + ((n - offset + 3) &^ 3) }
@@ -93,7 +97,7 @@ func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
 		mode, ok1 := field(1)
 		size, ok2 := field(6)
 		nameSize, ok3 := field(11)
-		if !ok1 || !ok2 || !ok3 || nameSize < 1 || nameSize > len(image)-pos-110 {
+		if !ok1 || !ok2 || !ok3 || nameSize < 1 || nameSize > len(image)-pos-110 || image[pos+110+nameSize-1] != 0 {
 			return 0, false, false
 		}
 		name := string(image[pos+110 : pos+110+nameSize-1])
@@ -102,14 +106,17 @@ func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
 			return 0, false, false
 		}
 		pos = align(pos + size)
-		if pos > len(image) || pos-offset > maxInitramfs {
+		if pos > len(image) {
 			return 0, false, false
 		}
 		if name == "TRAILER!!!" {
 			return pos, hasInit, true
 		}
-		if name == "init" && mode&0o170000 == 0o100000 {
-			hasInit = true
+		for strings.HasPrefix(name, "./") {
+			name = name[2:]
+		}
+		if name == "init" {
+			hasInit = mode&0o170000 == 0o100000
 		}
 	}
 }
@@ -125,17 +132,24 @@ func extractInitramfs(image []byte) ([]byte, error) {
 		}
 		offset += i
 		end, hasInit, ok := newcArchive(image, offset)
-		if !ok || !hasInit {
+		if !ok {
 			continue
 		}
-		if found != nil {
-			return nil, errors.New("the firmware kernel holds more than one initramfs")
+		// What a complete archive holds is not searched: it may hold
+		// archives of its own.
+		if hasInit {
+			if found != nil {
+				return nil, errors.New("the firmware kernel holds more than one initramfs")
+			}
+			found = image[offset:end]
 		}
-		found = image[offset:end]
 		offset = end - 1
 	}
 	if found == nil {
 		return nil, errors.New("the firmware kernel holds no initramfs with an init")
+	}
+	if len(found) > maxInitramfs {
+		return nil, fmt.Errorf("the firmware kernel's initramfs is larger than %d bytes", maxInitramfs)
 	}
 	return found, nil
 }
