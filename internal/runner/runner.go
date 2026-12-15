@@ -1191,6 +1191,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if !errors.As(err, &refused) {
 			// Without a reply, the guest may have run.
 			started, stopped = true, true
+		} else if notStarted := sel.NotStarted(m.rundir); notStarted != nil {
+			// The guest never ran; a record of it as started would
+			// take a new slot's trial as failed.
+			return 0, "", errors.Join(err, notStarted)
 		}
 		if ctx.Err() != nil {
 			return stop()
