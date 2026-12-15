@@ -88,25 +88,20 @@ jobs:
             docker run --rm --entrypoint test ogvm:ci -f /usr/share/ogvm/kernels/$sum.zImage
           done
           docker run --rm --entrypoint swtpm ogvm:ci --version
-      - name: The firmware image's checks
+      - name: A firmware image
         run: |
-          # No firmware here: a bundle that is not one must fail the build
-          # in its verification.
-          mkdir fake && head -c 65536 /dev/urandom >fake/fake.raucb
-          if docker build --progress=plain -f container/firmware.Dockerfile --build-arg BASE=ogvm:ci \
-            --build-arg BUNDLE=fake.raucb --build-arg PLATFORM=cm8100 --build-arg FIRMWARE=0 \
-            --build-arg OGVM=ci --build-arg SHA256=0 fake >build.txt 2>&1; then
-            exit 1
-          fi
-          grep 'ogvm: /usr/share/ogvm-firmware/firmware.raucb: firmware bundle verification failed' build.txt
-          # So must the README's three-line Dockerfile.
-          printf '%s\n' 'FROM ogvm:ci' 'COPY --chmod=0444 fake.raucb /usr/share/ogvm-firmware/firmware.raucb' \
-            'RUN ["ogvm", "firmware-info"]' >fake/Dockerfile
-          if docker build --progress=plain fake >build.txt 2>&1; then exit 1; fi
-          grep 'ogvm: /usr/share/ogvm-firmware/firmware.raucb: firmware bundle verification failed' build.txt
-          # firmware-info, which callers run on the base image, fails the same way.
-          if docker run --rm --network none -v "$PWD/fake/fake.raucb:/fake.raucb:ro" ogvm:ci firmware-info /fake.raucb 2>err.txt; then exit 1; fi
+          # No firmware here: an image with a bundle that is not one. ogvm
+          # takes it as the image's bundle, and refuses it.
+          mkdir fake && head -c 65536 /dev/urandom >fake/firmware.raucb
+          docker build -f container/firmware.Dockerfile --build-arg BASE=ogvm:ci -t ogvm-fake:ci fake
+          if docker run --rm -e OGVM_MODEL=CM8148-10G ogvm-fake:ci 2>err.txt; then exit 1; fi
+          grep 'preparing /data: CM8148-10G from /usr/share/ogvm-firmware/firmware.raucb' err.txt
           grep 'firmware bundle verification failed' err.txt
+          # OGVM_FIRMWARE may name only the image's own bundle.
+          head -c 65536 /dev/urandom >fake/other.raucb
+          if docker run --rm -v "$PWD/fake/other.raucb:/other.raucb:ro" -e OGVM_MODEL=CM8148-10G \
+            -e OGVM_FIRMWARE=/other.raucb ogvm-fake:ci 2>err.txt; then exit 1; fi
+          grep 'OGVM_FIRMWARE names another bundle' err.txt
 
   examples:
     runs-on: ubuntu-latest

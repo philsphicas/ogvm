@@ -55,25 +55,23 @@ jobs:
         id: build
         env:
           BASE: ghcr.io/philsphicas/ogvm:${{ inputs.ogvm }}
+          OGVM: ${{ inputs.ogvm }}
         run: |
-          # What the bundle is, from the base's ogvm, which also verifies it.
-          info=$(docker run --rm --network none -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" firmware-info /firmware.raucb)
-          get() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
-          tag=$REGISTRY/$(get tag)
-          # The image: the base, the bundle, and the base's ogvm checking it
-          # again as it is built.
-          cat >bundle/Dockerfile <<EOF
-          FROM $BASE
-          COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb
-          RUN ["ogvm", "firmware-info"]
-          EOF
-          docker build \
-            --label io.github.philsphicas.ogvm.platform="$(get platform)" \
-            --label io.github.philsphicas.ogvm.firmware="$(get firmware)" \
-            --label io.github.philsphicas.ogvm.version="$(get ogvm)" \
-            --label io.github.philsphicas.ogvm.bundle-sha256="$(get sha256)" \
-            --label org.opencontainers.image.version="$(get firmware)-ogvm$(get ogvm)" \
-            -t "$tag" bundle
+          # The tag, ogvm-PLATFORM:FIRMWARE-ogvmVERSION, from the bundle's
+          # manifest, read with the base image's unsquashfs.
+          manifest=$(docker run --rm --network none --entrypoint unsquashfs \
+            -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" -cat /firmware.raucb manifest.raucm)
+          field() { printf '%s\n' "$manifest" | sed -n "s/^$1=//p" | head -n 1; }
+          case " $(field compatible) " in
+          *" opengear-ogpuma "*) platform=om2200 ;;
+          *" opengear-ogarmada "*) platform=cm8100 ;;
+          *) echo "::error::not OM2200 or CM8100 firmware"; exit 1 ;;
+          esac
+          tag=$REGISTRY/ogvm-$platform:$(field version)-ogvm$OGVM
+          # The image: the base, and the bundle where ogvm looks for it.
+          # ogvm verifies the bundle when it prepares a VM.
+          printf '%s\n' "FROM $BASE" 'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' >bundle/Dockerfile
+          docker build -t "$tag" bundle
           echo "tag=$tag" >>"$GITHUB_OUTPUT"
       - name: Push it
         env:

@@ -246,8 +246,8 @@ func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd, relea
 	return kernel, initrd, k.Release, nil
 }
 
-// BakedFirmware is where a firmware image (container/firmware.Dockerfile)
-// holds its bundle.
+// BakedFirmware is where a firmware image holds its bundle (see the
+// README's Firmware section).
 const BakedFirmware = "/usr/share/ogvm-firmware/firmware.raucb"
 
 // bakedFirmware is BakedFirmware; tests replace it.
@@ -282,74 +282,4 @@ func (r *runner) firmware() (string, error) {
 	}
 	// The image's own, which cannot change, is the one used.
 	return bakedFirmware, nil
-}
-
-// Firmware is what a bundle holds, checked as preparing a VM checks it.
-type Firmware struct {
-	Platform model.Platform
-	// Version is the firmware's version, and SHA256 the bundle's.
-	Version, SHA256 string
-	// Kernel is the CM8100 firmware kernel's release.
-	Kernel string
-}
-
-// CheckFirmware verifies the bundle at path, as preparing a VM does, and
-// checks that the asset store has what a VM of its platform needs: the
-// BIOS, or the ogvm kernel for the firmware's kernel. It works on a copy in
-// a temporary directory, so the bundle checked is the bundle reported. A
-// firmware image's own bundle (BakedFirmware) must also be readable by the
-// VM's user.
-func CheckFirmware(ctx context.Context, path string, env map[string]string) (Firmware, error) {
-	var f Firmware
-	store, err := assets.Locate(env[config.EnvAssets])
-	if err != nil {
-		return f, err
-	}
-	if err := tool.Require("unsquashfs"); err != nil {
-		return f, err
-	}
-	if path == bakedFirmware {
-		info, err := os.Stat(path)
-		if err != nil {
-			return f, err
-		}
-		if info.Mode().Perm()&0o444 != 0o444 {
-			return f, fmt.Errorf("the image's bundle must be readable by all (COPY --chmod=0444), not mode %04o", info.Mode().Perm())
-		}
-	}
-	work, err := os.MkdirTemp("", "ogvm-firmware-")
-	if err != nil {
-		return f, err
-	}
-	defer os.RemoveAll(work)
-	snapshot := filepath.Join(work, "bundle.raucb")
-	if f.SHA256, err = fsutil.CopyRegular(path, snapshot, bundle.MaxBytes, 0o400); err != nil {
-		return f, err
-	}
-	cert, err := bundle.Verify(snapshot, time.Now())
-	if err != nil {
-		return f, err
-	}
-	extracted := filepath.Join(work, "bundle")
-	manifest, err := bundle.Extract(ctx, snapshot, extracted, cert)
-	if err != nil {
-		return f, err
-	}
-	f.Platform, f.Version = manifest.Platform, manifest.Version
-	switch f.Platform {
-	case model.OM2200:
-		if _, err := store.BIOS(assets.Pinned().CurrentBIOS().SHA256); err != nil {
-			return f, err
-		}
-	case model.CM8100:
-		k, err := readFirmwareKernel(filepath.Join(extracted, bundle.KernelFile))
-		if err != nil {
-			return f, err
-		}
-		if _, _, err := (&runner{store: store}).ogvmKernel(k.Release, nil); err != nil {
-			return f, err
-		}
-		f.Kernel = k.Release
-	}
-	return f, nil
 }

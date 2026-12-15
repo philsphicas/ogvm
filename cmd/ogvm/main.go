@@ -5,7 +5,6 @@ package main
 import (
 	"context"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"maps"
@@ -104,8 +103,6 @@ func run(args []string) int {
 	case "version", "--version":
 		fmt.Println("ogvm", version)
 		return 0
-	case "firmware-info":
-		return firmwareInfo(rest, os.Stdout, os.Stderr)
 	case "run", "console", "show":
 	default:
 		fmt.Fprintf(os.Stderr, "ogvm: unknown command %q; see ogvm help\n", command)
@@ -425,53 +422,4 @@ func stopSignals() []os.Signal {
 		signals = append(signals, syscall.SIGHUP)
 	}
 	return signals
-}
-
-// firmwareInfo is the firmware-info command, which container/firmware.Dockerfile
-// and its callers use (it is not in the usage): it verifies a bundle (by
-// default a firmware image's own) as preparing a VM does, checks that this
-// ogvm has what the bundle needs, and prints what the bundle is as
-// KEY=VALUE lines, the image tag included. Its flags each name what the
-// bundle must be; any other is an error.
-func firmwareInfo(args []string, out, errs io.Writer) int {
-	flags := flag.NewFlagSet("firmware-info", flag.ContinueOnError)
-	flags.SetOutput(errs)
-	want := map[string]*string{}
-	for _, key := range []string{"platform", "firmware", "ogvm", "sha256"} {
-		want[key] = flags.String(key, "", "fail unless the bundle's "+key+" is this")
-	}
-	if err := flags.Parse(args); err != nil || flags.NArg() > 1 {
-		fmt.Fprintln(errs, "usage: ogvm firmware-info [-platform P] [-firmware V] [-ogvm V] [-sha256 S] [BUNDLE]")
-		return 2
-	}
-	path := runner.BakedFirmware
-	if flags.NArg() == 1 {
-		path = flags.Arg(0)
-	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	f, err := runner.CheckFirmware(ctx, path, config.Environ(os.Environ()))
-	if err != nil {
-		fmt.Fprintf(errs, "ogvm: %s: %v\n", path, err)
-		return 1
-	}
-	have := map[string]string{"platform": string(f.Platform), "firmware": f.Version, "ogvm": version, "sha256": f.SHA256}
-	failed := false
-	for _, key := range []string{"platform", "firmware", "ogvm", "sha256"} {
-		if w := *want[key]; w != "" && w != have[key] {
-			fmt.Fprintf(errs, "ogvm: %s: the %s is %s, not %s\n", path, key, have[key], w)
-			failed = true
-		}
-	}
-	if failed {
-		return 1
-	}
-	for _, key := range []string{"platform", "firmware", "ogvm", "sha256"} {
-		fmt.Fprintf(out, "%s=%s\n", key, have[key])
-	}
-	if f.Kernel != "" {
-		fmt.Fprintf(out, "kernel=%s\n", f.Kernel)
-	}
-	fmt.Fprintf(out, "tag=ogvm-%s:%s-ogvm%s\n", f.Platform, f.Version, version)
-	return 0
 }
