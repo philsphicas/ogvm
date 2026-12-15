@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/serial"
 )
 
 // Sockets in the runtime directory.
@@ -40,6 +41,10 @@ type Machine struct {
 	Serial string
 	// MACs are the network ports' MAC addresses, in port order.
 	MACs []string
+	// SerialSockets gives each serial port a listening socket in RunDir,
+	// serial.Socket(n), for the runner's port to connect to; without it,
+	// every port is an empty jack.
+	SerialSockets bool
 }
 
 // MaxSocketPath is the longest Unix socket path Linux accepts.
@@ -71,7 +76,11 @@ func (m Machine) Args() ([]string, error) {
 			return nil, fmt.Errorf("path %q cannot be passed to QEMU: it must be absolute, with letters, digits and ./_+@- only", p)
 		}
 	}
-	for _, name := range []string{QMPSocket, SerialSocket, TPMSocket} {
+	sockets := []string{QMPSocket, SerialSocket, TPMSocket}
+	if m.SerialSockets {
+		sockets = append(sockets, serial.Socket(m.Model.SerialPorts))
+	}
+	for _, name := range sockets {
 		if path := filepath.Join(m.RunDir, name); len(path) > MaxSocketPath {
 			return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxSocketPath)
 		}
@@ -103,13 +112,19 @@ func (m Machine) Args() ([]string, error) {
 		"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
 		"-device", spec.TPMDevice + ",tpmdev=tpm0",
 	}
-	args = append(args, serialArgs(m.Model.SerialPorts)...)
+	rundir := ""
+	if m.SerialSockets {
+		rundir = m.RunDir
+	}
+	args = append(args, serialArgs(m.Model.SerialPorts, rundir)...)
 	return append(args, networkArgs(m.Model, m.MACs)...), nil
 }
 
-// serialArgs places the serial cards. Their ports have no character device:
-// they are empty jacks, like an unconnected port.
-func serialArgs(ports int) []string {
+// serialArgs places the serial cards. With a runtime directory, each port's
+// character device is a socket there that QEMU listens on; the port's UART
+// sees carrier while it is connected. Without one, the ports have no
+// character device: they are empty jacks, like an unconnected port.
+func serialArgs(ports int, rundir string) []string {
 	args := []string{
 		"-device", "pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=0x2.1,chassis=33",
 		"-device", "x3130-upstream,id=ogvm-serial-up,bus=ogvm-serial-rp",
@@ -118,7 +133,16 @@ func serialArgs(ports int) []string {
 		args = append(args, "-device", fmt.Sprintf("xio3130-downstream,id=ogvm-serial-dp%d,bus=ogvm-serial-up,addr=0x%d.0,chassis=%d,slot=%d", d, d, 33+d, d))
 	}
 	for card := range ports / portsPerCard {
-		args = append(args, "-device", fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=ogvm-serial-dp%d", card, card+1))
+		device := fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=ogvm-serial-dp%d", card, card+1)
+		if rundir != "" {
+			for i := 1; i <= portsPerCard; i++ {
+				n := card*portsPerCard + i
+				id := "ogvm-" + serial.Name(n)
+				args = append(args, "-chardev", fmt.Sprintf("socket,id=%s,path=%s,server=on,wait=off", id, filepath.Join(rundir, serial.Socket(n))))
+				device += fmt.Sprintf(",chardev%d=%s", i, id)
+			}
+		}
+		args = append(args, "-device", device)
 	}
 	return args
 }
