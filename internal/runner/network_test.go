@@ -119,3 +119,11 @@ func TestSetCarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestShellQuote(t *testing.T) {
+	for in, want := range map[string]string{"tap0": "tap0", "lab+1": "lab+1", "t;echo${IFS}X;#": `'t;echo${IFS}X;#'`, "a'b": `'a'\''b'`} {
+		if got := shellQuote(in); got != want {
+			t.Errorf("%q: %s", in, got)
+		}
+	}
+}

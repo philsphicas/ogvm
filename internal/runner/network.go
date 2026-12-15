@@ -131,7 +131,9 @@ func checkTAP(name string) (string, error) {
 		}
 		return strconv.ParseInt(strings.TrimSpace(string(data)), 0, 64)
 	}
-	create := fmt.Sprintf("create it with: sudo ip tuntap add %s mode tap user %d && sudo ip link set %s up", name, os.Getuid(), name)
+	// The commands suggested are for a shell.
+	q := shellQuote(name)
+	create := fmt.Sprintf("create it with: sudo ip tuntap add %s mode tap user %d && sudo ip link set %s up", q, os.Getuid(), q)
 	flags, err := read("tun_flags")
 	if errors.Is(err, os.ErrNotExist) {
 		if _, statErr := os.Stat(dir); statErr != nil {
@@ -163,13 +165,21 @@ func checkTAP(name string) (string, error) {
 	}
 	if !tapAccess(owner, group, os.Geteuid(), os.Getegid(), groups) && !netAdmin() {
 		return "", fmt.Errorf("UID %d cannot attach QEMU to %s (owner %d, group %d); give it to this user with: sudo ip tuntap del %s mode tap && sudo ip tuntap add %s mode tap user %d",
-			os.Geteuid(), name, owner, group, name, name, os.Geteuid())
+			os.Geteuid(), name, owner, group, q, q, os.Geteuid())
 	}
 	const iffUp = 0x1
 	if ifFlags, err := read("flags"); err == nil && ifFlags&iffUp == 0 {
-		return fmt.Sprintf("%s is down, so no traffic passes until it is up (sudo ip link set %s up)", name, name), nil
+		return fmt.Sprintf("%s is down, so no traffic passes until it is up (sudo ip link set %s up)", name, q), nil
 	}
 	return "", nil
+}
+
+// shellQuote quotes s for a POSIX shell, unless it needs no quoting.
+func shellQuote(s string) string {
+	if s != "" && strings.Trim(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-+@%=") == "" {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // checkForward checks that QEMU can listen on 127.0.0.1:port.

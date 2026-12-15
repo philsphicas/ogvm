@@ -787,7 +787,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
 						// QMP is closing, as when the guest resets
-						// now: its end is handled below.
+						// now, or stuck: closed, its end is handled
+						// below either way.
+						q.Close()
 						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
