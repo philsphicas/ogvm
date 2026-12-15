@@ -45,7 +45,8 @@ current directory.
 
 Environment:
   OGVM_MODEL          The model, needed to prepare a VM (see Models).
-  OGVM_FIRMWARE       The firmware bundle (.raucb), needed to prepare a VM.
+  OGVM_FIRMWARE       The firmware bundle (.raucb), needed to prepare a VM
+                      unless the image holds one.
   OGVM_ROOT_PASSWORD  The root password first boot sets (default Opengear1).
                       Set it empty to keep the factory state and provision
                       nothing.

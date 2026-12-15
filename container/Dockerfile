@@ -50,6 +50,9 @@ RUN set -eu; \
     useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ogvm; \
     install -d -o 1000 -g 1000 -m 0755 /data; \
     install -d -m 0755 /etc/ogvm; \
+    # Where a firmware image's bundle goes: existing, so that COPY --chmod
+    # does not give it the bundle's mode.
+    install -d -m 0755 /usr/share/ogvm-firmware; \
     echo 'This file marks the ogvm container image.' > /etc/ogvm/container
 COPY --from=assets /out/ogvm /usr/share/ogvm
 COPY --from=build /out/ogvm /usr/local/bin/ogvm

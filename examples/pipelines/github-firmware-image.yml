@@ -1,0 +1,113 @@
+# An example GitHub Actions workflow that builds a firmware image and pushes
+# it to a private Azure Container Registry, from the published ogvm image and
+# the bundle alone. It is an example: it does not run
+# in this repository. To use it, copy it to .github/workflows/ in a PRIVATE
+# repository, replace every <placeholder>, and pin the actions by commit SHA.
+#
+# The bundle comes from an Azure Storage container (by its blob name) or, if
+# the BUNDLE_URL secret is set, from that URL. Azure access uses OpenID
+# Connect: the AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID
+# secrets name an identity that may read the blob and push to the registry.
+# The image holds proprietary firmware: push it only to a private registry.
+name: Firmware image
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+        required: true
+      ogvm:
+        description: "The ogvm release to build on, such as 0.1.0"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write # OpenID Connect to Azure
+
+env:
+  REGISTRY: <registry>.azurecr.io
+  STORAGE_ACCOUNT: <storage-account>
+  STORAGE_CONTAINER: <container>
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Fetch the bundle
+        env:
+          BUNDLE: ${{ inputs.bundle }}
+          BUNDLE_URL: ${{ secrets.BUNDLE_URL }}
+        run: |
+          mkdir bundle
+          if [ -n "$BUNDLE_URL" ]; then
+            curl -fsSL --proto '=https' -o bundle/firmware.raucb "$BUNDLE_URL"
+          else
+            az storage blob download --auth-mode login --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$STORAGE_CONTAINER" --name "$BUNDLE" --file bundle/firmware.raucb --only-show-errors
+          fi
+      - name: Build the firmware image
+        id: build
+        env:
+          BASE: ghcr.io/philsphicas/ogvm:${{ inputs.ogvm }}
+        run: |
+          # The tag, ogvm-PLATFORM:FIRMWARE-ogvmVERSION, from the bundle's
+          # manifest, read with the base image's unsquashfs.
+          manifest=$(docker run --rm --network none --entrypoint unsquashfs \
+            -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" -cat /firmware.raucb manifest.raucm)
+          # The manifest's platform and version, read as ogvm reads them: an INI
+          # file without duplicate sections or keys; the platform is that of the first
+          # compatible it knows.
+          info=$(printf '%s\n' "$manifest" | awk '
+            { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+            line == "" || line ~ /^[#;]/ { next }
+            line ~ /^\[.*\]$/ {
+              section = substr(line, 2, length(line) - 2)
+              if (section in sections) bad = 1
+              sections[section] = 1; next
+            }
+            section == "" || !index(line, "=") { bad = 1; next }
+            {
+              k = substr(line, 1, index(line, "=") - 1); v = substr(line, index(line, "=") + 1)
+              gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+              if ((section, k) in fields) bad = 1
+              fields[section, k] = v
+            }
+            END {
+              if (bad) exit 1
+              n = split(fields["update", "compatible"], c, /[[:space:]]+/)
+              for (i = 1; i <= n && p == ""; i++) {
+                if (c[i] == "opengear-ogpuma") p = "om2200"
+                if (c[i] == "opengear-ogarmada") p = "cm8100"
+              }
+              print p, fields["update", "version"]
+            }') ||
+            { echo "::error::the bundle has a manifest ogvm cannot read"; exit 1; }
+          platform=${info%% *}
+          firmware=${info#* }
+          case $platform in
+          om2200 | cm8100) ;;
+          *) echo "::error::not OM2200 or CM8100 firmware"; exit 1 ;;
+          esac
+          printf '%s\n' "$firmware" | grep -Eqx '[0-9A-Za-z._-]+' || { echo "::error::unexpected firmware version"; exit 1; }
+          # ogvm's version, from the base image's binary.
+          ogvm=$(docker run --rm "$BASE" version | sed -n 's/^ogvm //p')
+          printf '%s\n' "$ogvm" | grep -Eqx '[0-9A-Za-z._-]+'
+          tag=$REGISTRY/ogvm-$platform:$firmware-ogvm$ogvm
+          # The image: the base, and the bundle where ogvm looks for it.
+          # ogvm verifies the bundle when it prepares a VM.
+          printf '%s\n' "FROM $BASE" 'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' >bundle/Dockerfile
+          docker build -t "$tag" bundle
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+      - name: Push it
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          az acr login --name "${REGISTRY%%.*}"
+          docker push "$TAG"
+          echo "Pushed $TAG" >>"$GITHUB_STEP_SUMMARY"

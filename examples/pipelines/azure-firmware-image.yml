@@ -1,0 +1,104 @@
+# An example Azure Pipelines pipeline that builds a firmware image and pushes
+# it to a private Azure Container Registry, from the published ogvm image and
+# the bundle alone. It is an example: it does not run
+# in this repository. To use it, add it to a pipeline in your Azure DevOps
+# project and replace every <placeholder>.
+#
+# The bundle comes from an Azure Storage container, by its blob name. The
+# Azure Resource Manager service connection names an identity that may read
+# the blob and push to the registry. The image holds proprietary firmware:
+# push it only to a private registry.
+
+# Run by hand only: no CI or pull request triggers.
+trigger: none
+pr: none
+
+parameters:
+  - name: bundle
+    displayName: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+    type: string
+  - name: ogvm
+    displayName: "The ogvm release to build on, such as 0.1.0"
+    type: string
+
+variables:
+  registry: <registry>.azurecr.io
+  storageAccount: <storage-account>
+  storageContainer: <container>
+  serviceConnection: <azure-service-connection>
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: none
+  - task: AzureCLI@2
+    displayName: Build and push the firmware image
+    env:
+      # Parameters reach the script as data, never as its source.
+      BUNDLE: ${{ parameters.bundle }}
+      OGVM: ${{ parameters.ogvm }}
+      REGISTRY: $(registry)
+      STORAGE_ACCOUNT: $(storageAccount)
+      STORAGE_CONTAINER: $(storageContainer)
+    inputs:
+      azureSubscription: $(serviceConnection)
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        base=ghcr.io/philsphicas/ogvm:$OGVM
+        mkdir bundle
+        az storage blob download --auth-mode login --account-name "$STORAGE_ACCOUNT" \
+          --container-name "$STORAGE_CONTAINER" --name "$BUNDLE" \
+          --file bundle/firmware.raucb --only-show-errors
+        # The tag, ogvm-PLATFORM:FIRMWARE-ogvmVERSION, from the bundle's
+        # manifest, read with the base image's unsquashfs.
+        manifest=$(docker run --rm --network none --entrypoint unsquashfs \
+          -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$base" -cat /firmware.raucb manifest.raucm)
+        # The manifest's platform and version, read as ogvm reads them: an INI
+        # file without duplicate sections or keys; the platform is that of the first
+        # compatible it knows.
+        info=$(printf '%s\n' "$manifest" | awk '
+          { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+          line == "" || line ~ /^[#;]/ { next }
+          line ~ /^\[.*\]$/ {
+            section = substr(line, 2, length(line) - 2)
+            if (section in sections) bad = 1
+            sections[section] = 1; next
+          }
+          section == "" || !index(line, "=") { bad = 1; next }
+          {
+            k = substr(line, 1, index(line, "=") - 1); v = substr(line, index(line, "=") + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if ((section, k) in fields) bad = 1
+            fields[section, k] = v
+          }
+          END {
+            if (bad) exit 1
+            n = split(fields["update", "compatible"], c, /[[:space:]]+/)
+            for (i = 1; i <= n && p == ""; i++) {
+              if (c[i] == "opengear-ogpuma") p = "om2200"
+              if (c[i] == "opengear-ogarmada") p = "cm8100"
+            }
+            print p, fields["update", "version"]
+          }') ||
+          { echo "the bundle has a manifest ogvm cannot read" >&2; exit 1; }
+        platform=${info%% *}
+        firmware=${info#* }
+        case $platform in
+        om2200 | cm8100) ;;
+        *) echo "not OM2200 or CM8100 firmware" >&2; exit 1 ;;
+        esac
+        printf '%s\n' "$firmware" | grep -Eqx '[0-9A-Za-z._-]+' || { echo "unexpected firmware version" >&2; exit 1; }
+        # ogvm's version, from the base image's binary.
+        ogvm=$(docker run --rm "$base" version | sed -n 's/^ogvm //p')
+        printf '%s\n' "$ogvm" | grep -Eqx '[0-9A-Za-z._-]+'
+        tag=$REGISTRY/ogvm-$platform:$firmware-ogvm$ogvm
+        # The image: the base, and the bundle where ogvm looks for it.
+        # ogvm verifies the bundle when it prepares a VM.
+        printf '%s\n' "FROM $base" 'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' >bundle/Dockerfile
+        docker build -t "$tag" bundle
+        az acr login --name "${REGISTRY%%.*}"
+        docker push "$tag"
+        echo "Pushed $tag"

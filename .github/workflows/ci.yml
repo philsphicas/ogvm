@@ -88,3 +88,31 @@ jobs:
             docker run --rm --entrypoint test ogvm:ci -f /usr/share/ogvm/kernels/$sum.zImage
           done
           docker run --rm --entrypoint swtpm ogvm:ci --version
+      - name: A firmware image
+        run: |
+          # No firmware here: an image with a bundle that is not one. ogvm
+          # takes it as the image's bundle, and refuses it.
+          mkdir fake && head -c 65536 /dev/urandom >fake/firmware.raucb
+          docker build -f container/firmware.Dockerfile --build-arg BASE=ogvm:ci -t ogvm-fake:ci fake
+          if docker run --rm -e OGVM_MODEL=CM8148-10G ogvm-fake:ci 2>err.txt; then exit 1; fi
+          grep 'preparing /data: CM8148-10G from /usr/share/ogvm-firmware/firmware.raucb' err.txt
+          grep 'firmware bundle verification failed' err.txt
+          # OGVM_FIRMWARE may name only the image's own bundle.
+          head -c 65536 /dev/urandom >fake/other.raucb
+          if docker run --rm -v "$PWD/fake/other.raucb:/other.raucb:ro" -e OGVM_MODEL=CM8148-10G \
+            -e OGVM_FIRMWARE=/other.raucb ogvm-fake:ci 2>err.txt; then exit 1; fi
+          grep 'OGVM_FIRMWARE names another bundle' err.txt
+
+  examples:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Lint the example pipelines
+        run: |
+          # They are examples, never run here: lint the GitHub workflow, and
+          # check that the Azure pipeline is YAML.
+          go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 examples/pipelines/github-firmware-image.yml
+          yq eval . examples/pipelines/azure-firmware-image.yml >/dev/null

@@ -67,6 +67,65 @@ again. Log in as `root` with that password.
 volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
 guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
 
+## Firmware
+
+ogvm never contains firmware: you supply an Opengear bundle (`.raucb`), signed by
+Opengear, in one of three ways. Whichever you use, ogvm verifies the bundle (its pinned
+signer, its platform and, on CM8100, that it has the ogvm kernel for the firmware's kernel)
+when it creates a VM, the only time it needs it, and fails clearly if it can't use it. One
+bundle serves every model of its platform.
+
+1. **A bundle on disk** (the default). Put the bundle where the host can read it, fetched
+   from wherever you keep it (such as a storage account), bind-mount it into the container
+   and name it with `OGVM_FIRMWARE`, as in the [quick start](#quick-start-container).
+   Natively, `OGVM_FIRMWARE` names the file.
+2. **A local firmware image**: an ogvm image with the bundle in it.
+
+   ```sh
+   make firmware-image BUNDLE=/path/to/CM81xx-26.11.0-production-signed.raucb \
+     BASE=ghcr.io/philsphicas/ogvm:VERSION      # BASE defaults to ogvm:dev (make image)
+   ```
+
+   builds `ogvm-cm8100:26.11.0-ogvmVERSION` (and `ogvm-cm8100:26.11.0`), and pushes
+   nothing.
+3. **A firmware image built in a pipeline** and pushed to a private registry. Nothing from
+   this repository is needed: a firmware image is the ogvm image with the bundle at
+   `/usr/share/ogvm-firmware/firmware.raucb`, readable by all. With the bundle beside it,
+   this Dockerfile is the whole build, for plain `docker build`, `az acr build`, Azure
+   Pipelines' Docker task or `docker/build-push-action`:
+
+   ```dockerfile
+   FROM ghcr.io/philsphicas/ogvm:VERSION
+   COPY --chmod=0444 CM81xx-26.11.0-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
+   ```
+
+   Name it `ogvm-PLATFORM:FIRMWARE-ogvmVERSION`, as `make firmware-image` does, with the
+   platform (`om2200` or `cm8100`) and the firmware's version from the bundle's manifest
+   (`unsquashfs -cat BUNDLE manifest.raucm`). The examples in
+   [`examples/pipelines/`](examples/pipelines) fetch a bundle from Azure Storage, build the
+   image and push it to an Azure Container Registry, from GitHub Actions or Azure Pipelines.
+
+A VM created in a firmware image uses the image's bundle, so the first run needs only the
+model:
+
+```sh
+docker run -d --name og1 --hostname og1 -v og1-data:/data \
+  -e OGVM_MODEL=CM8148-10G ogvm-cm8100:26.11.0-ogvmVERSION
+```
+
+(an OM2200 also needs `--device /dev/kvm`). `OGVM_FIRMWARE`, if set, must name the same
+bundle. A firmware image holds proprietary firmware: never push it to a public registry.
+
+To use an image from a private Azure Container Registry in containerlab, which pulls with
+the Docker daemon's credentials, log in first:
+
+```sh
+az acr login --name REGISTRY          # or docker login REGISTRY.azurecr.io
+```
+
+and give the node `image: REGISTRY.azurecr.io/ogvm-cm8100:26.11.0-ogvmVERSION`, without
+`OGVM_FIRMWARE` or the bundle's bind.
+
 ## Commands
 
 A VM is a directory. Every command takes it as an optional argument, `DIR`, which
@@ -86,7 +145,7 @@ with a suggestion when one is a likely typo.
 | Variable | |
 |---|---|
 | `OGVM_MODEL` | The model, needed to prepare a VM, such as `OM2248-10G` or `CM8148-10G`; see [Models](#models). |
-| `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
+| `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM unless the image holds one (see [Firmware](#firmware)). Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
@@ -483,7 +542,8 @@ OGVM_MODEL=OM2248-10G OGVM_FIRMWARE=/path/to/bundle.raucb ../build/ogvm run
 container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a
 network namespace of its own; CI runs it with `sudo`.
 
-Tests that need firmware run only with a bundle you supply.
+Tests that need firmware run only with a bundle you supply, on your machine: they are not
+part of CI.
 [`test/e2e/network.sh`](test/e2e/network.sh) runs an OM2248-10G in containerlab with Linux
 peers and checks static addresses, ping, SSH and LLDP through its links, a link added after
 boot, a peer going down and up, and a link removed and added again:
@@ -515,6 +575,9 @@ checks that the VM boots again each time. Without both bundles it skips:
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/operations_manager-22.11.0-production-signed.raucb \
   OGVM_UPGRADE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/upgrade.sh [SCENARIO...]
 ```
+
+The tests bind-mount `OGVM_FIRMWARE`; with `IMAGE` set to a firmware image, it must be
+that image's bundle.
 
 ## Releases
 

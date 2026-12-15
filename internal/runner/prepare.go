@@ -48,8 +48,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 			return nil, err
 		}
 	}
-	if s.Firmware == "" {
-		return nil, fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
+	firmware, err := r.firmware()
+	if err != nil {
+		return nil, err
 	}
 	// The VM's CPUs and memory are fixed now.
 	cpus, mem, err := r.resources(m.Spec(), nil)
@@ -72,7 +73,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		return nil, err
 	}
-	r.logf("preparing %s: %s from %s", r.dir, m.Name, s.Firmware)
+	r.logf("preparing %s: %s from %s", r.dir, m.Name, firmware)
 	r.publish(func(st *vmdir.Status) { st.State = vmdir.StatePreparing })
 	start := time.Now()
 	work, err := vmdir.BeginStaging(r.dir)
@@ -81,9 +82,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	// Work on a private copy, so the bundle checked is the bundle used.
 	snapshot := filepath.Join(work, "bundle.raucb")
-	sum, err := fsutil.CopyRegular(s.Firmware, snapshot, bundle.MaxBytes, 0o400)
+	sum, err := fsutil.CopyRegular(firmware, snapshot, bundle.MaxBytes, 0o400)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", config.EnvFirmware, err)
+		return nil, fmt.Errorf("%s: %w", firmwareSource(firmware), err)
 	}
 	cert, err := bundle.Verify(snapshot, time.Now())
 	if err != nil {
@@ -243,4 +244,50 @@ func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd, relea
 		r.logf("the firmware's kernel is now %s: pinned the ogvm kernel %s for it", k.Release, sum)
 	}
 	return kernel, initrd, k.Release, nil
+}
+
+// BakedFirmware is where a firmware image holds its bundle (see the
+// README's Firmware section).
+const BakedFirmware = "/usr/share/ogvm-firmware/firmware.raucb"
+
+// bakedFirmware is BakedFirmware; tests replace it.
+var bakedFirmware = BakedFirmware
+
+// firmware returns the bundle to prepare a VM from: OGVM_FIRMWARE, else the
+// image's own. In a firmware image, OGVM_FIRMWARE may only name the same
+// bundle.
+func (r *runner) firmware() (string, error) {
+	set := r.settings.Firmware
+	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
+		if set == "" {
+			return "", fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
+		}
+		return set, nil
+	} else if err != nil {
+		return "", err
+	}
+	if set == "" {
+		return bakedFirmware, nil
+	}
+	baked, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", firmwareSource(bakedFirmware), err)
+	}
+	other, _, err := fsutil.HashRegular(set, bundle.MaxBytes)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", config.EnvFirmware, err)
+	}
+	if other != baked {
+		return "", fmt.Errorf("%s names another bundle than this image's own (%s): unset it, or use an image without firmware", config.EnvFirmware, bakedFirmware)
+	}
+	// The image's own, which cannot change, is the one used.
+	return bakedFirmware, nil
+}
+
+// firmwareSource names where the bundle at path came from, for errors.
+func firmwareSource(path string) string {
+	if path == bakedFirmware {
+		return "the image's firmware bundle"
+	}
+	return config.EnvFirmware
 }
