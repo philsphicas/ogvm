@@ -1,0 +1,141 @@
+// Package zimage reads the CM8100 firmware's kernel, an ARM zImage: the
+// kernel's release and the initramfs linked into it. The ogvm kernel for
+// that release boots the firmware's own initramfs, which runs the
+// firmware's early boot, root file system check included, unchanged.
+package zimage
+
+import (
+	"bytes"
+	"compress/gzip"
+	"errors"
+	"io"
+	"regexp"
+	"strconv"
+)
+
+// Kernel is what a firmware kernel holds.
+type Kernel struct {
+	// Release is the kernel's release, such as 6.18.33-og.
+	Release string
+	// Initramfs is the uncompressed newc cpio archive linked into it.
+	Initramfs []byte
+}
+
+// Bounds on what a zImage holds.
+const (
+	maxImage     = 256 << 20
+	maxInitramfs = 128 << 20
+)
+
+var (
+	gzipMagic = []byte{0x1f, 0x8b, 0x08}
+	banner    = regexp.MustCompile(`Linux version ([0-9]+\.[0-9]+\.[0-9]+-og) \(`)
+)
+
+// Parse reads a firmware zImage.
+func Parse(zimage []byte) (Kernel, error) {
+	image, err := decompress(zimage)
+	if err != nil {
+		return Kernel{}, err
+	}
+	match := banner.FindSubmatch(image)
+	if match == nil {
+		return Kernel{}, errors.New("the firmware kernel has no release banner")
+	}
+	initramfs, err := extractInitramfs(image)
+	if err != nil {
+		return Kernel{}, err
+	}
+	return Kernel{Release: string(match[1]), Initramfs: initramfs}, nil
+}
+
+// decompress returns the kernel image inside a zImage, which embeds it as
+// one gzip stream after the decompressor. The decompressor may hold bytes
+// that look like a gzip header: the image is the stream that holds the
+// kernel's banner.
+func decompress(zimage []byte) ([]byte, error) {
+	for offset := 0; ; offset++ {
+		i := bytes.Index(zimage[offset:], gzipMagic)
+		if i < 0 {
+			return nil, errors.New("the firmware kernel holds no compressed kernel image")
+		}
+		offset += i
+		reader, err := gzip.NewReader(bytes.NewReader(zimage[offset:]))
+		if err != nil {
+			continue
+		}
+		reader.Multistream(false)
+		image, err := io.ReadAll(io.LimitReader(reader, maxImage+1))
+		if len(image) > maxImage {
+			return nil, errors.New("the firmware kernel's image is too large")
+		}
+		// The decompressor's own data may follow the stream.
+		if (err == nil || errors.Is(err, io.ErrUnexpectedEOF)) && banner.Match(image) {
+			return image, nil
+		}
+	}
+}
+
+// newcArchive walks a newc ("070701") cpio archive at offset in image and
+// returns its end and whether it has a regular file init at its top. ok is
+// false for anything but a complete archive ending in TRAILER!!!.
+func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
+	// newc pads headers and data to four bytes from the archive's start.
+	align := func(n int) int { return offset + ((n - offset + 3) &^ 3) }
+	for pos := offset; ; {
+		if pos+110 > len(image) || string(image[pos:pos+6]) != "070701" {
+			return 0, false, false
+		}
+		field := func(i int) (int, bool) {
+			v, err := strconv.ParseUint(string(image[pos+6+8*i:pos+14+8*i]), 16, 32)
+			return int(v), err == nil
+		}
+		mode, ok1 := field(1)
+		size, ok2 := field(6)
+		nameSize, ok3 := field(11)
+		if !ok1 || !ok2 || !ok3 || nameSize < 1 || nameSize > len(image)-pos-110 {
+			return 0, false, false
+		}
+		name := string(image[pos+110 : pos+110+nameSize-1])
+		pos = align(pos + 110 + nameSize)
+		if size > len(image)-pos {
+			return 0, false, false
+		}
+		pos = align(pos + size)
+		if pos > len(image) || pos-offset > maxInitramfs {
+			return 0, false, false
+		}
+		if name == "TRAILER!!!" {
+			return pos, hasInit, true
+		}
+		if name == "init" && mode&0o170000 == 0o100000 {
+			hasInit = true
+		}
+	}
+}
+
+// extractInitramfs returns the one complete newc archive in image with an
+// init: the initramfs the kernel was built with.
+func extractInitramfs(image []byte) ([]byte, error) {
+	var found []byte
+	for offset := 0; ; offset++ {
+		i := bytes.Index(image[offset:], []byte("070701"))
+		if i < 0 {
+			break
+		}
+		offset += i
+		end, hasInit, ok := newcArchive(image, offset)
+		if !ok || !hasInit {
+			continue
+		}
+		if found != nil {
+			return nil, errors.New("the firmware kernel holds more than one initramfs")
+		}
+		found = image[offset:end]
+		offset = end - 1
+	}
+	if found == nil {
+		return nil, errors.New("the firmware kernel holds no initramfs with an init")
+	}
+	return found, nil
+}

@@ -1,0 +1,95 @@
+package zimage
+
+import (
+	"bytes"
+	"compress/gzip"
+	"fmt"
+	"os"
+	"testing"
+)
+
+func newcEntry(name string, mode int, data []byte) []byte {
+	var b bytes.Buffer
+	fmt.Fprintf(&b, "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
+		1, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name)+1, 0)
+	b.WriteString(name + "\x00")
+	for b.Len()%4 != 0 {
+		b.WriteByte(0)
+	}
+	b.Write(data)
+	for b.Len()%4 != 0 {
+		b.WriteByte(0)
+	}
+	return b.Bytes()
+}
+
+func archive(files ...string) []byte {
+	var a []byte
+	for _, name := range files {
+		a = append(a, newcEntry(name, 0o100755, []byte("#!/bin/sh\n"))...)
+	}
+	return append(a, newcEntry("TRAILER!!!", 0, nil)...)
+}
+
+// zImage returns a fake firmware kernel: a decompressor with a false gzip
+// header, then the compressed image with a decoy archive header, the
+// banner and the archives.
+func zImage(t *testing.T, archives ...[]byte) []byte {
+	t.Helper()
+	image := []byte("\x00decoy 070701 Linux version 6.18.33-og (oe@host) #1\x00")
+	for _, a := range archives {
+		image = append(append(image, a...), "padding"...)
+	}
+	var compressed bytes.Buffer
+	w := gzip.NewWriter(&compressed)
+	if _, err := w.Write(image); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return append(append([]byte("stub\x1f\x8b\x08garbage"), compressed.Bytes()...), "trailing data"...)
+}
+
+func TestParse(t *testing.T) {
+	initramfs := archive("bin", "init", "rootfs.sum")
+	k, err := Parse(zImage(t, archive("not-init"), initramfs))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k.Release != "6.18.33-og" || !bytes.Equal(k.Initramfs, initramfs) {
+		t.Fatalf("release %q, initramfs %d bytes", k.Release, len(k.Initramfs))
+	}
+	for name, z := range map[string][]byte{
+		"two initramfs":  zImage(t, initramfs, initramfs),
+		"truncated":      zImage(t, initramfs[:len(initramfs)-8]),
+		"no initramfs":   zImage(t),
+		"not compressed": []byte("Linux version 6.18.33-og (x"),
+	} {
+		if _, err := Parse(z); err == nil {
+			t.Errorf("%s: parsed", name)
+		}
+	}
+	dir := zImage(t, append(newcEntry("init", 0o40755, nil), newcEntry("TRAILER!!!", 0, nil)...))
+	if _, err := Parse(dir); err == nil {
+		t.Error("an init that is a directory was accepted")
+	}
+}
+
+// TestFirmware reads a real firmware kernel, kernel.img from a CM81xx
+// bundle, named by OGVM_TEST_ZIMAGE.
+func TestFirmware(t *testing.T) {
+	path := os.Getenv("OGVM_TEST_ZIMAGE")
+	if path == "" {
+		t.Skip("OGVM_TEST_ZIMAGE is not set")
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("release %s, initramfs %d bytes", k.Release, len(k.Initramfs))
+}
