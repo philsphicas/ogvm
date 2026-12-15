@@ -8,6 +8,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -24,6 +25,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -328,6 +330,104 @@ func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
 	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}
 	if err := r.planProvisioning(m); err != nil || m.vm.Provisioning.OptedOut || m.plan.RootPassword != "Opengear1" {
 		t.Fatalf("%v, %+v, %+v", err, m.vm.Provisioning, m.plan)
+	}
+}
+
+func TestStartupConfigIsCheckedBeforeBoot(t *testing.T) {
+	startup := "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\nogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
+	om, err := model.Lookup("OM2248-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineFor := func(p vmdir.Provisioning) *machine {
+		return &machine{model: om, vm: &vmdir.VM{Schema: vmdir.Schema, Firmware: vmdir.Firmware{Version: "25.11.9"}, Provisioning: p}}
+	}
+	r, _ := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	m := machineFor(vmdir.Provisioning{})
+	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != startup {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	// The startup config prepare checked is the one applied, even if the
+	// file has changed since.
+	r.prepared = []byte(startup + "# checked\n")
+	m = machineFor(vmdir.Provisioning{})
+	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != string(r.prepared) {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	r.prepared = nil
+	// A vm.json of an earlier schema is saved in this one first.
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Platform = vmdir.AddressesSchema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+	vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
+	if err := r.planProvisioning(&machine{model: om, vm: vm}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := vmdir.Load(r.dir); err != nil || saved.Schema != vmdir.Schema {
+		t.Fatalf("saved %+v, %v", saved, err)
+	}
+	// One for another model, or missing, stops the run before the guest
+	// boots.
+	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: strings.Replace(startup, "OM2248-10G", "OM2216", 1)})
+	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), "SKU") {
+		t.Fatalf("another model: %v", err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: filepath.Join(t.TempDir(), "missing.cfg")})
+	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), config.EnvStartupConfig) {
+		t.Fatalf("missing: %v", err)
+	}
+	// Once applied, it is not read again.
+	sum := strings.Repeat("0", 64)
+	m = machineFor(vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", StartupConfig: sum, StartupConfigApplied: true})
+	if err := r.planProvisioning(m); err != nil || m.plan.StartupConfig != nil {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	// Applied, with the logout still to confirm, a changed one is noted.
+	r, log := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.planProvisioning(m); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning already applied the startup config sha256 "+sum) {
+		t.Fatalf("%v, log %q", err, log.String())
+	}
+	// With the opt-out, it is ignored, with a note.
+	r, log = testRunner(t, map[string]string{config.EnvRootPassword: "", config.EnvStartupConfig: startup})
+	m = &machine{vm: testVM()}
+	m.vm.Provisioning = vmdir.Provisioning{}
+	_ = r.planProvisioning(m)
+	if !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: provisioning is opted out") {
+		t.Fatalf("log %q", log.String())
+	}
+}
+
+func TestStartupConfigIgnoredOnceProvisioned(t *testing.T) {
+	startup := "ogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
+	sum := sha256.Sum256([]byte(startup))
+	vm := testVM()
+	vm.Provisioning.StartupConfig, vm.Provisioning.StartupConfigApplied = hex.EncodeToString(sum[:]), true
+	r, log := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.checkIdentity(vm); err != nil || log.Len() != 0 {
+		t.Fatalf("the startup config applied: %v, log %q", err, log.String())
+	}
+	r, log = testRunner(t, map[string]string{config.EnvStartupConfig: startup + "# changed\n"})
+	if err := r.checkIdentity(vm); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done and applied the startup config sha256 "+vm.Provisioning.StartupConfig) {
+		t.Fatalf("another: %v, log %q", err, log.String())
+	}
+	r, log = testRunner(t, map[string]string{config.EnvStartupConfig: startup})
+	if err := r.checkIdentity(testVM()); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done\n") {
+		t.Fatalf("none applied: %v, log %q", err, log.String())
+	}
+}
+
+func TestRefusedStartupConfigWithAShellOpenKeepsTheConsole(t *testing.T) {
+	// The startup config was refused, then the logout was not confirmed:
+	// the console is held until the guest is gone, not released (which a
+	// nil session would make panic).
+	r, log := testRunner(t, map[string]string{})
+	m := &machine{vm: testVM()}
+	err := &provision.ShellOpenError{Err: &provision.ConfigRefusedError{Reason: "no"}}
+	r.finishProvisioning(provisioning{err: err}, m)
+	if !strings.Contains(log.String(), "the console stays closed to clients") {
+		t.Fatalf("log %q", log.String())
 	}
 }
 
@@ -722,5 +822,62 @@ func TestFirmware(t *testing.T) {
 	bakedFirmware = dir
 	if _, err := r.firmware(); err == nil || !strings.HasPrefix(err.Error(), "the image's firmware bundle: ") {
 		t.Fatalf("unreadable image bundle: %v", err)
+	}
+}
+
+func TestUnsealFailure(t *testing.T) {
+	for wrote, want := range map[diskWrites]bool{diskUnknown: true, diskUnwritten: true, diskWritten: false} {
+		if got := unsealFailure(wrote); got != want {
+			t.Errorf("%v: got %v", wrote, got)
+		}
+	}
+}
+
+func TestStampDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "disk.qcow2")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := stampDisk(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := stampDisk(path); err != nil || again.changedFrom(before) {
+		t.Fatalf("an untouched image changed: %v", err)
+	}
+	// An overwrite in place, which leaves the size as it was.
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if _, err := f.WriteAt([]byte("x"), 100); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if after, err := stampDisk(path); err != nil || !after.changedFrom(before) {
+		t.Fatalf("a write went unseen: %v", err)
+	}
+	if _, err := stampDisk(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("stamped a missing image")
+	}
+}
+
+func TestQuietRestartError(t *testing.T) {
+	for wrote, want := range map[diskWrites]string{
+		diskUnwritten: "or writing to its disk;",
+		diskUnknown:   "could not tell whether it wrote",
+	} {
+		err := quietRestartError("platypus_0", "/data/logs", wrote, false)
+		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
+			t.Errorf("%v: %v", wrote, err)
+		}
+	}
+}
+
+func TestQuietRestartErrorAfterARetry(t *testing.T) {
+	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true)
+	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
+		t.Fatal(err)
 	}
 }

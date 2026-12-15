@@ -60,8 +60,9 @@ instead. See [CM8100](#cm8100) for boot times and CPU requirements.
 On its first start the container verifies the bundle, builds the VM's disk in `/data`
 and boots it. First-boot provisioning then logs in on the console, does the firmware's
 forced password change to `OGVM_ROOT_PASSWORD` (default `Opengear1`), gives ports any
-static addresses (`OGVM_NETn_ADDR`), sets the hostname to the node name and logs out
-again. Log in as `root` with that password.
+static addresses (`OGVM_NETn_ADDR`), sets the hostname to the node name, applies any
+startup config (`OGVM_STARTUP_CONFIG`) and logs out again. Log in as `root` with that
+password, unless the startup config changes it.
 
 `/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
 volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
@@ -150,6 +151,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
+| `OGVM_STARTUP_CONFIG` | A startup config, in the format of `ogcli export`, that first boot applies last: the path of a file, or, if the value has a line break, the config itself; see [Startup config](#startup-config). |
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
@@ -158,8 +160,8 @@ with a suggestion when one is a likely typo.
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
-`OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY` and `OGVM_HOSTNAME` values are ignored, with a note;
-the guest owns its configuration.
+`OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY`, `OGVM_HOSTNAME` and `OGVM_STARTUP_CONFIG` values are
+ignored, with a note; the guest owns its configuration.
 
 `OGVM_CPUS` and `OGVM_MEMORY` apply only when the VM is created; `vm.json` records the
 values. The firmware seals its disk keys to the TPM against measurements that include
@@ -168,7 +170,7 @@ them unset (or set them to the recorded values); a different value is an error. 
 directory from an earlier ogvm records its values on its next run: those set then, else
 those its last run launched it with; if neither is known, it asks for them. An earlier
 ogvm refuses a VM directory whose `vm.json` records them; likewise, an ogvm that predates
-static addresses refuses one whose `vm.json` this version has written.
+static addresses, or startup configs, refuses one whose `vm.json` this version has written.
 
 ## Network ports
 
@@ -181,8 +183,13 @@ link has no carrier. Port numbers are checked against the model.
 | OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
 | CM8116-10G, CM8132-10G, CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
-Linked ports get carrier only once first-boot provisioning is done, so the factory static
-address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
+Linked ports get carrier as the guest starts. The one exception: when `OGVM_NETn_ADDR`
+replaces the factory static address (192.168.0.1/24 on `net3`, or `net1` on models without
+`net3`), that port gets carrier only once first-boot provisioning is done, so the factory
+address never appears on its link. The firmware accepts configuration on a port without
+carrier and applies its addresses once carrier comes up. A port with carrier during
+provisioning may drop its connection for a few seconds as the firmware reloads its
+network configuration after the address and hostname steps.
 
 ### Static addresses
 
@@ -207,9 +214,9 @@ provisioning, after the password change and before the hostname:
         OGVM_NET3_GATEWAY: 10.0.1.1
 ```
 
-Without `OGVM_NETn_ADDR`, the factory configuration is left as it is. Since links get
-carrier only after provisioning, the factory's 192.168.0.1 appears on a link only if no
-address replaces it.
+Without `OGVM_NETn_ADDR`, the factory configuration is left as it is: without one on the
+factory-static port, that port gets carrier as the guest starts, and 192.168.0.1 appears
+on its link.
 
 ### Links in the container
 
@@ -290,6 +297,102 @@ port's `nat` subnet sends that port's replies out of the wrong port.
 
 **LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
 enabled=true` turns it on). LLDP frames pass the container's links both ways.
+
+## Startup config
+
+`OGVM_STARTUP_CONFIG` configures the Opengear on its first boot with its own format, as
+containerlab's `startup-config` does for other kinds: a script of `ogcli` commands such
+as `ogcli export` writes. First boot applies it with `ogcli import`, in the same root
+shell, after the root password, static addresses and hostname, so that it wins.
+
+Its value is the path of a file, bind-mounted into the container, or, if it has a line
+break, the config itself, as a YAML block gives:
+
+```yaml
+      env:
+        OGVM_STARTUP_CONFIG: /startup-config.cfg
+      binds:
+        - startup-config.cfg:/startup-config.cfg:ro
+```
+
+```yaml
+      env:
+        OGVM_STARTUP_CONFIG: |
+          ogcli update services/lldp <<'END'
+            enabled=true
+          END
+```
+
+[`examples/containerlab/startup-config.cfg`](examples/containerlab/startup-config.cfg)
+changes root's password, adds a user, gives `net1` a static address and turns LLDP on;
+[`startup-config.clab.yml`](examples/containerlab/startup-config.clab.yml) is a lab that
+uses it.
+
+**The format** is what the firmware's `ogcli import` reads:
+
+- Each command is `ogcli OPERATION ENTITY <<'END'`, its fields one per line, then `END`;
+  `ogcli import` refuses one that gives its fields as arguments. `ogcli export` writes
+  `merge` for lists, such as `users` and `conns`, and `replace` for single items, such as
+  `services/lldp`; `update`, which sets only the fields given, and `create` work too.
+  `ogcli help ENTITY` on the Opengear lists an entity's fields.
+- A `merge` replaces the records with the same identifier (the user name for `users`,
+  the name for `conns`) and adds the others; every field of a record must be given.
+  The firmware names the connections it adds itself (`conn-9`), so a name only matches
+  an existing connection, such as the factory's `default-conn-1` on the factory-static
+  port; importing a `merge conns` that adds one twice is refused as a duplicate. Records
+  not in the startup config are left as they are, so the addresses that `OGVM_NETn_ADDR`
+  gave stay unless the startup config changes those connections.
+- A header of `VERSION="..."` and `SKU="..."` lines, which `ogcli export` writes first,
+  makes `ogcli import` refuse the config unless they name the firmware's version and the
+  model. ogvm checks them as it creates the VM, before building its disk (and the SKU
+  on later runs too, while provisioning is pending). Without them, `ogcli import` does
+  not check the model and version.
+- Lines starting with `#`, blank lines and CRLF line endings are fine.
+- In a command with `--secrets=obfuscate`, as `ogcli export` writes them, secrets must
+  be obfuscated, as an export has them; without it, they may be given in clear. Users'
+  passwords are given as `hashed_password`, a SHA-512 crypt hash
+  (`openssl passwd -6`).
+- At most 1 MiB. It is copied to the guest through the console, at about 2 KB a second
+  on an OM2248-10G: its whole export, about 75 KB, is copied and applied in about a
+  minute.
+
+Obfuscated secrets move between units: an OM2248-10G's export, with SNMP passwords and
+communities and its HTTPS certificate's key obfuscated, applied as another VM's startup
+config, gave that VM the same secrets in clear (`ogcli --secrets=cleartext get
+services/snmpd`) and the same certificate. A whole export also carries the unit's
+hostname (`system/admin_info`), which then replaces `OGVM_HOSTNAME`, and its root
+password.
+
+**The root password.** First boot still sets `OGVM_ROOT_PASSWORD` first: the firmware
+makes root change its password before anything else. A startup config may then set
+root's password, as a real unit's export does (`merge users` with root's hash). ogvm
+stays logged in throughout and confirms the logout as usual.
+
+**Errors.** If `ogcli import` refuses the config, the firmware rolls it back; ogvm logs
+what `ogcli` said, logs out and leaves provisioning pending, and the console is released.
+Fix it, then start ogvm again, which reads it as it starts: restart the container if
+`OGVM_STARTUP_CONFIG` names a file; if the config is the variable's value, recreate the
+container with the same `/data` (`containerlab deploy` does, for a changed `env`). The first
+boot then applies it. `ogcli import` failing in any other way counts as an interrupted import.
+
+**Interruptions.** The firmware commits an import in several steps, and its services
+take some of them up only later, so a container stopped during an import can leave part
+of the config applied, perhaps not yet in effect. So before the import, ogvm saves the
+guest's configuration with `ogcli export`, to `/etc/ogvm-before-startup-config` in the
+guest, and records that the import started. After an interrupted import, the next boot
+restores that configuration with `ogcli restore`, which undoes whatever part was applied,
+then imports the startup config `OGVM_STARTUP_CONFIG` gives then, if any (normally the
+same one), and removes the saved configuration. ogvm
+cannot do that if root's password no longer works (the interrupted import presumably
+changed it), and does not if the restore fails, or the configuration was not saved:
+provisioning then ends, and ogvm warns that the guest may hold part of the startup config,
+as `ogvm show` reports. Recreate the VM to apply it whole, or, as root, restore the saved
+configuration, if there is one, with `ogcli restore /etc/ogvm-before-startup-config`.
+
+**Once applied** it is not applied again: the guest owns its configuration, and a changed
+`OGVM_STARTUP_CONFIG` is ignored, with a note. `ogvm show` reports the SHA256 of the
+startup config applied. The opt-out (`OGVM_ROOT_PASSWORD=`) skips it with the rest of
+provisioning.
 
 ## The VM directory
 
@@ -403,6 +506,12 @@ loader does, boots the first slot in the boot order that can boot, after checkin
 signed kernel and command line against the pinned signer. The firmware marks the new
 slot booted once it is up. If the slot's first boot ends before that, the next boot
 falls back to the other slot, as on hardware.
+
+A new VM is the exception: until one of its slots has booted, a guest reboot before the
+firmware marks its slot booted (such as the firmware restarting a slow first boot after a
+timeout) is no sign against the firmware, whose signature ogvm checked when it prepared
+the VM. That slot keeps its trial, and the next boot tries it again, unless the firmware
+marked the slot bad or changed the boot order.
 
 `ogvm show` reports which slot and firmware the last boot used, and the other slot:
 
@@ -567,6 +676,19 @@ identity:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
+```
+
+[`test/e2e/startup-config.sh`](test/e2e/startup-config.sh) applies
+[`examples/containerlab/startup-config.cfg`](examples/containerlab/startup-config.cfg) to an
+OM2248-10G (or, given a CM81xx bundle, a CM8148-10G) in containerlab. It kills the container
+just as the import starts and checks that the next boot restores the configuration from
+before it and applies it again, once; reads back the root password, the added user, the static address and LLDP over SSH;
+checks that a restarted container, and one recreated with a changed startup config, do not
+apply it again; and checks that a startup config the firmware refuses is reported, and
+applied once fixed:
+
+```sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/startup-config.sh
 ```
 
 [`test/e2e/upgrade.sh`](test/e2e/upgrade.sh) creates an OM2248-10G from an older bundle

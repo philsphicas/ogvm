@@ -405,3 +405,56 @@ func TestViewChanges(t *testing.T) {
 		t.Fatalf("run-0 holds the wrong data: %v", err)
 	}
 }
+
+func TestSelectionBooted(t *testing.T) {
+	for name, c := range map[string]struct {
+		edit func(map[string]string)
+		want bool
+	}{
+		"a new VM":                 {func(map[string]string) {}, false},
+		"a slot that booted":       {func(env map[string]string) { env["platypus_1_BOOTED"] = "1" }, true},
+		"a slot that failed":       {func(env map[string]string) { env["platypus_0_TRY"] = "1" }, false},
+		"a booted slot marked bad": {func(env map[string]string) { env["platypus_0_BOOTED"], env["platypus_0_OK"] = "1", "0" }, true},
+	} {
+		env := initialEnvironment()
+		c.edit(env)
+		block, err := encodeEnvironment(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := (&Selection{previous: block}).Booted(); got != c.want {
+			t.Errorf("%s: got %v", name, got)
+		}
+	}
+}
+
+func TestUnwindAgain(t *testing.T) {
+	attempted := maps.Clone(initialEnvironment())
+	attempted["platypus_0_TRY"] = "1"
+	for name, c := range map[string]struct {
+		changes []string
+		want    bool
+	}{
+		"a new VM's first boot":      {nil, true},
+		"the firmware marked it bad": {[]string{"platypus_0_OK", "0"}, false},
+		"the firmware changed ORDER": {[]string{"ORDER", "platypus_1 platypus_0"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := maps.Clone(attempted)
+			for i := 0; i < len(c.changes); i += 2 {
+				env[c.changes[i]] = c.changes[i+1]
+			}
+			dir := t.TempDir()
+			diskPath, tools := bootDisk(t, dir, env)
+			previous, err := encodeEnvironment(initialEnvironment())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &Selection{Slot: "platypus_0", previous: previous}
+			got, err := s.Unwind(context.Background(), diskPath, dir, tools)
+			if err != nil || got != Undone || s.Again() != c.want {
+				t.Fatalf("Unwind = %v, %v; Again = %v, want %v", got, err, s.Again(), c.want)
+			}
+		})
+	}
+}

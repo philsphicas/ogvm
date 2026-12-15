@@ -5,7 +5,7 @@
 #   OGVM_FIRMWARE=/path/to/OM22xx-....raucb test/e2e/network.sh
 #
 # It checks static addressing (net1, and net3 with a gateway, replacing the
-# factory 192.168.0.1), ping and LLDP both ways through the links, a link
+# factory 192.168.0.1, whose carrier waits for it), ping and LLDP both ways through the links, a link
 # added after boot, a peer going down and up, and a link removed and added
 # again. It needs Docker, containerlab, sudo (for containerlab), /dev/kvm
 # and the image IMAGE (default ogvm:dev, from make image). The lab is LAB
@@ -108,17 +108,37 @@ mkdir -p "$work/clab-$LAB/og1/data"
 log "deploying $LAB in $work"
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 
+# Only net3's carrier waits for provisioning, which replaces its factory
+# address; net1 has carrier as the guest starts. Its ports and "This run"
+# come from one status snapshot: the first with net1's carrier and this
+# run's provisioning under way, or done, settles it.
+snapshot() {
+	node og1 ogvm show >"$work/show" && {
+		grep -q "^This run  *provisioning" "$work/show" && grep -q "^net1 .*, carrier$" "$work/show" ||
+			grep -q "^This run  *provisioning complete" "$work/show"
+	}
+}
+wait_for 300 "net1's carrier" snapshot
+grep -q "^This run  *provisioning in progress" "$work/show" || fail "net1 had no carrier before provisioning was done"
+grep -q "^net3 .*, no carrier$" "$work/show" || fail "net3 had carrier before provisioning was done"
 wait_for 1200 "first-boot provisioning" \
 	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
 logged "net1: linked to the container's net1 (MTU 9500)" || fail "net1 was not linked"
-logged "net3: linked to the container's net3 (MTU 9500)" || fail "net3 was not linked"
+logged "net1: linked to the container's net1 (MTU 9500); carrier once" && fail "net1's carrier was held"
+docker logs "clab-$LAB-og1" 2>&1 |
+	grep -qE "net3: linked to the container's net3 \(MTU 9500\)(; its peer is down)?; carrier once first-boot provisioning is done" ||
+	fail "net3 was not linked, held"
 
 wait_for 120 "ping to net3's static address" node peer3 ping -c1 -W2 10.0.1.2
 wait_for 60 "ping to net1's static address" node peer1 ping -c1 -W2 10.1.1.2
 wait_for 60 "SSH to net3" guest peer3 10.0.1.2 true
-guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "inet 10.0.1.2/30" || fail "net3 lacks 10.0.1.2/30"
-if guest_has peer3 10.0.1.2 "ip -4 addr show dev net3" "192.168.0.1"; then fail "net3 still has 192.168.0.1"; fi
-guest_has peer3 10.0.1.2 "ip -4 route show default" "via 10.0.1.1 dev net3" || fail "no default route via 10.0.1.1"
+# The firmware settles net3 for a minute or so after its carrier comes up:
+# it installs the gateway's route, and SSH may briefly stop answering.
+wait_for 120 "the default route via 10.0.1.1" guest_has peer3 10.0.1.2 "ip -4 route show default" "via 10.0.1.1 dev net3"
+net3_addresses() { guest peer3 10.0.1.2 "ip -4 addr show dev net3" >"$work/net3"; }
+wait_for 60 "net3's addresses" net3_addresses
+grep -q "inet 10.0.1.2/30" "$work/net3" || fail "net3 lacks 10.0.1.2/30"
+if grep -q "192.168.0.1" "$work/net3"; then fail "net3 still has 192.168.0.1"; fi
 
 log "LLDP both ways"
 node peer1 lldpd -I eth1,eth2

@@ -102,9 +102,10 @@ var specs = map[Platform]Spec{
 		// non-executable path: an empty sysctl on the kernel command line
 		// leaves /sbin/modprobe in place.
 		//
-		// Under emulation even device discovery (including the TPM) can
-		// take more than 90 seconds. Give devices the same ten minutes
-		// as services. CPU vulnerability mitigations and mmap
+		// Emulation is slow: units get ten minutes to start, and
+		// devices ten minutes to appear, not 90 seconds (on a busy host,
+		// udev can still be naming the serial ports minutes after systemd
+		// starts waiting for the TPM). CPU vulnerability mitigations and mmap
 		// randomization, which only guard the guest against itself, cost
 		// emulated boots about 40% of their time. Kernel messages carry
 		// their time, as on OM2200, so that ogvm tells them apart from the

@@ -1,15 +1,21 @@
 package provision
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -60,6 +66,118 @@ type fakeGuest struct {
 	// ignoredFields are fields that ogcli update and create leave as
 	// they are.
 	ignoredFields []string
+	// tmp and etc stand in for the guest's /tmp and /etc, for the startup
+	// config's copy and the configuration saved before it.
+	tmp, etc string
+	// imported are the startup configs ogcli import applied: the guest's
+	// configuration, which ogcli export saves as their count.
+	imported [][]byte
+	// importRefuses: ogcli import refuses the config and rolls back.
+	importRefuses bool
+	// importHangs: ogcli import never returns, as a guest that stopped;
+	// with importApplies, after applying the config.
+	importHangs, importApplies bool
+	// importSetsPassword: ogcli import changes root's password to it.
+	importSetsPassword string
+	// restoreFails: ogcli restore fails; restoreHangs: it never returns.
+	restoreFails, restoreHangs bool
+	// importKilled: ogcli import dies, after applying the config, without
+	// refusing it.
+	importKilled bool
+	// corruptUpload: the base64 copy loses a character; chunkFails: writing
+	// it fails, as on a full /tmp; dirFails: making the directory for it
+	// fails.
+	corruptUpload, chunkFails, dirFails bool
+	// outputFails: ogcli restore cannot run, for want of a file for its
+	// output.
+	outputFails bool
+}
+
+// startupConfigCommand answers the commands that copy, import and undo
+// the startup config: those that copy and remove files run in bash, on
+// g.tmp and g.etc.
+func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) {
+	dir := filepath.Join(g.tmp, filepath.Base(guestDir))
+	config := filepath.Join(dir, filepath.Base(guestStartupConfig))
+	snapshot := filepath.Join(g.etc, filepath.Base(guestSnapshot))
+	switch {
+	case !strings.Contains(command, guestDir) && !strings.Contains(command, guestSnapshot):
+		return "", "", false
+	case g.tmp == "":
+		// A guest that knows nothing of startup configs has none to remove.
+		return "", "0", true
+	case command == bounded("ogcli --no-color import "+guestStartupConfig):
+		if g.importRefuses {
+			return "VERSION check passed\r\nSKU check passed\r\nrunning import\r\nimport failed with the following error(s):\r\n" +
+				"Error(s) detected during MERGE operation on users\r\n* Error: Field 'password' cannot be deobfuscated\r\n" +
+				"rolling back config\r\nrollback successful\r\n", "1", true
+		}
+		data, err := os.ReadFile(config)
+		if err != nil {
+			return "Error: " + err.Error() + "\r\n", "1", true
+		}
+		if g.importHangs && !g.importApplies {
+			return "", "", true
+		}
+		g.imported = append(g.imported, data)
+		if g.importSetsPassword != "" {
+			g.password = g.importSetsPassword
+		}
+		if g.importHangs {
+			return "", "", true
+		}
+		if g.importKilled {
+			return "running import\r\nKilled\r\n", "137", true
+		}
+		return "running import\r\nimport successful\r\n", "0", true
+	case strings.Contains(command, "ogcli --no-color export "+guestSnapshot+".new"):
+		if err := os.WriteFile(snapshot, []byte(strconv.Itoa(len(g.imported))), 0o600); err != nil {
+			return err.Error(), "1", true
+		}
+		return "", "0", true
+	case strings.Contains(command, bounded("ogcli --no-color restore "+guestSnapshot)):
+		data, err := os.ReadFile(snapshot)
+		if err != nil {
+			return "the configuration from before it was not saved\r\n", "1", true
+		}
+		if g.outputFails {
+			return "bash: " + guestOutput + ": No space left on device\r\n", notRun, true
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err.Error(), "1", true
+		}
+		if g.restoreHangs {
+			return "", "", true
+		}
+		if g.restoreFails {
+			return "running restore\r\nrestore failed with the following error(s):\r\n* Error: no\r\n", "1", true
+		}
+		n, _ := strconv.Atoi(string(data))
+		g.imported = g.imported[:n]
+		return "SKU check passed\r\nrunning restore\r\nrestore successful\r\n", "0", true
+	case g.dirFails && strings.HasPrefix(command, freshGuestDir):
+		return "mkdir: cannot create directory: No space left on device\r\n", "1", true
+	default:
+		command = strings.ReplaceAll(strings.ReplaceAll(command, guestDir, dir), guestSnapshot, snapshot)
+		if g.chunkFails && strings.HasPrefix(command, "printf") {
+			return "bash: write error: No space left on device\r\n", "1", true
+		}
+		if g.corruptUpload && strings.HasPrefix(command, "printf") {
+			// Another base64 character in place of the first.
+			i := strings.Index(command, "' ") + 2
+			c := byte('A')
+			if command[i] == 'A' {
+				c = 'B'
+			}
+			command = command[:i] + string(c) + command[i+1:]
+		}
+		out, err := exec.Command("bash", "-c", command).CombinedOutput()
+		rc := "0"
+		if err != nil {
+			rc = "1"
+		}
+		return strings.ReplaceAll(string(out), "\n", "\r\n"), rc, true
+	}
 }
 
 // factoryConns are the factory's network connections on an OM2248-10G.
@@ -331,6 +449,15 @@ func (g *fakeGuest) handle(line string) {
 			g.emit(out + "\r\n" + m[2] + "_" + code + "_END\r\nroot@" + g.hostname + ":~# ")
 			return
 		}
+		if out, code, ok := g.startupConfigCommand(m[1]); ok {
+			if code == "" {
+				// It never returns: the shell takes no more input.
+				g.state = "hung"
+				return
+			}
+			g.emit(out + "\r\n" + m[2] + "_" + code + "_END\r\nroot@" + g.hostname + ":~# ")
+			return
+		}
 		switch {
 		case strings.HasPrefix(m[1], `ogcli update system/hostname hostname=\"`):
 			if g.hostnameFails {
@@ -354,7 +481,7 @@ func (g *fakeGuest) handle(line string) {
 	}
 }
 
-var testTimeouts = Timeouts{Boot: 2 * time.Second, Step: 2 * time.Second, Command: 2 * time.Second}
+var testTimeouts = Timeouts{Boot: 2 * time.Second, Step: 2 * time.Second, Command: 2 * time.Second, Import: 2 * time.Second}
 
 func runGuest(t *testing.T, g *fakeGuest, plan Plan, progress Progress) (Progress, []Progress, error) {
 	t.Helper()
@@ -1011,5 +1138,376 @@ func TestRefusesInvalidAddressesBeforeConsole(t *testing.T) {
 				t.Errorf("%s: got %v", name, err)
 			}
 		}
+	}
+}
+
+// startupConfig is a startup config of several upload chunks, with the
+// quoting and characters an export has.
+var startupConfig = []byte(`VERSION="25.11.9"
+SKU="OM2248-10G"
+ogcli --secrets=obfuscate replace system/banner <<'END'
+  banner="Lab unit \u00b7 'quoted' \\ $HOME ` + strings.Repeat("x", 3*uploadChunk) + `"
+END
+`)
+
+// startupGuest is a guest whose console is past the password change, with
+// a /tmp and an /etc for the startup config.
+func startupGuest(t *testing.T, password string) *fakeGuest {
+	t.Helper()
+	needPipeline(t)
+	for _, tool := range []string{"base64", "sha256sum"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("the fake guest needs %s: %v", tool, err)
+		}
+	}
+	g := newGuest(password, false)
+	g.tmp, g.etc = t.TempDir(), t.TempDir()
+	return g
+}
+
+// rebooted is g after a reboot: its /etc and configuration, with an empty
+// /tmp.
+func rebooted(t *testing.T, g *fakeGuest) *fakeGuest {
+	t.Helper()
+	next := startupGuest(t, g.password)
+	next.etc, next.imported = g.etc, g.imported
+	return next
+}
+
+// leftovers are the files the startup config left in the guest.
+func leftovers(g *fakeGuest) []string {
+	tmp, _ := filepath.Glob(filepath.Join(g.tmp, "*"))
+	etc, _ := filepath.Glob(filepath.Join(g.etc, "*"))
+	return append(tmp, etc...)
+}
+
+// beforeStartupConfig is the progress of a first boot whose every step but
+// the startup config's is done.
+var beforeStartupConfig = Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
+
+// sameProgress compares progress, taking no addresses as none.
+func sameProgress(a, b Progress) bool {
+	if len(a.Addresses) == 0 && len(b.Addresses) == 0 {
+		a.Addresses, b.Addresses = nil, nil
+	}
+	return reflect.DeepEqual(a, b)
+}
+
+func startupConfigSum() string {
+	sum := sha256.Sum256(startupConfig)
+	return hex.EncodeToString(sum[:])
+}
+
+var startupPlan = Plan{RootPassword: "Opengear1", Hostname: "og1", StartupConfig: startupConfig}
+
+func TestStartupConfig(t *testing.T) {
+	g := startupGuest(t, FactoryPassword)
+	g.forced = true
+	got, records, err := runGuest(t, g, startupPlan, Progress{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.imported) != 1 || !bytes.Equal(g.imported[0], startupConfig) {
+		t.Fatalf("imported %q", g.imported)
+	}
+	want := Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", StartupConfig: startupConfigSum(), StartupConfigApplied: true, Complete: true}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("progress %+v, want %+v", got, want)
+	}
+	// The import is recorded as it starts, after the other steps.
+	n := len(records)
+	if n < 3 || !sameProgress(records[n-3], Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", StartupConfig: startupConfigSum()}) {
+		t.Fatalf("records %+v", records)
+	}
+	if left := leftovers(g); len(left) != 0 || g.state != "login" {
+		t.Fatalf("left %v in the guest, and the console in state %s", left, g.state)
+	}
+}
+
+func TestStartupConfigChangesRootPassword(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importSetsPassword = "Lab-Root9"
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	if err != nil || !got.Complete || !got.StartupConfigApplied || g.state != "login" {
+		t.Fatalf("got %v, progress %+v, console in state %s", err, got, g.state)
+	}
+	// The logout was not confirmed: the next boot finds root's password
+	// changed, by the startup config, which is done.
+	g = rebooted(t, g)
+	progress := got
+	progress.Complete = false
+	got, _, err = runGuest(t, g, startupPlan, progress)
+	if err != nil || !got.Complete || got.StartupConfigPartial || len(g.imported) != 1 || g.state != "login" {
+		t.Fatalf("got %v, progress %+v, imported %d, console in state %s", err, got, len(g.imported), g.state)
+	}
+}
+
+func TestStartupConfigUnconfirmedLogoutAfterTheImport(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importSetsPassword = "Lab-Root9"
+	g.ignoreLogout = true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	var open *ShellOpenError
+	if !errors.As(err, &open) || got.Complete || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+	// The next boot finds root's password changed, and is done.
+	g = rebooted(t, g)
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err != nil || !got.Complete || !got.StartupConfigApplied || got.StartupConfigPartial || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigResumedOnceDecided(t *testing.T) {
+	// The import was recorded applied, or partly, before the logout:
+	// resumed, nothing is copied, imported or restored again. Applied, the
+	// copies are removed; partly, the saved configuration stays, to restore
+	// by hand.
+	for _, applied := range []bool{true, false} {
+		g := startupGuest(t, "Opengear1")
+		g.imported = [][]byte{startupConfig}
+		snapshot := filepath.Join(g.etc, filepath.Base(guestSnapshot))
+		if err := os.WriteFile(snapshot, []byte("0"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		progress := beforeStartupConfig
+		progress.StartupConfig = startupConfigSum()
+		progress.StartupConfigApplied, progress.StartupConfigPartial = applied, !applied
+		got, _, err := runGuest(t, g, startupPlan, progress)
+		_, statErr := os.Stat(snapshot)
+		if err != nil || !got.Complete || len(g.imported) != 1 || applied != os.IsNotExist(statErr) {
+			t.Fatalf("applied %v: got %v, progress %+v, imported %d, saved configuration: %v", applied, err, got, len(g.imported), statErr)
+		}
+	}
+}
+
+func TestStartupConfigRefused(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importRefuses = true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || refused.Reason != "import failed with the following error(s):; "+
+		"Error(s) detected during MERGE operation on users; * Error: Field 'password' cannot be deobfuscated" {
+		t.Fatalf("got %v", err)
+	}
+	// Rolled back: nothing of it is applied, and the next boot tries again.
+	if left := leftovers(g); !sameProgress(got, beforeStartupConfig) || g.state != "login" || len(left) != 0 {
+		t.Fatalf("progress %+v, console in state %s, left %v in the guest", got, g.state, left)
+	}
+}
+
+func TestStartupConfigInterrupted(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importHangs, g.importApplies = true, true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	// The shell is busy: the console is kept from clients.
+	var open *ShellOpenError
+	if !errors.As(err, &open) || got.StartupConfig != startupConfigSum() || got.StartupConfigApplied || got.Complete {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	// The next boot restores the configuration from before the import,
+	// then applies it again: it is applied once.
+	g = rebooted(t, g)
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err != nil || !got.Complete || !got.StartupConfigApplied || got.StartupConfigPartial || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+	if left := leftovers(g); len(left) != 0 {
+		t.Fatalf("left %v in the guest", left)
+	}
+}
+
+func TestStartupConfigInterruptedThenRemoved(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importHangs, g.importApplies = true, true
+	got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
+	// Without a startup config now, the interrupted import is undone.
+	g = rebooted(t, g)
+	got, _, err := runGuest(t, g, plan, got)
+	if err != nil || !got.Complete || got.StartupConfig != "" || got.StartupConfigPartial || len(g.imported) != 0 || len(leftovers(g)) != 0 {
+		t.Fatalf("got %v, progress %+v, imported %d, left %v", err, got, len(g.imported), leftovers(g))
+	}
+}
+
+func TestStartupConfigImportFailingUnrefused(t *testing.T) {
+	// ogcli import fails without refusing the config, which it may have
+	// applied: as an interrupted import, the next boot undoes it.
+	g := startupGuest(t, "Opengear1")
+	g.importKilled = true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	var refused *ConfigRefusedError
+	if err == nil || errors.As(err, &refused) || got.StartupConfig != startupConfigSum() || got.Complete {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g.importKilled = false
+	g = rebooted(t, g)
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err != nil || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigRestoreInterrupted(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importHangs, g.importApplies = true, true
+	got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
+	g = rebooted(t, g)
+	g.restoreHangs = true
+	got, _, err := runGuest(t, g, startupPlan, got)
+	var open *ShellOpenError
+	if !errors.As(err, &open) || got.StartupConfig != startupConfigSum() || got.StartupConfigPartial || got.Complete {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g = rebooted(t, g)
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err != nil || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigRestoreNotStarted(t *testing.T) {
+	// The restore cannot start, for want of its directory, or of a file
+	// for its output: the next boot tries again.
+	g := startupGuest(t, "Opengear1")
+	g.importHangs, g.importApplies = true, true
+	got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
+	g = rebooted(t, g)
+	g.dirFails = true
+	got, _, err := runGuest(t, g, startupPlan, got)
+	if err == nil || !strings.Contains(err.Error(), "preparing to restore") || got.StartupConfigPartial || got.Complete || got.StartupConfig != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g = rebooted(t, g)
+	g.outputFails = true
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err == nil || !strings.Contains(err.Error(), "No space left") || got.StartupConfigPartial || got.Complete || got.StartupConfig != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g = rebooted(t, g)
+	if got, _, err = runGuest(t, g, startupPlan, got); err != nil || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigInterruptedCannotBeUndone(t *testing.T) {
+	interrupted := beforeStartupConfig
+	interrupted.StartupConfig = startupConfigSum()
+	for name, edit := range map[string]func(*fakeGuest){
+		"no saved configuration": func(*fakeGuest) {},
+		"a failed restore": func(g *fakeGuest) {
+			g.restoreFails = true
+			if err := os.WriteFile(filepath.Join(g.etc, filepath.Base(guestSnapshot)), []byte("0"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		},
+	} {
+		g := startupGuest(t, "Opengear1")
+		g.imported = [][]byte{startupConfig}
+		edit(g)
+		got, _, err := runGuest(t, g, startupPlan, interrupted)
+		if err != nil || !got.Complete || got.StartupConfigApplied || !got.StartupConfigPartial || got.StartupConfig != startupConfigSum() || len(g.imported) != 1 {
+			t.Fatalf("%s: got %v, progress %+v, imported %d", name, err, got, len(g.imported))
+		}
+		// What was saved stays, to restore by hand.
+		if saved, _ := filepath.Glob(filepath.Join(g.etc, "*")); g.restoreFails && len(saved) != 1 {
+			t.Fatalf("%s: left %v in /etc", name, saved)
+		}
+	}
+}
+
+func TestStartupConfigInterruptedAfterChangingRootPassword(t *testing.T) {
+	// The interrupted import changed root's password: it cannot be undone
+	// and applied again.
+	g := startupGuest(t, "Lab-Root9")
+	progress := beforeStartupConfig
+	progress.StartupConfig = startupConfigSum()
+	got, _, err := runGuest(t, g, startupPlan, progress)
+	if err != nil || !got.Complete || got.StartupConfigApplied || !got.StartupConfigPartial || len(g.imported) != 0 || g.state != "login" {
+		t.Fatalf("got %v, progress %+v, imported %d, console in state %s", err, got, len(g.imported), g.state)
+	}
+	// Without an interrupted import, a refused password is an error.
+	g = startupGuest(t, "Lab-Root9")
+	if _, _, err := runGuest(t, g, startupPlan, beforeStartupConfig); err == nil || !strings.Contains(err.Error(), "cannot log in") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestStartupConfigRootPasswordNeedsTwoRefusals(t *testing.T) {
+	// Getty restarts use up one of the two tries: one refusal is not
+	// enough to take root's password as changed.
+	g := startupGuest(t, "Lab-Root9")
+	g.restartsAfterPassword = 3
+	progress := beforeStartupConfig
+	progress.StartupConfig = startupConfigSum()
+	got, _, err := runGuest(t, g, startupPlan, progress)
+	if err == nil || errors.Is(err, errRootPasswordChanged) || got.StartupConfigPartial || got.Complete {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+}
+
+func TestStartupConfigCopyIsChecked(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.corruptUpload = true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	if err == nil || !strings.Contains(err.Error(), "SHA256") || len(g.imported) != 0 || !sameProgress(got, beforeStartupConfig) || g.state != "login" {
+		t.Fatalf("got %v, progress %+v, imported %d, console in state %s", err, got, len(g.imported), g.state)
+	}
+}
+
+func TestRunRefusesAStartupConfigTooLarge(t *testing.T) {
+	p := plan
+	p.StartupConfig = make([]byte, MaxStartupConfig+1)
+	if _, _, err := runGuest(t, newGuest(FactoryPassword, true), p, Progress{}); err == nil || !strings.Contains(err.Error(), "more than") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestImportRefused(t *testing.T) {
+	for output, want := range map[string]bool{
+		"Error detected during IMPORT operation when attempting to validate the contents. Duplicate endpoint": true,
+		"import failed with the following error(s):\n* Error: no\nrolling back config\nrollback successful":   true,
+		"import failed with the following error(s):\n  Error:  Required field 'servers' was not provided":     false,
+		"import failed with the following error(s):\n* Error: no\nrolling back config\nrollback failed":       false,
+		"running import\nKilled": false,
+	} {
+		if got := importRefused(output); got != want {
+			t.Errorf("%q: got %v", output, got)
+		}
+	}
+}
+
+func TestStartupConfigCopyErrorsHoldNoConfig(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.chunkFails = true
+	_, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	chunk := base64.StdEncoding.EncodeToString(startupConfig)[:64]
+	if err == nil || !strings.Contains(err.Error(), "No space left") || strings.Contains(err.Error(), chunk) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestLeftCopiesAreRemovedWithoutAStartupConfig(t *testing.T) {
+	// A run stopped before recording the import left the saved
+	// configuration.
+	g := startupGuest(t, "Opengear1")
+	if err := os.WriteFile(filepath.Join(g.etc, filepath.Base(guestSnapshot)), []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runGuest(t, g, plan, beforeStartupConfig); err != nil || len(leftovers(g)) != 0 {
+		t.Fatalf("got %v, left %v", err, leftovers(g))
+	}
+}
+
+func TestBoundedOutputKeepsItsEnds(t *testing.T) {
+	needPipeline(t)
+	dir := t.TempDir()
+	command := strings.ReplaceAll(bounded(`printf 'Error detected during IMPORT operation\n'; head -c 20000 /dev/zero | tr '\0' x; printf '\nrollback successful\n'; false`),
+		guestOutput, filepath.Join(dir, "output"))
+	out, err := exec.Command("bash", "-c", command).Output()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 8300 ||
+		!strings.HasPrefix(string(out), "Error detected during IMPORT operation") || !strings.HasSuffix(string(out), "rollback successful\n") {
+		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
 	}
 }

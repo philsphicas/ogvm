@@ -5,7 +5,9 @@ package runner
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/x509"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -67,6 +69,9 @@ type runner struct {
 	// links is the connection to the privileged supervisor, in a
 	// container, until the ports are wired.
 	links *net.UnixConn
+	// prepared is the startup config that prepare checked against the
+	// bundle, if it prepared the VM: the one first boot applies.
+	prepared []byte
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -337,6 +342,18 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
 		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
 	}
+	if s.StartupConfig != "" {
+		switch {
+		case p.OptedOut:
+			r.logf("note: %s is ignored: this VM was created with provisioning opted out", config.EnvStartupConfig)
+		case !p.StartupConfigApplied || r.startupConfigSum() != p.StartupConfig:
+			done := ""
+			if text := startupConfigText(p); text != "" {
+				done = " and " + text
+			}
+			r.logf("note: %s is ignored: first-boot provisioning was already done%s", config.EnvStartupConfig, done)
+		}
+	}
 	// Invalid ones count too: they no longer matter, but are not used.
 	if s.AddressingSet() {
 		requested := addressesText(toRecorded(s.Addressing()))
@@ -348,6 +365,29 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 		}
 	}
 	return nil
+}
+
+// startupConfigSum is the SHA256 of the startup config that
+// OGVM_STARTUP_CONFIG gives, or empty if there is none or it cannot be read.
+func (r *runner) startupConfigSum() string {
+	startup, err := r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+	if err != nil || startup == nil {
+		return ""
+	}
+	sum := sha256.Sum256(startup)
+	return hex.EncodeToString(sum[:])
+}
+
+// startupConfigText describes the startup config that provisioning p
+// applied, if any, as in "applied the startup config sha256 ...".
+func startupConfigText(p vmdir.Provisioning) string {
+	switch {
+	case p.StartupConfigApplied:
+		return "applied the startup config sha256 " + p.StartupConfig
+	case p.StartupConfigPartial:
+		return "may have applied part of the startup config sha256 " + p.StartupConfig + " (its import was interrupted)"
+	}
+	return ""
 }
 
 // ignoredWithOptOut notes addressing that the opt-out leaves unapplied.
@@ -575,8 +615,16 @@ type machine struct {
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
+	// hold is the port whose carrier waits for first-boot provisioning,
+	// if any: see carrierHold.
+	hold string
 	// output watches the last boot's console output.
 	output *bootOutput
+	// wrote is whether the guest wrote to its disk in the last boot.
+	wrote diskWrites
+	// retried is whether the last boot's slot kept its trial: the VM had
+	// never booted, and the boot ended before the firmware marked it.
+	retried bool
 	// links follows the container's links.
 	links *netwire.Client
 }
@@ -617,6 +665,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.planProvisioning(m); err != nil {
 		return err
 	}
+	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	if err := r.wire(m); err != nil {
 		return err
 	}
@@ -743,15 +792,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
-	held := false
 	for _, p := range m.ports {
 		if p.linked {
 			r.logf("%s: %s", p.name, p.link)
-			held = held || !vm.Provisioning.Complete
+			if m.carrierHeld(p.name) {
+				r.logf("%s: no carrier until first-boot provisioning has replaced its factory address", p.name)
+			}
 		}
-	}
-	if held {
-		r.logf("the links have no carrier until first-boot provisioning is done")
 	}
 	failures := 0
 	for boot := 1; ; boot++ {
@@ -774,19 +821,28 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 		if !good && m.output != nil && !m.output.spoke() {
-			// Booting on would use up the other slot's trial the same way.
-			return fmt.Errorf("the guest restarted without marking %s good, before printing anything but kernel messages (see the serial log in %s). "+
-				"The firmware does this when it cannot unseal its disk keys from the TPM, as after a change to the VM's virtual hardware or TPM state. "+
-				"Stopped so as not to use up the other slot's trial too; the next start boots the other slot if it is still good",
-				slot, filepath.Join(r.dir, vmdir.LogsDir))
-		}
-		if good {
-			failures = 0
-			r.logf("the guest rebooted; starting it again")
-		} else {
-			if failures++; failures >= 3 {
-				return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			if unsealFailure(m.wrote) {
+				// Booting on would use up the other slot's trial the same way.
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried)
 			}
+			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
+		}
+		switch {
+		case good:
+			failures = 0
+			if m.vm.NeverBooted {
+				if err := r.booted(m); err != nil {
+					return err
+				}
+			}
+			r.logf("the guest rebooted; starting it again")
+		case failures+1 >= 3:
+			return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+		case m.retried:
+			failures++
+			r.logf("the guest rebooted before the firmware marked %s booted. The VM has never booted, so this is no sign against its firmware: %s keeps its trial; starting it again", slot, slot)
+		default:
+			failures++
 			r.logf("the guest rebooted before the firmware marked %s booted; starting it again, from the slot its boot order now picks", slot)
 		}
 		r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
@@ -806,6 +862,9 @@ func (r *runner) planProvisioning(m *machine) error {
 		if r.settings.AddressingSet() {
 			r.logf("note: %s", ignoredWithOptOut)
 		}
+		if r.settings.StartupConfig != "" {
+			r.logf("note: %s is ignored: provisioning is opted out", config.EnvStartupConfig)
+		}
 		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		return m.vm.Save(r.dir)
 	}
@@ -815,9 +874,19 @@ func (r *runner) planProvisioning(m *machine) error {
 		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
 		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gives %s", orNone(addressesText(p.Addresses)))
 	}
+	if (p.StartupConfigApplied || p.StartupConfigPartial) && r.settings.StartupConfig != "" && r.startupConfigSum() != p.StartupConfig {
+		r.logf("note: %s is ignored: first-boot provisioning already %s", config.EnvStartupConfig, startupConfigText(p))
+	}
 	plan, err := r.provisioningPlan(p, m.model)
 	if err != nil {
 		return err
+	}
+	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
+		// Saved in this ogvm's schema, so that an ogvm without startup
+		// configs does not take over its first boot.
+		if err := m.vm.Save(r.dir); err != nil {
+			return err
+		}
 	}
 	m.plan = plan
 	return nil
@@ -831,7 +900,9 @@ func (r *runner) optingOut(p vmdir.Provisioning) bool {
 
 // provisioningPlan returns what pending first-boot provisioning p, not
 // opted out of, sets on a guest of model mod, from its records and the
-// settings, which it checks.
+// settings, which it checks. A startup config's VERSION line is checked
+// only as the VM is prepared, with the bundle it first boots: an upgrade
+// may change it since, which the firmware's own check then sees.
 func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provision.Plan, error) {
 	// Only the steps still to do need their settings.
 	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: mod.FactoryStatic}
@@ -864,6 +935,19 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 			return provision.Plan{}, fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
 		}
 		plan.Hostname = hostname
+	}
+	if !p.StartupConfigApplied && !p.StartupConfigPartial {
+		startup, err := r.prepared, error(nil)
+		if startup == nil {
+			startup, err = r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+		}
+		if err != nil {
+			return provision.Plan{}, err
+		}
+		if err := config.CheckStartupConfig(startup, mod.Name, ""); err != nil {
+			return provision.Plan{}, err
+		}
+		plan.StartupConfig = startup
 	}
 	return plan, nil
 }
@@ -940,6 +1024,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err != nil {
 		return 0, "", err
 	}
+	m.retried = false
+	if m.vm.NeverBooted && sel.Booted() {
+		if err := r.booted(m); err != nil {
+			return 0, "", err
+		}
+	}
+	// A reboot before the VM's first boot finished gives the slot its trial
+	// back (as Unwind does, if the firmware did not mark it). Read now:
+	// provisioning replaces m.vm while the guest runs.
+	neverBooted, retry := m.vm.NeverBooted, false
 	stamp := time.Now().UTC().Format("20060102T150405.000000Z")
 	logs := filepath.Join(r.dir, vmdir.LogsDir)
 	defer pruneLogs(logs, 10)
@@ -988,11 +1082,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// undoes the attempt (disk.Recover).
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
-		case stopped:
+		case stopped || retry:
 			var recovery disk.Recovery
 			if recovery, undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools); recovery == disk.TrialEnded {
 				r.logTrialEnded("this run", sel.Slot)
 			}
+			m.retried = retry && recovery == disk.Undone && sel.Again()
 		}
 		if undo == nil && ctx.Err() == nil {
 			undo = disk.Settled(m.rundir)
@@ -1053,7 +1148,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
 		return 0, "", err
 	}
-	m.output = &bootOutput{}
+	m.output, m.wrote = &bootOutput{}, diskUnknown
 	consoleLog := &watchedLog{watch: m.output, log: serialLog,
 		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
@@ -1153,6 +1248,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
+	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
 		if ctx.Err() != nil {
@@ -1186,6 +1282,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// whatever the guest did.
 	if err := sel.Started(m.rundir); err != nil {
 		return 0, "", err
+	}
+	// The disk as the guest finds it, to tell whether it writes to it.
+	before, stampErr := stampDisk(m.disk)
+	if stampErr != nil {
+		r.logf("warning: %v", stampErr)
 	}
 	// A stop that came meanwhile finds the guest not yet run: the next
 	// start restores the environment, rather than taking a new slot's
@@ -1263,7 +1364,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			r.finishProvisioning(res, m)
 			// The provisioning goroutine is done with vm.
 			m.provisioned = m.vm.Provisioning.Complete
-			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
+			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
 				if err := r.setCarrier(m, call); err != nil {
 					if ctx.Err() != nil {
 						return stop()
@@ -1280,7 +1381,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					stopped = true
 					return 0, "", err
 				}
-				r.logf("the links have carrier")
+				r.logf("%s: the link has carrier", m.hold)
 			}
 		case <-tpmDone:
 			tpmDone = nil
@@ -1314,6 +1415,18 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:
+				if stampErr == nil {
+					after, err := stampDisk(m.disk)
+					switch {
+					case err != nil:
+						r.logf("warning: %v", err)
+					case after.changedFrom(before):
+						m.wrote = diskWritten
+					default:
+						m.wrote = diskUnwritten
+					}
+				}
+				retry = neverBooted
 				return actionReboot, sel.Slot, nil
 			}
 			// Not the guest's doing: the attempt is undone.
@@ -1414,6 +1527,77 @@ func (o *bootOutput) spoke() bool {
 	return o.spoken
 }
 
+// diskWrites is whether a boot's guest wrote to its disk.
+type diskWrites int
+
+const (
+	diskUnknown diskWrites = iota
+	diskUnwritten
+	diskWritten
+)
+
+// diskStamp is what a write to a disk image changes, as its file system
+// shows it.
+type diskStamp struct {
+	modified time.Time
+	size     int64
+}
+
+func (s diskStamp) changedFrom(t diskStamp) bool {
+	return !s.modified.Equal(t.modified) || s.size != t.size
+}
+
+// unsealFailure reports whether a quiet restart without the slot marked
+// good, after which the guest had written as wrote says, looks like the
+// firmware failing to unseal its disk keys. That restarts before it writes
+// anything: past the keys, the firmware mounts its encrypted volumes
+// read-write (on a first boot, it makes them). A quiet restart after
+// writing is the firmware's own, such as a start timeout's forced reboot.
+// Without evidence of a write, it is taken as a failure.
+func unsealFailure(wrote diskWrites) bool { return wrote != diskWritten }
+
+// booted records that the VM has booted: from now on, a failed boot uses up
+// its slot's trial.
+func (r *runner) booted(m *machine) error {
+	next := *m.vm
+	next.NeverBooted = false
+	if err := next.Save(r.dir); err != nil {
+		return err
+	}
+	*m.vm = next
+	return nil
+}
+
+// quietRestartError explains a stop after a quiet restart, in which the
+// guest, as wrote says, did not write to its disk. retried: the slot kept
+// its trial, as the VM had never booted.
+func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error {
+	stopped := "Stopped so as not to use up the other slot's trial too"
+	next := "the next start boots the other slot if it is still good"
+	if retried {
+		stopped = "Stopped rather than retry at once"
+		next = fmt.Sprintf("the VM has never booted, so %s kept its trial, and the next start boots it again", slot)
+	}
+	what := "before printing anything but kernel messages or writing to its disk"
+	if wrote == diskUnknown {
+		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
+	}
+	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
+		"Likely causes: the firmware could not unseal its disk keys from the TPM, because the VM's virtual hardware (such as its CPUs or memory) "+
+		"or its TPM state is not what it was when it sealed them; or the firmware restarted itself early in its boot. "+
+		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
+		slot, what, logs, stopped, next)
+}
+
+// stampDisk returns the disk image's stamp.
+func stampDisk(path string) (diskStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return diskStamp{}, fmt.Errorf("cannot tell whether the guest writes to its disk: %w", err)
+	}
+	return diskStamp{info.ModTime(), info.Size()}, nil
+}
+
 // provisioning is the outcome of a provisioning attempt.
 type provisioning struct {
 	err     error
@@ -1454,7 +1638,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 // progressOf is provisioning's progress, as vm.json records it.
 func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
-		AddressesDone: p.AddressesDone}
+		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
+		StartupConfigPartial: p.StartupConfigPartial}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1470,6 +1655,9 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.RootPassword = progress.RootPassword
 	p.Hostname = progress.Hostname
 	p.AddressesDone = progress.AddressesDone
+	p.StartupConfig = progress.StartupConfig
+	p.StartupConfigApplied = progress.StartupConfigApplied
+	p.StartupConfigPartial = progress.StartupConfigPartial
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
 		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
@@ -1492,13 +1680,22 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 // cleanup releases it after waiting for the attempt).
 func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
+	var refused *provision.ConfigRefusedError
 	switch {
 	case res.err == nil:
+		p := m.vm.Provisioning
 		given := ""
-		if text := addressesText(m.vm.Provisioning.Addresses); text != "" {
+		if text := addressesText(p.Addresses); text != "" {
 			given = ", " + text
 		}
-		r.logf("first boot: provisioning complete: root password set%s, hostname %s; console logged out", given, m.vm.Provisioning.Hostname)
+		given += ", hostname " + p.Hostname
+		if text := startupConfigText(p); text != "" {
+			given += ", " + text
+		}
+		r.logf("first boot: provisioning complete: root password set%s; console logged out", given)
+		if p.StartupConfigPartial {
+			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
+		}
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
 	case errors.Is(res.err, console.ErrGuestGone):
 		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
@@ -1509,6 +1706,11 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		// Released by the boot's cleanup, once the guest is gone.
 		m.held = res.session
 		return
+	case errors.As(res.err, &refused):
+		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
+			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
+			res.err, config.EnvStartupConfig)
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })

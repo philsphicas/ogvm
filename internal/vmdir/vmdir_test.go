@@ -231,7 +231,7 @@ func TestCM8100RoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":                  func(vm *VM) { vm.Schema = 4 },
+		"schema":                  func(vm *VM) { vm.Schema = Schema + 1 },
 		"schema 1 with resources": func(vm *VM) { vm.Schema = LegacySchema },
 		"no resources":            func(vm *VM) { vm.Resources = nil },
 		"ID":                      func(vm *VM) { vm.ID = "../x" },
@@ -251,9 +251,21 @@ func TestLoadRejects(t *testing.T) {
 			vm.Model, vm.Platform = "CM8148-10G", "cm8100"
 			vm.Assets.Kernels, vm.Assets.BIOSSHA256 = map[string]string{"6.18.33": vm.Assets.BIOSSHA256}, ""
 		},
-		"signer pin": func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
-		"signer":     func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
-		"resources":  func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
+		"signer pin":             func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
+		"signer":                 func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+		"resources":              func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
+		"startup config":         func(vm *VM) { vm.Provisioning.StartupConfig = "x" },
+		"startup config applied": func(vm *VM) { vm.Provisioning.StartupConfigApplied = true },
+		"startup config opted out": func(vm *VM) {
+			vm.Provisioning = Provisioning{OptedOut: true, Complete: true, StartupConfig: strings.Repeat("0", 64), StartupConfigApplied: true}
+		},
+		"startup config unresolved but complete": func(vm *VM) {
+			vm.Provisioning.StartupConfig, vm.Provisioning.Complete = strings.Repeat("0", 64), true
+		},
+		"startup config applied and partial": func(vm *VM) {
+			vm.Provisioning.StartupConfig = strings.Repeat("0", 64)
+			vm.Provisioning.StartupConfigApplied, vm.Provisioning.StartupConfigPartial = true, true
+		},
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)
@@ -418,12 +430,12 @@ func TestLoadLegacySchema(t *testing.T) {
 func TestSchemaUpgradesOnSave(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
-	vm.Schema = ResourcesSchema
+	vm.Schema = AddressesSchema
 	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	got, err := Load(dir)
-	if err != nil || got.Schema != ResourcesSchema {
+	if err != nil || got.Schema != AddressesSchema {
 		t.Fatal(got, err)
 	}
 	if err := got.Save(dir); err != nil {
