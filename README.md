@@ -116,6 +116,10 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
 - `ogvm show` lists the ports that have a client. The console can be cabled too, for
   example to another Opengear's port; `ogvm console` then reports it as in use.
 
+Every container that mounts a lab's consoles directory is trusted: each can already
+connect to, or tamper with, any socket there. ogvm's sockets keep out other users on the
+host (mode 0660, in a directory only the runner writes), not the lab's own containers.
+
 ## In the container
 
 The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root only to
