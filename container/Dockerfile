@@ -19,6 +19,13 @@ COPY cmd cmd
 COPY internal internal
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION}" -o /out/ogvm ./cmd/ogvm
+# The licenses of the Go modules built into ogvm.
+RUN set -eu; \
+    go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/ogvm | sort -u | \
+    while read -r path dir; do \
+      mkdir -p "/out/licenses/$path"; \
+      cp "$dir"/LICENSE* "/out/licenses/$path/"; \
+    done
 
 FROM --platform=linux/amd64 ${GO_IMAGE} AS assets
 WORKDIR /src
@@ -39,10 +46,13 @@ RUN set -eu; \
 COPY --from=assets /out/ogvm /usr/share/ogvm
 COPY --from=build /out/ogvm /usr/local/bin/ogvm
 COPY LICENSE /usr/share/doc/ogvm/LICENSE
+COPY --from=build /out/licenses /usr/share/doc/ogvm/licenses
 VOLUME /data
-# ogvm run starts as root only to give /data (and a console directory under
-# a mounted /consoles) to UID 1000 and to find the group of /dev/kvm; it
-# then runs the VM as 1000:1000 with that group.
+# ogvm run starts as root to give /data (and a console directory under a
+# mounted /consoles) to UID 1000 and to find the group of /dev/kvm; it then
+# runs the VM as 1000:1000 with that group. The root process stays to wire
+# the container's network links (with --cap-add NET_ADMIN and --device
+# /dev/net/tun).
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/ogvm"]
 CMD ["run"]
 LABEL org.opencontainers.image.title="ogvm" \
