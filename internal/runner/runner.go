@@ -774,10 +774,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		if good {
 			failures = 0
-		} else if failures++; failures >= 3 {
-			return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			r.logf("the guest rebooted; starting it again")
+		} else {
+			if failures++; failures >= 3 {
+				return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			}
+			r.logf("the guest rebooted before the firmware marked %s booted; starting it again, from the slot its boot order now picks", slot)
 		}
-		r.logf("the guest rebooted; starting it again")
 		r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
 	}
 }
@@ -1173,10 +1176,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	started = true
+	other := &vmdir.SlotStatus{Name: sel.Other.Name, FirmwareVersion: sel.Other.Version, State: sel.Other.State.Describe()}
 	r.publish(func(s *vmdir.Status) {
 		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
+		s.BootNote, s.OtherSlot = sel.Note, other
 	})
-	r.logf("%s; serial log %s", booting, serialLog.path)
+	note := ""
+	if sel.Note != "" {
+		note = ": " + sel.Note
+	}
+	r.logf("%s%s; serial log %s", booting, note, serialLog.path)
 
 	reason := ""
 	var linksChanged <-chan struct{}

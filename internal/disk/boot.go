@@ -100,6 +100,82 @@ func selectSlot(env map[string]string) (string, error) {
 	return "", errors.New("no bootable slot")
 }
 
+// SlotState is a boot slot's state in the GRUB environment, as the
+// firmware's RAUC and boot loader leave it.
+type SlotState string
+
+const (
+	// SlotBooted: the slot booted and the firmware marked it so.
+	SlotBooted SlotState = "booted"
+	// SlotNew: the slot was installed and has not booted since.
+	SlotNew SlotState = "new"
+	// SlotFailed: the slot's last boot ended before the firmware marked
+	// it booted.
+	SlotFailed SlotState = "failed"
+	// SlotBad: RAUC marked the slot bad, as while it installs into it.
+	SlotBad SlotState = "bad"
+)
+
+// slotState is slot's state in env.
+func slotState(env map[string]string, slot string) SlotState {
+	switch {
+	case env[slot+"_BOOTED"] == "1":
+		return SlotBooted
+	case env[slot+"_OK"] != "1":
+		return SlotBad
+	case env[slot+"_TRY"] != "0":
+		return SlotFailed
+	}
+	return SlotNew
+}
+
+// Describe says what the state is, as a predicate: "the slot ...".
+func (s SlotState) Describe() string {
+	switch s {
+	case SlotNew:
+		return "has not booted since it was installed"
+	case SlotFailed:
+		return "did not finish its last boot"
+	case SlotBad:
+		return "is marked bad, as while an install into it is incomplete"
+	}
+	return "has booted"
+}
+
+// Slot is a boot slot as a boot found it.
+type Slot struct {
+	Name string
+	// Version is the slot's firmware version, from its boot entry; empty
+	// if the entry cannot be read.
+	Version string
+	State   SlotState
+}
+
+// String names the slot and its firmware, as in "platypus_1 (firmware
+// 25.11.9)".
+func (s Slot) String() string {
+	version := s.Version
+	if version == "" {
+		version = "unknown"
+	}
+	return fmt.Sprintf("%s (firmware %s)", s.Name, version)
+}
+
+// bootNote says how the boot order led to booting slot: past the first slot
+// in ORDER, saying why that one did not boot, or to a slot's first boot
+// since it was installed. It is empty for an ordinary boot. slots holds
+// every slot.
+func bootNote(env map[string]string, slot string, slots map[string]Slot) string {
+	if order := strings.Fields(env["ORDER"]); len(order) > 0 && order[0] != slot {
+		first := slots[order[0]]
+		return fmt.Sprintf("falling back: %s, first in the boot order, %s", first, first.State.Describe())
+	}
+	if slots[slot].State == SlotNew {
+		return "its first boot since it was installed"
+	}
+	return ""
+}
+
 // viewFile is the copy of the boot partition in a work directory. The
 // programs that read and write it run in the work directory and name their
 // files relative to it, so no host path is ever parsed out of a command.
@@ -276,6 +352,11 @@ type Selection struct {
 	Options string
 	// Version is the slot's firmware version, from its boot entry.
 	Version string
+	// Note says how the boot order led to this slot, if not as usual: a
+	// fall back past a slot that did not boot, or a new slot's first boot.
+	Note string
+	// Other is the other slot, as this boot found it.
+	Other Slot
 	// previous is the GRUB environment before this boot attempt.
 	previous []byte
 }
@@ -379,6 +460,21 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 	if err != nil {
 		return nil, err
 	}
+	slots := map[string]Slot{}
+	for _, name := range Slots {
+		state, version := slotState(env, name), fields["version"]
+		if name != slot {
+			// Only reported, and not for a slot marked bad, whose entry
+			// an install may not have replaced yet.
+			version = ""
+			if entry, err := debugfs(ctx, work, "cat /loader/entries/"+name+".conf", false, bundle.MaxBLS); err == nil && state != SlotBad {
+				if other, err := bundle.ParseBLS(entry, name); err == nil {
+					version = other["version"]
+				}
+			}
+		}
+		slots[name] = Slot{Name: name, Version: version, State: state}
+	}
 	for _, suffix := range []string{".bin", ".bin.sig", ".bin.cmdline.sig"} {
 		limit := int64(16384)
 		if suffix == ".bin" {
@@ -413,6 +509,12 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 	sel := &Selection{
 		Slot: slot, Kernel: kernel, Version: fields["version"], previous: current,
 		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
+		Note:    bootNote(env, slot, slots),
+	}
+	for _, name := range Slots {
+		if name != slot {
+			sel.Other = slots[name]
+		}
 	}
 	if err := sel.record(rundir, false); err != nil {
 		return nil, err

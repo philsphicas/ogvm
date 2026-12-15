@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -71,6 +72,53 @@ func TestSelectSlot(t *testing.T) {
 		got, err := selectSlot(tc.env)
 		if got != tc.want || (err != nil) != (tc.want == "") {
 			t.Errorf("selectSlot(%v) = %q, %v; want %q", tc.env, got, err, tc.want)
+		}
+	}
+}
+
+func TestBootNote(t *testing.T) {
+	// As RAUC leaves the environment after installing into platypus_1 from
+	// a booted platypus_0.
+	installed := map[string]string{"ORDER": "platypus_1 platypus_0",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	with := func(changes ...string) map[string]string {
+		env := maps.Clone(installed)
+		for i := 0; i < len(changes); i += 2 {
+			env[changes[i]] = changes[i+1]
+		}
+		return env
+	}
+	for _, tc := range []struct {
+		name  string
+		env   map[string]string
+		state SlotState
+		slot  string
+		note  string
+	}{
+		{"a new VM", initialEnvironment(), SlotNew, "platypus_0", "its first boot since it was installed"},
+		{"the first boot of an installed slot", installed, SlotNew, "platypus_1", "its first boot since it was installed"},
+		{"an installed slot that booted", with("platypus_1_BOOTED", "1"), SlotBooted, "platypus_1", ""},
+		{"a failed trial", with("platypus_1_TRY", "1"), SlotFailed, "platypus_0",
+			"falling back: platypus_1 (firmware 2.0), first in the boot order, did not finish its last boot"},
+		{"an install under way", with("ORDER", "platypus_0 platypus_1", "platypus_1_OK", "0"), SlotBad, "platypus_0", ""},
+		{"a slot marked bad", with("platypus_1_OK", "0"), SlotBad, "platypus_0",
+			"falling back: platypus_1 (firmware 2.0), first in the boot order, is marked bad, as while an install into it is incomplete"},
+	} {
+		slot, err := selectSlot(tc.env)
+		if err != nil || slot != tc.slot {
+			t.Errorf("%s: selected %q, %v; want %s", tc.name, slot, err, tc.slot)
+			continue
+		}
+		slots := map[string]Slot{}
+		for i, name := range Slots {
+			slots[name] = Slot{Name: name, Version: fmt.Sprintf("%d.0", i+1), State: slotState(tc.env, name)}
+		}
+		if got := slots["platypus_1"].State; got != tc.state {
+			t.Errorf("%s: platypus_1 is %s, want %s", tc.name, got, tc.state)
+		}
+		if got := bootNote(tc.env, slot, slots); got != tc.note {
+			t.Errorf("%s: note %q, want %q", tc.name, got, tc.note)
 		}
 	}
 }

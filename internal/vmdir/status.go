@@ -55,10 +55,24 @@ type Status struct {
 	// Slot and FirmwareVersion are those of the last boot.
 	Slot            string `json:"slot,omitempty"`
 	FirmwareVersion string `json:"firmware_version,omitempty"`
+	// BootNote says how the boot order led to the last boot's slot, if
+	// not as usual: a fall back, or a new slot's first boot.
+	BootNote string `json:"boot_note,omitempty"`
+	// OtherSlot is the other boot slot, as the last boot found it.
+	OtherSlot *SlotStatus `json:"other_slot,omitempty"`
 	// Provisioning describes first-boot provisioning in this run.
 	Provisioning string `json:"provisioning,omitempty"`
 	// Ports are the network ports' wiring in this run.
 	Ports []PortStatus `json:"ports,omitempty"`
+}
+
+// SlotStatus is a boot slot.
+type SlotStatus struct {
+	Name string `json:"name"`
+	// FirmwareVersion is empty if the slot's boot entry was unreadable.
+	FirmwareVersion string `json:"firmware_version,omitempty"`
+	// State describes the slot, as in "has booted".
+	State string `json:"state,omitempty"`
 }
 
 // PortStatus is a network port's wiring.
@@ -80,7 +94,13 @@ const maxStatusText = 1024
 func WriteStatus(dir string, s *Status) error {
 	s.Program, s.Updated = statusProgram, time.Now().UTC()
 	snapshot := *s
-	for _, text := range []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.Console, &snapshot.SerialPorts} {
+	texts := []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.BootNote, &snapshot.Console, &snapshot.SerialPorts}
+	if s.OtherSlot != nil {
+		other := *s.OtherSlot
+		snapshot.OtherSlot = &other
+		texts = append(texts, &other.Name, &other.FirmwareVersion, &other.State)
+	}
+	for _, text := range texts {
 		if len(*text) > maxStatusText {
 			*text = strings.ToValidUTF8((*text)[:maxStatusText], "") + "..."
 		}

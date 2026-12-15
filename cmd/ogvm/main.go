@@ -208,8 +208,7 @@ func show(out io.Writer, dir string) error {
 	row("Directory", "%s", dir)
 	row("Model", "%s (%s)", vm.Model, vm.Platform)
 	row("Instance", "%s (serial number %s)", vm.ID, vm.Serial())
-	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
-	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
+	row("Created", "%s by %s, from firmware %s (bundle SHA256 %s)", vm.Created.Format(time.RFC3339), vm.CreatedBy, vm.Firmware.Version, vm.Firmware.BundleSHA256)
 	pins := []string{"QEMU " + vm.Assets.QEMU}
 	if vm.Assets.BIOSSHA256 != "" {
 		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))
@@ -324,7 +323,18 @@ func show(out io.Writer, dir string) error {
 		resources(status.CPUs, status.MemoryMiB, false)
 	}
 	if status.Slot != "" {
-		row("Boot", "%s, firmware %s (boot %d of this run)", status.Slot, status.FirmwareVersion, status.Boots)
+		note := ""
+		if status.BootNote != "" {
+			note = ": " + status.BootNote
+		}
+		row("Boot", "%s, firmware %s (boot %d of this run)%s", status.Slot, status.FirmwareVersion, status.Boots, note)
+	}
+	if o := status.OtherSlot; o != nil && o.Name != "" {
+		version := o.FirmwareVersion
+		if version == "" {
+			version = "unknown"
+		}
+		row("Other slot", "%s, firmware %s; it %s", o.Name, version, o.State)
 	}
 	if status.Provisioning != "" {
 		row("This run", "provisioning %s", status.Provisioning)
