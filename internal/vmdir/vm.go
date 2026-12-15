@@ -20,11 +20,19 @@ import (
 
 // Schema is the version of vm.json this ogvm writes. It also reads
 // LegacySchema, which has no resources: an ogvm that predates them must
-// not run a VM whose hardware it would not keep.
+// not run a VM whose hardware it would not keep; and ResourcesSchema,
+// which has no static addresses: an ogvm that predates them must not take
+// over a first boot that is giving them.
 const (
-	Schema       = 2
-	LegacySchema = 1
+	Schema          = 3
+	ResourcesSchema = 2
+	LegacySchema    = 1
 )
+
+// readable reports whether this ogvm reads vm.json's schema.
+func readable(schema int) bool {
+	return schema == Schema || schema == ResourcesSchema || schema == LegacySchema
+}
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
 // VM's permanent identity, hardware and pins, and its first-boot
@@ -93,6 +101,14 @@ type Provisioning struct {
 	Hostname string `json:"hostname,omitempty"`
 	// Complete: every step is done and the console was logged out.
 	Complete bool `json:"complete,omitempty"`
+}
+
+// String describes the address, as in "net3 10.0.1.2/30 via 10.0.1.1".
+func (a Address) String() string {
+	if a.Gateway != "" {
+		return a.Port + " " + a.Address + " via " + a.Gateway
+	}
+	return a.Port + " " + a.Address
 }
 
 // Address is a static address that provisioning gives a port.
@@ -197,8 +213,8 @@ func Load(dir string) (*VM, error) {
 	if err := json.Unmarshal(data, &vm); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if vm.Schema != Schema && vm.Schema != LegacySchema {
-		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d and %d)", path, vm.Schema, LegacySchema, Schema)
+	if !readable(vm.Schema) {
+		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d to %d)", path, vm.Schema, LegacySchema, Schema)
 	}
 	if err := vm.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -208,9 +224,9 @@ func Load(dir string) (*VM, error) {
 
 func (vm *VM) validate() error {
 	switch {
-	case vm.Schema != Schema && vm.Schema != LegacySchema:
-		return fmt.Errorf("schema %d is neither %d nor %d", vm.Schema, LegacySchema, Schema)
-	case (vm.Schema == Schema) != (vm.Resources != nil):
+	case !readable(vm.Schema):
+		return fmt.Errorf("schema %d is not %d to %d", vm.Schema, LegacySchema, Schema)
+	case (vm.Schema != LegacySchema) != (vm.Resources != nil):
 		return fmt.Errorf("schema %d with resources %v", vm.Schema, vm.Resources != nil)
 	case !idPattern.MatchString(vm.ID):
 		return errors.New("invalid instance ID")
@@ -250,6 +266,11 @@ func (vm *VM) validate() error {
 
 // Save atomically replaces dir's vm.json.
 func (vm *VM) Save(dir string) error {
+	// What this ogvm writes is its own schema, once it has resources to
+	// record.
+	if vm.Resources != nil && readable(vm.Schema) {
+		vm.Schema = Schema
+	}
 	if err := vm.validate(); err != nil {
 		return err
 	}

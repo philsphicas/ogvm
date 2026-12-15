@@ -243,7 +243,7 @@ func show(out io.Writer, dir string) error {
 	case p.Complete:
 		given := ""
 		for _, a := range p.Addresses {
-			given += ", " + address(a)
+			given += ", " + a.String()
 		}
 		row("Provisioning", "complete: root password set%s, hostname %s", given, p.Hostname)
 	default:
@@ -253,7 +253,7 @@ func show(out io.Writer, dir string) error {
 		}
 		for _, a := range p.Addresses {
 			if a.Applied {
-				done = append(done, address(a))
+				done = append(done, a.String())
 			}
 		}
 		if p.Hostname != "" {
@@ -353,14 +353,6 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 		label = "connected when last observed"
 	}
 	return ports + "; " + label + ": " + strings.Join(names, ", ")
-}
-
-// address describes a static address that provisioning gives.
-func address(a vmdir.Address) string {
-	if a.Gateway != "" {
-		return fmt.Sprintf("%s %s via %s", a.Port, a.Address, a.Gateway)
-	}
-	return a.Port + " " + a.Address
 }
 
 func short(sum string) string {

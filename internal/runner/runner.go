@@ -368,13 +368,9 @@ func toRecorded(addrs []config.Address) []vmdir.Address {
 
 // addressesText describes addresses, as in "net3 10.0.1.2/30 via 10.0.1.1".
 func addressesText(addrs []vmdir.Address) string {
-	var parts []string
-	for _, a := range addrs {
-		text := a.Port + " " + a.Address
-		if a.Gateway != "" {
-			text += " via " + a.Gateway
-		}
-		parts = append(parts, text)
+	parts := make([]string, len(addrs))
+	for i, a := range addrs {
+		parts[i] = a.String()
 	}
 	return strings.Join(parts, ", ")
 }

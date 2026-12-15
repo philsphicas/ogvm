@@ -217,7 +217,7 @@ func TestVMRoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":                  func(vm *VM) { vm.Schema = 3 },
+		"schema":                  func(vm *VM) { vm.Schema = 4 },
 		"schema 1 with resources": func(vm *VM) { vm.Schema = LegacySchema },
 		"no resources":            func(vm *VM) { vm.Resources = nil },
 		"ID":                      func(vm *VM) { vm.ID = "../x" },
@@ -382,5 +382,27 @@ func TestLoadLegacySchema(t *testing.T) {
 	got, err := Load(dir)
 	if err != nil || got.Resources != nil {
 		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestSchemaUpgradesOnSave(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Schema = ResourcesSchema
+	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Schema != ResourcesSchema {
+		t.Fatal(got, err)
+	}
+	if err := got.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = Load(dir); err != nil || got.Schema != Schema {
+		t.Fatal(got, err)
+	}
+	if (Address{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}).String() != "net3 10.0.1.2/30 via 10.0.1.1" {
+		t.Fatal("String")
 	}
 }
