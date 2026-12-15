@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -243,6 +244,19 @@ func TestPrepareChecksPortsFirst(t *testing.T) {
 		}
 		if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
 			t.Errorf("%s: prepared %v", env, entries)
+		}
+	}
+	// A startup config that cannot be read, or is for another model.
+	for value, want := range map[string]string{
+		filepath.Join(t.TempDir(), "missing.cfg"):                   config.EnvStartupConfig,
+		"SKU=\"OM2216\"\nogcli update services/lldp <<'END'\nEND\n": "this VM is a OM2248-10G",
+	} {
+		r, _ := testRunner(t, map[string]string{config.EnvModel: "OM2248-10G", config.EnvStartupConfig: value})
+		if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%.20q: %v", value, err)
+		}
+		if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
+			t.Errorf("%.20q: prepared %v", value, entries)
 		}
 	}
 	// A node name that cannot be the hostname, without OGVM_HOSTNAME.

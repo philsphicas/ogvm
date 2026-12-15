@@ -858,7 +858,7 @@ func (r *runner) planProvisioning(m *machine) error {
 	if (p.StartupConfigApplied || p.StartupConfigPartial) && r.settings.StartupConfig != "" && r.startupConfigSum() != p.StartupConfig {
 		r.logf("note: %s is ignored: first-boot provisioning already %s", config.EnvStartupConfig, startupConfigText(p))
 	}
-	plan, err := r.provisioningPlan(p, m.model, m.vm.Firmware.Version)
+	plan, err := r.provisioningPlan(p, m.model)
 	if err != nil {
 		return err
 	}
@@ -873,10 +873,11 @@ func (r *runner) optingOut(p vmdir.Provisioning) bool {
 }
 
 // provisioningPlan returns what pending first-boot provisioning p, not
-// opted out of, sets on a guest of model mod running firmware version
-// (empty if not yet known), from its records and the settings, which it
-// checks.
-func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model, version string) (provision.Plan, error) {
+// opted out of, sets on a guest of model mod, from its records and the
+// settings, which it checks. A startup config's VERSION line is checked
+// only as the VM is prepared, with the bundle it first boots: an upgrade
+// may change it since, which the firmware's own check then sees.
+func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provision.Plan, error) {
 	// Only the steps still to do need their settings.
 	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: mod.FactoryStatic}
 	if !p.AddressesDone && p.Addresses == nil {
@@ -914,7 +915,7 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model, version
 		if err != nil {
 			return provision.Plan{}, err
 		}
-		if err := config.CheckStartupConfig(startup, mod.Name, version); err != nil {
+		if err := config.CheckStartupConfig(startup, mod.Name, ""); err != nil {
 			return provision.Plan{}, err
 		}
 		plan.StartupConfig = startup

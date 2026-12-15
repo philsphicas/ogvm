@@ -99,16 +99,15 @@ func (r *runner) hello() {
 	}
 	name := r.settings.Model
 	var provisioning vmdir.Provisioning
-	version := ""
 	if vm, err := vmdir.Load(r.dir); err == nil {
-		name, provisioning, version = vm.Model, vm.Provisioning, vm.Firmware.Version
+		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
 	if err != nil || r.settings.CheckPorts(m) != nil {
 		return
 	}
 	if !provisioning.Complete && !r.optingOut(provisioning) {
-		if _, err := r.provisioningPlan(provisioning, m, version); err != nil {
+		if _, err := r.provisioningPlan(provisioning, m); err != nil {
 			return
 		}
 	}

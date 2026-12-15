@@ -339,8 +339,9 @@ uses it.
   gave stay unless the startup config changes those connections.
 - A header of `VERSION="..."` and `SKU="..."` lines, which `ogcli export` writes first,
   makes `ogcli import` refuse the config unless they name the firmware's version and the
-  model. ogvm checks them before the VM boots. Without them, `ogcli import` does not
-  check the model and version.
+  model. ogvm checks them as it creates the VM, before building its disk (and the SKU
+  on later runs too, while provisioning is pending). Without them, `ogcli import` does
+  not check the model and version.
 - Lines starting with `#`, blank lines and CRLF line endings are fine.
 - In a command with `--secrets=obfuscate`, as `ogcli export` writes them, secrets must
   be obfuscated, as an export has them; without it, they may be given in clear. Users'

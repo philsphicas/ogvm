@@ -17,6 +17,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/fdt"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
@@ -43,8 +44,15 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := s.CheckProvisioning(); err != nil {
 		return nil, err
 	}
+	var startup []byte
 	if !s.OptOut {
 		if _, err := s.GuestHostname(r.node); err != nil {
+			return nil, err
+		}
+		if startup, err = s.LoadStartupConfig(provision.MaxStartupConfig); err != nil {
+			return nil, err
+		}
+		if err := config.CheckStartupConfig(startup, m.Name, ""); err != nil {
 			return nil, err
 		}
 	}
@@ -97,6 +105,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	if manifest.Platform != m.Platform {
 		return nil, fmt.Errorf("the bundle is %s firmware, but %s is a %s model", manifest.Platform, m.Name, m.Platform)
+	}
+	if err := config.CheckStartupConfig(startup, m.Name, manifest.Version); err != nil {
+		return nil, err
 	}
 	if m.Platform == model.CM8100 {
 		// The firmware's kernel needs its ogvm kernel, checked before the
