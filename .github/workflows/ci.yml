@@ -22,6 +22,11 @@ jobs:
         run: go vet ./...
       - name: go test -race
         run: go test -race ./...
+      - name: Container link plumbing (as root, in network namespaces of its own)
+        run: |
+          go test -c -o netwire.test ./internal/netwire
+          # The privileged tests must run here, not skip.
+          sudo OGVM_TEST_PRIVILEGED=1 ./netwire.test -test.v
       - name: golangci-lint
         uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
         with:
@@ -39,7 +44,8 @@ jobs:
           image=$(sed -n 's/^ARG GO_IMAGE=//p' container/Dockerfile)
           test -n "$image"
           docker run --rm -v "$PWD:/src" -w /src "$image" sh -ec '
-            tdnf install -y -q e2fsprogs squashfs-tools
+            # gawk: the provisioning tests run the ogcli pipelines of the guest.
+            tdnf install -y -q e2fsprogs gawk squashfs-tools
             # The checkout belongs to another user; go build stamps it with git.
             git config --global --add safe.directory /src
             go version

@@ -1,6 +1,7 @@
 // Package provision runs first-boot provisioning: one console transaction
-// that logs in as root, does the firmware's forced password change, sets the
-// hostname and logs out again, confirming the logout.
+// that logs in as root, does the firmware's forced password change, gives
+// ports their static addresses, sets the hostname and logs out again,
+// confirming the logout.
 package provision
 
 import (
@@ -8,9 +9,12 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net"
+	"net/netip"
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -39,6 +43,12 @@ type Progress struct {
 	PendingRootPassword string
 	// RootPassword is the password set, once the password step is done.
 	RootPassword string
+	// Addresses are the static addresses the address step gives, recorded
+	// as it starts, so that an interrupted step resumes with them; each
+	// records whether it was given.
+	Addresses []Address
+	// AddressesDone: the address step is done.
+	AddressesDone bool
 	// Hostname is the hostname set, once the hostname step is done.
 	Hostname string
 	// Complete: every step is done and the console was logged out.
@@ -48,8 +58,37 @@ type Progress struct {
 // Plan is what to provision.
 type Plan struct {
 	RootPassword string
-	Hostname     string
+	// Addresses are the static addresses to give ports.
+	Addresses []Address
+	// FactoryStatic is the port with the factory's static address,
+	// FactoryAddress.
+	FactoryStatic string
+	Hostname      string
 }
+
+// Address is a static IPv4 address for a port, with an optional gateway.
+type Address struct {
+	Port    string
+	Prefix  netip.Prefix
+	Gateway netip.Addr
+	// Connection is the id of the connection being updated, recorded
+	// before it is, so that a resumed step updates the same one however
+	// far the update got.
+	Connection string
+	// Applied: the guest has it.
+	Applied bool
+}
+
+func (a Address) String() string {
+	if a.Gateway.IsValid() {
+		return fmt.Sprintf("%s %s via %s", a.Port, a.Prefix, a.Gateway)
+	}
+	return fmt.Sprintf("%s %s", a.Port, a.Prefix)
+}
+
+// FactoryAddress is the factory's static address, on the model's
+// FactoryStatic port.
+var FactoryAddress = netip.MustParsePrefix("192.168.0.1/24")
 
 // Timeouts bound each wait.
 type Timeouts struct {
@@ -124,6 +163,8 @@ type session struct {
 // been changed by an interrupted run. If it fails after logging in, it logs
 // out; if it cannot confirm that, it returns a ShellOpenError.
 func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progress) error, logf func(string, ...any)) error {
+	// The caller's record of the addresses is its own.
+	progress.Addresses = slices.Clone(progress.Addresses)
 	s := &session{c: c, t: t, progress: progress, record: record, logf: logf}
 	if progress.Complete {
 		return nil
@@ -132,6 +173,11 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 	// answer one prompt: refuse anything else before touching the console.
 	if !config.ValidHostname(plan.Hostname) {
 		return fmt.Errorf("invalid hostname %q", plan.Hostname)
+	}
+	for _, a := range append(slices.Clone(plan.Addresses), progress.Addresses...) {
+		if !portName.MatchString(a.Port) || !a.Prefix.IsValid() || !a.Prefix.Addr().Is4() || a.Gateway.IsValid() && !a.Gateway.Is4() {
+			return fmt.Errorf("invalid address %s", a)
+		}
 	}
 	for _, password := range []string{plan.RootPassword, progress.PendingRootPassword, progress.RootPassword} {
 		if !utf8.ValidString(password) || strings.ContainsFunc(password, unicode.IsControl) {
@@ -151,7 +197,7 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 			return &ShellOpenError{err}
 		}
 		s.progress.Complete = true
-		return s.record(s.progress)
+		return s.save()
 	}
 	// Never leave a root shell behind a failure.
 	var open *ShellOpenError
@@ -279,7 +325,7 @@ func (s *session) login(plan Plan) error {
 				}
 				s.logf("first boot: the root password was already set")
 				s.progress.RootPassword, s.progress.PendingRootPassword = password, ""
-				return s.record(s.progress)
+				return s.save()
 			}
 			return nil
 		case 1:
@@ -341,7 +387,7 @@ func (s *session) forcedChange(password string) error {
 		if n == len(steps)-1 {
 			// The retyped password makes the change.
 			s.progress.PendingRootPassword = password
-			if err := s.record(s.progress); err != nil {
+			if err := s.save(); err != nil {
 				return s.abandon(err)
 			}
 		}
@@ -377,7 +423,7 @@ func (s *session) forcedChange(password string) error {
 	}
 	s.shell = true
 	s.progress.RootPassword, s.progress.PendingRootPassword = password, ""
-	return s.record(s.progress)
+	return s.save()
 }
 
 // passwd sets root's password with passwd, for a factory login without a
@@ -402,7 +448,7 @@ func (s *session) passwd(password string) error {
 		return s.abandon(&RejectedError{rejection(s.last, "")})
 	}
 	s.progress.PendingRootPassword = password
-	if err := s.record(s.progress); err != nil {
+	if err := s.save(); err != nil {
 		return s.abandon(err)
 	}
 	if err := s.send(password); err != nil {
@@ -415,11 +461,16 @@ func (s *session) passwd(password string) error {
 		return s.abandon(&RejectedError{rejection(s.last, "")})
 	}
 	s.progress.RootPassword, s.progress.PendingRootPassword = password, ""
-	return s.record(s.progress)
+	return s.save()
 }
 
 // configure applies the steps that need a root shell.
 func (s *session) configure(plan Plan) error {
+	if !s.progress.AddressesDone {
+		if err := s.addresses(plan); err != nil {
+			return err
+		}
+	}
 	if s.progress.Hostname != "" {
 		return nil
 	}
@@ -435,7 +486,207 @@ func (s *session) configure(plan Plan) error {
 		return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
 	}
 	s.progress.Hostname = plan.Hostname
-	return s.record(s.progress)
+	return s.save()
+}
+
+// save records the progress, as a copy.
+func (s *session) save() error {
+	p := s.progress
+	p.Addresses = slices.Clone(p.Addresses)
+	return s.record(p)
+}
+
+// portName is what a port's name can be.
+var portName = regexp.MustCompile(`^net[1-9][0-9]?$`)
+
+// addresses gives each port its static address. On the factory-static port
+// it updates the factory's static connection; elsewhere it creates one.
+// DHCP, IPv6 and every other connection are left alone, and so are firewall
+// zones.
+func (s *session) addresses(plan Plan) error {
+	if s.progress.Addresses == nil && len(plan.Addresses) > 0 {
+		s.progress.Addresses = slices.Clone(plan.Addresses)
+		if err := s.save(); err != nil {
+			return err
+		}
+	}
+	for i := range s.progress.Addresses {
+		a := &s.progress.Addresses[i]
+		if a.Applied {
+			continue
+		}
+		s.logf("first boot: giving %s", a)
+		if err := s.address(a, plan.FactoryStatic); err != nil {
+			return fmt.Errorf("giving %s: %w", a, err)
+		}
+		a.Applied = true
+		if err := s.save(); err != nil {
+			return err
+		}
+	}
+	s.progress.AddressesDone = true
+	return s.save()
+}
+
+// connection is a network connection, as ogcli reports it.
+type connection struct {
+	id, mode, physif          string
+	address, netmask, gateway string
+}
+
+// listConns lists the network connections compactly, one line each
+// ("C id=... mode=... physif=..." and the static settings), then their
+// count ("N 7"), so that a long list cannot be cut short unnoticed. With
+// pipefail, it fails if ogcli does.
+const listConns = `(set -o pipefail; ogcli get conns | awk -F'"' '` +
+	`/^ogcli get conn /{if(n++)print c; c="C"; next} ` +
+	`/^  (id|mode|physif|ipv4_static_settings[.](address|netmask|gateway))="[^" ]*"$/{k=$1; sub(/^  /,"",k); sub(/=$/,"",k); c=c" "k"="$2} ` +
+	`END{if(n)print c; print "N " n+0}')`
+
+var (
+	connLine  = regexp.MustCompile(`^C(?: [a-z0-9_.]+=[^ ]*)*$`)
+	countLine = regexp.MustCompile(`^N ([0-9]+)$`)
+)
+
+// connections lists the guest's network connections.
+func (s *session) connections() ([]connection, error) {
+	out, err := s.command(listConns)
+	if err != nil {
+		return nil, err
+	}
+	var conns []connection
+	count := -1
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if m := countLine.FindStringSubmatch(line); m != nil {
+			count, _ = strconv.Atoi(m[1])
+			continue
+		}
+		if !connLine.MatchString(line) {
+			continue
+		}
+		var c connection
+		for _, field := range strings.Fields(line)[1:] {
+			key, value, _ := strings.Cut(field, "=")
+			switch key {
+			case "id":
+				c.id = value
+			case "mode":
+				c.mode = value
+			case "physif":
+				c.physif = value
+			case "ipv4_static_settings.address":
+				c.address = value
+			case "ipv4_static_settings.netmask":
+				c.netmask = value
+			case "ipv4_static_settings.gateway":
+				c.gateway = value
+			}
+		}
+		conns = append(conns, c)
+	}
+	switch {
+	case count < 0:
+		return nil, fmt.Errorf("the list of network connections has no count, so it cannot be known whole (%d listed)", len(conns))
+	case count != len(conns):
+		return nil, fmt.Errorf("the list of network connections was cut short (%d of %d)", len(conns), count)
+	case count == 0:
+		return nil, errors.New("ogcli lists no network connections")
+	}
+	return conns, nil
+}
+
+// connID is what a connection's id can be: it goes into a command line,
+// and vm.json records it.
+var connID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
+// address gives a port a static address, and reads it back.
+func (s *session) address(a *Address, factoryStatic string) error {
+	conns, err := s.connections()
+	if err != nil {
+		return err
+	}
+	addr, mask := a.Prefix.Addr().String(), netmask(a.Prefix.Bits())
+	// The connection to update: the one an interrupted step chose, else one
+	// with this address already, whatever its netmask (an earlier
+	// configuration), else, on the factory-static port, the factory's.
+	var target *connection
+	for i, c := range conns {
+		if a.Connection != "" && c.id == a.Connection && c.physif == a.Port && c.mode == "static" {
+			target = &conns[i]
+			break
+		}
+	}
+	if a.Connection != "" && target == nil {
+		return fmt.Errorf("the connection %s, which an earlier attempt was updating, is gone", a.Connection)
+	}
+	for i, c := range conns {
+		if target == nil && c.physif == a.Port && c.mode == "static" && c.address == addr {
+			target = &conns[i]
+			break
+		}
+	}
+	if target == nil && a.Port == factoryStatic {
+		for i, c := range conns {
+			if c.physif == a.Port && c.mode == "static" && c.address == FactoryAddress.Addr().String() && c.netmask == netmask(FactoryAddress.Bits()) {
+				target = &conns[i]
+				break
+			}
+		}
+	}
+	settings := fmt.Sprintf(`ipv4_static_settings.address=\"%s\" ipv4_static_settings.netmask=\"%s\"`, addr, mask)
+	gateway := ""
+	if a.Gateway.IsValid() {
+		gateway = a.Gateway.String()
+	}
+	if gateway != "" || target != nil && target.gateway != "" {
+		settings += fmt.Sprintf(` ipv4_static_settings.gateway=\"%s\"`, gateway)
+	}
+	if target != nil {
+		if !connID.MatchString(target.id) {
+			return fmt.Errorf("unexpected connection id %q", target.id)
+		}
+		if a.Connection != target.id {
+			a.Connection = target.id
+			if err := s.save(); err != nil {
+				return err
+			}
+		}
+		_, err = s.command(fmt.Sprintf(`ogcli update conn %s %s`, target.id, settings))
+	} else {
+		_, err = s.command(fmt.Sprintf(`ogcli create conn mode=\"static\" physif=\"%s\" %s`, a.Port, settings))
+	}
+	if err != nil {
+		return err
+	}
+	if conns, err = s.connections(); err != nil {
+		return fmt.Errorf("reading it back: %w", err)
+	}
+	given := false
+	for _, c := range conns {
+		if c.physif != a.Port || c.mode != "static" {
+			continue
+		}
+		// An update must have taken in the connection updated.
+		if c.address == addr && c.netmask == mask && c.gateway == gateway && (target == nil || c.id == target.id) {
+			given = true
+		} else if a.Port == factoryStatic && a.Prefix != FactoryAddress &&
+			c.address == FactoryAddress.Addr().String() && c.netmask == netmask(FactoryAddress.Bits()) {
+			// Another static connection there, as a user may have
+			// made, leaves the factory's in place.
+			return fmt.Errorf("%s still has the factory address %s, in connection %s", a.Port, FactoryAddress, c.id)
+		}
+	}
+	if !given {
+		return errors.New("ogcli does not report it after setting it")
+	}
+	return nil
+}
+
+// netmask returns the dotted netmask of a prefix length.
+func netmask(bits int) string {
+	m := net.CIDRMask(bits, 32)
+	return net.IP(m).String()
 }
 
 // command runs a shell command and returns its output; it fails unless the
