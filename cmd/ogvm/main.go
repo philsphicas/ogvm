@@ -209,7 +209,7 @@ func show(out io.Writer, dir string) error {
 		for i, port := range m.Ports {
 			row(port.Name, "%s, MAC %s, not cabled", port.Description, vm.MAC(i))
 		}
-		row("Serial ports", "%s", serialPorts(m.SerialPorts, status))
+		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
 	p := vm.Provisioning
 	switch {
@@ -280,8 +280,9 @@ func show(out io.Writer, dir string) error {
 	return nil
 }
 
-// serialPorts describes the serial ports as the last run served them.
-func serialPorts(count int, status *vmdir.Status) string {
+// serialPorts describes the serial ports as the last run served them;
+// alive reports whether that run's runner is still running.
+func serialPorts(count int, status *vmdir.Status, alive bool) string {
 	switch {
 	case count == 0:
 		return "none"
@@ -290,15 +291,23 @@ func serialPorts(count int, status *vmdir.Status) string {
 	case status.SerialPorts == "":
 		return fmt.Sprintf("%d, empty jacks (served only with /consoles mounted)", count)
 	}
-	connected := "none connected"
-	if len(status.ConnectedPorts) > 0 {
-		names := make([]string, len(status.ConnectedPorts))
-		for i, n := range status.ConnectedPorts {
-			names[i] = serial.Name(n)
-		}
-		connected = "connected: " + strings.Join(names, ", ")
+	ports := fmt.Sprintf("%d, %s/port01.sock-%s", count, status.SerialPorts, serial.Socket(count))
+	switch {
+	case len(status.ConnectedPorts) == 0 && alive:
+		return ports + "; none connected"
+	case len(status.ConnectedPorts) == 0:
+		return ports
 	}
-	return fmt.Sprintf("%d, %s/port01.sock-%s; %s", count, status.SerialPorts, serial.Socket(count), connected)
+	names := make([]string, len(status.ConnectedPorts))
+	for i, n := range status.ConnectedPorts {
+		names[i] = serial.Name(n)
+	}
+	label := "connected"
+	if !alive {
+		// Such as after the runner was killed.
+		label = "connected when last observed"
+	}
+	return ports + "; " + label + ": " + strings.Join(names, ", ")
 }
 
 func short(sum string) string {

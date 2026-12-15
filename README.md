@@ -108,6 +108,8 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   (anything written would reach the device at the other end of the cable).
 - `ogvm run` owns the sockets, so a cable stays plugged in across guest reboots. While the
   guest isn't running, input is discarded.
+- There's no flow control: up to 1 MiB waits for a side that isn't taking data, and
+  beyond that it's dropped, so one side never holds up the other.
 - Natively, and in a container with `/consoles` mounted (or `OGVM_CONSOLES` set), the
   ports listen. In a container without either, nothing outside could reach them, so they
   are empty jacks.
