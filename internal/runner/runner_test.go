@@ -824,3 +824,53 @@ func TestFirmware(t *testing.T) {
 		t.Fatalf("unreadable image bundle: %v", err)
 	}
 }
+
+func TestUnsealFailure(t *testing.T) {
+	for wrote, want := range map[diskWrites]bool{diskUnknown: true, diskUnwritten: true, diskWritten: false} {
+		if got := unsealFailure(wrote); got != want {
+			t.Errorf("%v: got %v", wrote, got)
+		}
+	}
+}
+
+func TestStampDisk(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "disk.qcow2")
+	if err := os.WriteFile(path, make([]byte, 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := stampDisk(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again, err := stampDisk(path); err != nil || again.changedFrom(before) {
+		t.Fatalf("an untouched image changed: %v", err)
+	}
+	// An overwrite in place, which leaves the size as it was.
+	f, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	if _, err := f.WriteAt([]byte("x"), 100); err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if after, err := stampDisk(path); err != nil || !after.changedFrom(before) {
+		t.Fatalf("a write went unseen: %v", err)
+	}
+	if _, err := stampDisk(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatal("stamped a missing image")
+	}
+}
+
+func TestQuietRestartError(t *testing.T) {
+	for wrote, want := range map[diskWrites]string{
+		diskUnwritten: "or writing to its disk;",
+		diskUnknown:   "could not tell whether it wrote",
+	} {
+		err := quietRestartError("platypus_0", "/data/logs", wrote)
+		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
+			t.Errorf("%v: %v", wrote, err)
+		}
+	}
+}
