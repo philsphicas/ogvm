@@ -23,6 +23,7 @@ jobs:
       - name: go test -race
         run: |
           # qemu-utils: the boot-attempt tests build qcow2 disks.
+          sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-utils >/dev/null
           go test -race ./...
       - name: Container link plumbing (as root, in network namespaces of its own)
