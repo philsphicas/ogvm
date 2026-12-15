@@ -97,7 +97,12 @@ var specs = map[Platform]Spec{
 		Emulator: "qemu-system-arm", TPMDevice: "tpm-tis-device", Console: "ttyAMA0,115200",
 		// The ogvm kernel has every firmware module built in, and the
 		// firmware's modules, built for its own kernel, must never load
-		// into it. Emulation is slow: units get ten minutes to start, and
+		// into it. modules_disabled still lets the kernel run modprobe
+		// thousands of times during first-boot configuration. Give it a
+		// non-executable path: an empty sysctl on the kernel command line
+		// leaves /sbin/modprobe in place.
+		//
+		// Emulation is slow: units get ten minutes to start, and
 		// devices ten minutes to appear, not 90 seconds (on a busy host,
 		// udev can still be naming the serial ports minutes after systemd
 		// starts waiting for the TPM). CPU vulnerability mitigations and mmap
@@ -105,8 +110,10 @@ var specs = map[Platform]Spec{
 		// emulated boots about 40% of their time. Kernel messages carry
 		// their time, as on OM2200, so that ogvm tells them apart from the
 		// firmware's output.
-		KernelOptions: "sysctl.kernel.modules_disabled=1 systemd.mask=systemd-modules-load.service " +
-			"systemd.default_timeout_start_sec=600 systemd.default_device_timeout_sec=600 mitigations=off norandmaps printk.time=1",
+		KernelOptions: "sysctl.kernel.modules_disabled=1 sysctl.kernel.modprobe=/dev/null " +
+			"systemd.mask=systemd-modules-load.service " +
+			"systemd.default_timeout_start_sec=600 systemd.default_device_timeout_sec=600 " +
+			"mitigations=off norandmaps printk.time=1",
 		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
 		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
 		DiskBytes:  8 * gib,
