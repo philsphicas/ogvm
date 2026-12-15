@@ -24,6 +24,7 @@ func goldenMachine(t *testing.T, r *runner, env map[string]string) *machine {
 	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
 	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
 	vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, &vmdir.Golden{State: vmdir.GoldenMaking}
+	vm.NeverBooted = true
 	if err := vm.Save(r.dir); err != nil {
 		t.Fatal(err)
 	}
@@ -58,8 +59,8 @@ func TestFinishGolden(t *testing.T) {
 	}
 	diskSum, _, _ := fsutil.HashRegular(m.disk, math.MaxInt32)
 	tpmSum, _, _ := fsutil.HashRegular(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), 1024)
-	if g := vm.Golden; g.State != vmdir.GoldenMade || g.DiskSHA256 != diskSum || g.TPMSHA256 != tpmSum {
-		t.Fatalf("got %+v", g)
+	if g := vm.Golden; g.State != vmdir.GoldenMade || g.DiskSHA256 != diskSum || g.TPMSHA256 != tpmSum || vm.NeverBooted {
+		t.Fatalf("got %+v, never booted %v", g, vm.NeverBooted)
 	}
 
 	// Not made: the slot not marked booted, or a stop.

@@ -58,6 +58,8 @@ func (r *runner) finishGolden(ctx context.Context, m *machine, slot string) erro
 		return fmt.Errorf("stopped before the golden image was made: remove %s and make it again", r.dir)
 	}
 	next := *m.vm
+	// Its slot booted, and it never boots again to record that itself.
+	next.NeverBooted = false
 	next.Golden = &vmdir.Golden{State: vmdir.GoldenMade, Made: time.Now().UTC(), DiskSHA256: sums[0], TPMSHA256: sums[1]}
 	if err := next.Save(r.dir); err != nil {
 		return errors.Join(errors.New("making the golden image"), err)

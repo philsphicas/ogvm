@@ -206,6 +206,9 @@ func Run(ctx context.Context, o Options) (err error) {
 		if vm.Golden != nil && vm.Golden.State == vmdir.GoldenMade {
 			return refuseGolden(r.dir, vm)
 		}
+		if r.settings.GoldenMake && vm.Golden == nil {
+			return goldenMakeOnAVM(r.dir)
+		}
 	}
 	r.hello()
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
@@ -269,6 +272,12 @@ func refuseGolden(dir string, vm *vmdir.VM) error {
 	return fmt.Errorf("%s is a golden image, which never runs, so that its clones stay valid", dir)
 }
 
+// goldenMakeOnAVM is the error for OGVM_GOLDEN_MAKE on dir, which holds a
+// VM.
+func goldenMakeOnAVM(dir string) error {
+	return fmt.Errorf("%s makes a golden image in an empty directory, but %s holds a VM", config.EnvGoldenMake, dir)
+}
+
 // unrelated is the error for a directory that is not ogvm's.
 func unrelated(dir string, unexpected []string) error {
 	return fmt.Errorf("%s is neither empty nor an ogvm VM directory (it has %s); use an empty directory", dir, strings.Join(unexpected, ", "))
@@ -294,7 +303,7 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 			return nil, err
 		}
 		if r.settings.GoldenMake {
-			return nil, fmt.Errorf("%s makes a golden image in an empty directory, but %s holds a VM", config.EnvGoldenMake, r.dir)
+			return nil, goldenMakeOnAVM(r.dir)
 		}
 	}
 	// The directory is ogvm's: clean up after interruptions, and publish.
@@ -680,6 +689,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	pruneLogs(filepath.Join(r.dir, vmdir.LogsDir), 10)
 	consoleSocket := filepath.Join(consoles, "console.sock")
 	m.broker = console.New()
+	if m.making {
+		m.broker.HeldNotice = "\r\n[ogvm] Making a golden image: ogvm holds the console until it powers the guest off at its first login prompt; your input is discarded.\r\n"
+		m.broker.ReleasedNotice = "\r\n[ogvm] The golden image's first boot is over; the guest has stopped.\r\n"
+	}
 	m.broker.LogError = func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }
 	if err := m.broker.Listen(consoleSocket, 0o660); err != nil {
 		return fmt.Errorf("console: %w", err)

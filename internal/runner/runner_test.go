@@ -936,4 +936,14 @@ func TestGoldenMakeNeedsAnEmptyDirectory(t *testing.T) {
 	if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), config.EnvGoldenMake) {
 		t.Fatalf("a VM was taken for a golden image: %v", err)
 	}
+	// Run refuses it before it changes anything, such as the container's
+	// networking or the lock.
+	before := snapshot(t, r.dir)
+	options := Options{Dir: r.dir, Env: map[string]string{config.EnvGoldenMake: "1", config.EnvAssets: t.TempDir()}, Log: io.Discard}
+	if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), config.EnvGoldenMake) {
+		t.Fatalf("Run: %v", err)
+	}
+	if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+		t.Fatalf("Run changed the directory: %v, now %v", before, after)
+	}
 }
