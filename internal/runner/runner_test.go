@@ -931,6 +931,18 @@ func TestGoldenImagesNeverRun(t *testing.T) {
 			}
 			continue
 		}
+		// So does the container's root supervisor, before it owns the
+		// directory or makes the console directory.
+		consoles := filepath.Join(t.TempDir(), "consoles")
+		if _, err := Supervise(r.dir, map[string]string{config.EnvConsoles: consoles}, nil); err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("Supervise: %v", err)
+		}
+		if _, err := os.Lstat(consoles); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Supervise made the console directory: %v", err)
+		}
+		if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+			t.Fatalf("Supervise changed the directory: %v, now %v", before, after)
+		}
 		// Run refuses a made one before taking the lock, which it would
 		// create in a directory that is typically read-only: with no lock,
 		// and with one.
