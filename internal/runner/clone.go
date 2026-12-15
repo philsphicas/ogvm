@@ -77,6 +77,19 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if err := r.cloneConflict(golden); err != nil {
 		return nil, err
 	}
+	// A firmware image's clones are of its own bundle's golden images.
+	if _, err := os.Lstat(bakedFirmware); err == nil {
+		sum, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", firmwareSource(bakedFirmware), err)
+		}
+		if sum != golden.Firmware.BundleSHA256 {
+			return nil, fmt.Errorf("the golden image %s was made from another bundle (firmware %s) than this image's own (%s); use an image without firmware, or this image's own golden image",
+				s.Golden, golden.Firmware.Version, bakedFirmware)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	if s.Firmware != "" {
 		sum, _, err := fsutil.HashRegular(s.Firmware, bundle.MaxBytes)
 		if err != nil {
@@ -98,9 +111,13 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		if _, err := s.GuestHostname(r.node); err != nil {
 			return nil, err
 		}
-		// cloneConflict checked it.
+		// What is used is what is checked: the file may have changed
+		// since cloneConflict read it.
 		startup, err := s.LoadStartupConfig(provision.MaxStartupConfig)
 		if err != nil {
+			return nil, err
+		}
+		if err := config.CheckStartupConfig(startup, golden.Model, golden.Firmware.Version); err != nil {
 			return nil, err
 		}
 		r.prepared = startup

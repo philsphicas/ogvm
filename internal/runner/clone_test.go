@@ -223,6 +223,16 @@ func TestPrepareCloneRefuses(t *testing.T) {
 		"another model":   {env: map[string]string{config.EnvModel: "OM2216"}, want: "is a OM2248-10G"},
 		"other resources": {env: map[string]string{config.EnvCPUs: "2"}, want: "which its clones keep"},
 		"a missing asset": {change: func(vm *vmdir.VM) { vm.Assets.BIOSSHA256 = other }, want: "needs an ogvm whose asset store has it"},
+		"another firmware image": {
+			prepare: func(t *testing.T, golden string) {
+				baked := filepath.Join(t.TempDir(), "firmware.raucb")
+				writeFile(t, baked, []byte("another bundle"), 0o444)
+				saved := bakedFirmware
+				bakedFirmware = baked
+				t.Cleanup(func() { bakedFirmware = saved })
+			},
+			want: "than this image's own",
+		},
 		"a slot not marked booted": {
 			prepare: func(t *testing.T, golden string) {
 				// The disk of a new VM, as the golden image recorded it.
