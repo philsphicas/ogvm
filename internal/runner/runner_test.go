@@ -307,6 +307,8 @@ func TestBootOutput(t *testing.T) {
 		"\r\r\r\nom2248-10g login: ":                                true,
 		"Welcome\r\n":                                               true,
 		strings.Repeat("x", 300):                                    true,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nreboot: Restarting system\r\n": false,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nlogin: ":                       true,
 	} {
 		o := &bootOutput{}
 		// Output arrives in pieces.
@@ -316,5 +318,28 @@ func TestBootOutput(t *testing.T) {
 		if got := o.spoke(); got != want {
 			t.Errorf("%q: got %v", output, got)
 		}
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{ writes int }
+
+func (f *failingWriter) Write([]byte) (int, error) {
+	f.writes++
+	return 0, errors.New("disk full")
+}
+
+func TestWatchedLogSurvivesLogFailures(t *testing.T) {
+	o := &bootOutput{}
+	log := &failingWriter{}
+	var reported []error
+	w := &watchedLog{watch: o, log: log, failed: func(err error) { reported = append(reported, err) }}
+	for _, s := range []string{"[ 1.0] early\r\n", "login: "} {
+		if n, err := w.Write([]byte(s)); err != nil || n != len(s) {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	if !o.spoke() || log.writes != 1 || len(reported) != 1 {
+		t.Fatalf("spoke %v, %d log writes, reported %v", o.spoke(), log.writes, reported)
 	}
 }

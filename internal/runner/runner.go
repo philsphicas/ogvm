@@ -691,9 +691,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
 		return 0, "", err
 	}
-	// The watcher sees all output, even if writing the log fails.
 	m.output = &bootOutput{}
-	consoleLog := io.MultiWriter(m.output, serialLog)
+	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
@@ -910,6 +910,31 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 }
 
+// watchedLog passes console output to a watcher and to the serial log. The
+// watcher sees all of it: a failed log write is reported once, and the log
+// is then left alone, but the writer never fails.
+type watchedLog struct {
+	watch  io.Writer
+	log    io.Writer
+	failed func(error)
+	broken bool
+}
+
+func (w *watchedLog) Write(p []byte) (int, error) {
+	_, _ = w.watch.Write(p)
+	if !w.broken {
+		n, err := w.log.Write(p)
+		if err == nil && n < len(p) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			w.broken = true
+			w.failed(fmt.Errorf("writing the serial log: %w", err))
+		}
+	}
+	return len(p), nil
+}
+
 // bootOutput watches a boot's console output for anything but kernel
 // messages and the kernel's restart notice: the guest userspace speaking.
 // The firmware prints nothing else before its login prompt, and nothing at
@@ -918,6 +943,8 @@ type bootOutput struct {
 	mu     sync.Mutex
 	line   []byte
 	spoken bool
+	// skipping: the rest of an overlong kernel message is ignored.
+	skipping bool
 }
 
 // kernelLine matches a kernel message, or the kernel's notice as it
@@ -932,13 +959,18 @@ func (o *bootOutput) Write(p []byte) (int, error) {
 			break
 		}
 		if b != '\n' && b != '\r' {
-			if len(o.line) < 256 {
+			switch {
+			case o.skipping:
+			case len(o.line) < 256:
 				o.line = append(o.line, b)
-			} else {
-				o.spoken = true
+			default:
+				// Judge an overlong line by its start.
+				o.endLine()
+				o.skipping = !o.spoken
 			}
 			continue
 		}
+		o.skipping = false
 		o.endLine()
 	}
 	return len(p), nil
