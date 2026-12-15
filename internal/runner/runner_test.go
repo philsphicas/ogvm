@@ -881,3 +881,38 @@ func TestQuietRestartErrorAfterARetry(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestGoldenImagesNeverRun(t *testing.T) {
+	for _, golden := range []*vmdir.Golden{
+		{State: vmdir.GoldenMaking},
+		{State: vmdir.GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: strings.Repeat("1", 64), TPMSHA256: strings.Repeat("2", 64)},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		vm := testVM()
+		vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+		vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+		vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+		vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+		vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, golden
+		if err := vm.Save(r.dir); err != nil {
+			t.Fatal(err)
+		}
+		before, err := os.ReadDir(r.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("%s: %v", golden.State, err)
+		}
+		// Run refuses it before taking the lock, which it would create.
+		var log bytes.Buffer
+		err = Run(context.Background(), Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: &log})
+		if err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("%s: Run: %v", golden.State, err)
+		}
+		// Nothing changed: not even the status or the lock.
+		if after, err := os.ReadDir(r.dir); err != nil || len(after) != len(before) {
+			t.Fatalf("%s: the directory changed: %v", golden.State, err)
+		}
+	}
+}

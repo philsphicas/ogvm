@@ -195,12 +195,19 @@ func Run(ctx context.Context, o Options) (err error) {
 		return err
 	}
 	r.hello()
-	// Refuse an unrelated directory before creating the lock in it; open
-	// checks again under the lock.
+	// Refuse an unrelated directory, or a golden image (typically
+	// read-only), before creating the lock in it; open checks again under
+	// the lock.
 	if state, unexpected, err := vmdir.Inspect(r.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	} else if err == nil && state == vmdir.Unrelated {
 		return unrelated(r.dir, unexpected)
+	} else if err == nil && state == vmdir.Complete {
+		if vm, err := vmdir.Load(r.dir); err == nil {
+			if err := refuseGolden(r.dir, vm); err != nil {
+				return err
+			}
+		}
 	}
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return err
@@ -257,6 +264,18 @@ func onlyCancellation(err error) bool {
 	return err == context.Canceled
 }
 
+// refuseGolden refuses to run a golden image, vm in dir: running it would
+// change it under its clones.
+func refuseGolden(dir string, vm *vmdir.VM) error {
+	switch {
+	case vm.Golden == nil:
+		return nil
+	case vm.Golden.State == vmdir.GoldenMaking:
+		return fmt.Errorf("%s is a golden image whose making did not finish: remove it and make the golden image again", dir)
+	}
+	return fmt.Errorf("%s is a golden image, which never runs, so that its clones stay valid", dir)
+}
+
 // unrelated is the error for a directory that is not ogvm's.
 func unrelated(dir string, unexpected []string) error {
 	return fmt.Errorf("%s is neither empty nor an ogvm VM directory (it has %s); use an empty directory", dir, strings.Join(unexpected, ", "))
@@ -275,6 +294,10 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	var vm *vmdir.VM
 	if state == vmdir.Complete {
 		if vm, err = vmdir.Load(r.dir); err != nil {
+			return nil, err
+		}
+		// Before anything in the directory changes.
+		if err := refuseGolden(r.dir, vm); err != nil {
 			return nil, err
 		}
 	}
