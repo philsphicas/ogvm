@@ -24,7 +24,7 @@ import (
 
 func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 	t.Helper()
-	settings, _, err := config.Parse(env)
+	settings, _, err := config.Parse(env, false)
 	if err != nil {
 		t.Fatal(err)
 	}

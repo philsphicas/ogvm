@@ -49,6 +49,8 @@ Environment:
   OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
   OGVM_CPUS           vCPUs, instead of the model's.
   OGVM_MEMORY         Memory in MiB, instead of the model's.
+  OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
+                      tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_DIR            The VM directory.
   OGVM_CONSOLES       The directory for console.sock.
   OGVM_ASSETS         The asset store (QEMU, BIOS).
@@ -201,10 +203,31 @@ func show(out io.Writer, dir string) error {
 	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
 	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
 	row("Assets", "QEMU %s, BIOS %s", vm.Assets.QEMU, short(vm.Assets.BIOSSHA256))
+	status, err := vmdir.ReadStatus(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	m, modelErr := model.Lookup(vm.Model)
 	if modelErr == nil {
+		wiring := map[string]vmdir.PortStatus{}
+		if status != nil {
+			for _, p := range status.Ports {
+				wiring[p.Name] = p
+			}
+		}
 		for i, port := range m.Ports {
-			row(port.Name, "%s, MAC %s, not cabled", port.Description, vm.MAC(i))
+			text := fmt.Sprintf("%s, MAC %s", port.Description, vm.MAC(i))
+			if p, ok := wiring[port.Name]; ok {
+				link, carrier := p.Link, "no carrier"
+				if link == "" {
+					link = "no link"
+				}
+				if p.Carrier {
+					carrier = "carrier"
+				}
+				text += fmt.Sprintf("; %s, %s", link, carrier)
+			}
+			row(port.Name, "%s", text)
 		}
 		row("Serial ports", "%d, not cabled", m.SerialPorts)
 	}
@@ -227,13 +250,9 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
-	status, err := vmdir.ReadStatus(dir)
-	if errors.Is(err, os.ErrNotExist) {
+	if status == nil {
 		row("State", "never run")
 		return nil
-	}
-	if err != nil {
-		return err
 	}
 	label := "last observed "
 	if status.Alive() {

@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -98,7 +99,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	defer runtime.UnlockOSThread()
 	r := &runner{dir: o.Dir, env: o.Env, inContainer: o.InContainer, version: o.Version, log: o.Log}
 	var warnings []string
-	r.settings, warnings, err = config.Parse(o.Env)
+	r.settings, warnings, err = config.Parse(o.Env, o.InContainer)
 	for _, w := range warnings {
 		r.logf("warning: %s", w)
 	}
@@ -320,6 +321,11 @@ type machine struct {
 	// held is a provisioning session that may have left a root shell on
 	// the console; the boot's cleanup releases it once the guest is gone.
 	held *console.Session
+	// ports are the network ports' wiring.
+	ports []port
+	// provisioned is whether first-boot provisioning is done, as the boot
+	// loop knows it: the provisioning goroutine updates vm.
+	provisioned bool
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
@@ -336,6 +342,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return err
 	}
 	if err := r.planProvisioning(m); err != nil {
+		return err
+	}
+	if err := r.wire(m); err != nil {
 		return err
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
@@ -410,10 +419,21 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return fmt.Errorf("console: %w", err)
 	}
 	defer m.broker.Close()
+	ports := m.portStatus()
 	r.publish(func(s *vmdir.Status) {
-		s.Console, s.CPUs, s.MemoryMiB, s.State = consoleSocket, m.cpus, m.mem, vmdir.StateStarting
+		s.Console, s.CPUs, s.MemoryMiB, s.State, s.Ports = consoleSocket, m.cpus, m.mem, vmdir.StateStarting, ports
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket)
+	held := false
+	for _, p := range m.ports {
+		if p.linked {
+			r.logf("%s: %s", p.name, p.link)
+			held = held || !vm.Provisioning.Complete
+		}
+	}
+	if held {
+		r.logf("the links have no carrier until first-boot provisioning is done")
+	}
 	failures := 0
 	for boot := 1; ; boot++ {
 		if ctx.Err() != nil {
@@ -539,6 +559,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		r.clearCarrier(m)
 		if serial != nil {
 			select {
 			case <-attached:
@@ -630,7 +651,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		macs[i] = m.vm.MAC(i)
 	}
 	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
-		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs}.Args()
+		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs,
+		Backends: m.backends()}.Args()
 	if err != nil {
 		return 0, "", err
 	}
@@ -692,14 +714,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 		return 0, "", err
 	}
-	// No port is cabled: every link is down.
-	for i := range m.model.Ports {
-		if _, err := call("set_link", map[string]any{"name": qemu.NIC(i), "up": false}); err != nil {
-			if ctx.Err() != nil {
-				return stop()
-			}
-			return 0, "", err
+	// No provisioning runs yet.
+	m.provisioned = m.vm.Provisioning.Complete
+	if err := r.setCarrier(m, call); err != nil {
+		if ctx.Err() != nil {
+			return stop()
 		}
+		return 0, "", err
 	}
 	// The broker reads the console from before the guest starts.
 	if serial, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
@@ -756,6 +777,27 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case res := <-provisioned:
 			provisioned = nil
 			r.finishProvisioning(res, m)
+			// The provisioning goroutine is done with vm.
+			m.provisioned = m.vm.Provisioning.Complete
+			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
+				if err := r.setCarrier(m, call); err != nil {
+					if ctx.Err() != nil {
+						return stop()
+					}
+					var refused *qemu.Error
+					if !errors.As(err, &refused) {
+						// QMP is closing, as when the guest resets
+						// now, or stuck: closed, its end is handled
+						// below either way.
+						q.Close()
+						continue
+					}
+					// QEMU is stopped by the cleanup: the attempt is undone.
+					stopped = true
+					return 0, "", err
+				}
+				r.logf("the links have carrier")
+			}
 		case <-tpmDone:
 			tpmDone = nil
 			if reason == "" && !vm.Exited() {

@@ -115,3 +115,38 @@ func TestVPD(t *testing.T) {
 		t.Fatalf("entry %x", ro[:10])
 	}
 }
+
+func TestArgsBackends(t *testing.T) {
+	m := testMachine(t)
+	m.Backends = []Backend{
+		{NAT: &NAT{Subnet: NATSubnet(0), Forwards: []Forward{{2222, 22}, {8443, 443}}}},
+		{},
+		{TAP: "og1-net3"},
+	}
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"user,id=net1,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3,dhcpstart=10.0.2.15,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8443-:443",
+		"hubport,id=net2,hubid=1",
+		"tap,id=net3,ifname=og1-net3,script=no,downscript=no",
+	}
+	if got := option(args, "-netdev"); strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("netdevs\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if NATSubnet(2).String() != "10.0.4.0/24" {
+		t.Fatal(NATSubnet(2))
+	}
+	for _, bad := range [][]Backend{
+		{{TAP: "a,b"}, {}, {}},
+		{{TAP: "t0", NAT: &NAT{Subnet: NATSubnet(0)}}, {}, {}},
+		{{NAT: &NAT{Subnet: NATSubnet(0), Forwards: []Forward{{0, 22}}}}, {}, {}},
+		{{}, {}},
+	} {
+		m.Backends = bad
+		if _, err := m.Args(); err == nil {
+			t.Errorf("%+v accepted", bad)
+		}
+	}
+}
