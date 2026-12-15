@@ -160,6 +160,9 @@ type Wirer struct {
 	failed map[string]failure
 	// noted are the interfaces already reported as not connected.
 	noted map[string]bool
+	// stale maps a port to interfaces it was wired with whose redirect
+	// to its TAP is not yet removed; the port is not wired meanwhile.
+	stale map[string][]int
 }
 
 type pair struct{ link, tap int }
@@ -178,7 +181,7 @@ var retry = 30 * time.Second
 // interface to the port's TAP, which CreateTAPs made.
 func New(ports []string, privileged bool, logf func(string, ...any)) *Wirer {
 	return &Wirer{ports: ports, privileged: privileged, logf: logf,
-		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}}
+		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[string][]int{}}
 }
 
 // Reconcile wires each port whose interface is present and not yet wired,
@@ -202,17 +205,17 @@ func (w *Wirer) Reconcile() ([]State, error) {
 
 func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 	s := State{Port: p}
-	if old, ok := w.wired[p]; ok && (link == nil || link.Attrs().Index != old.link) {
-		// The interface is gone, or another has its name: an old one
-		// still there (renamed) must not reach the VM any more.
+	if old, ok := w.wired[p]; ok && (link == nil || link.Attrs().Index != old.link || tap == nil || tap.Attrs().Index != old.tap) {
+		// The interface is gone, or another has its name, or the TAP is
+		// gone: an old interface still there (renamed) must not reach
+		// the VM any more, nor lead to a TAP that is gone.
 		delete(w.wired, p)
-		if renamed, err := netlink.LinkByIndex(old.link); err == nil {
-			_ = clearIngress(renamed)
-		}
-		if tap != nil && tap.Attrs().Index == old.tap {
-			_ = clearIngress(tap)
+		w.stale[p] = append(w.stale[p], old.link)
+		if tap != nil {
+			_ = unredirect(tap)
 		}
 	}
+	w.unwireStale(p)
 	if link == nil {
 		delete(w.failed, p)
 		return s
@@ -227,6 +230,10 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		s.Error = "its TAP " + TAPName(p) + " is missing"
 		return s
 	}
+	if len(w.stale[p]) > 0 {
+		s.Error = fmt.Sprintf("an earlier interface (index %d) still leads to the VM, and its redirect cannot be removed", w.stale[p][0])
+		return s
+	}
 	current := pair{attrs.Index, tap.Attrs().Index}
 	// Wired once is not enough: the redirects must still be there.
 	if w.wired[p] != current || !redirects(link, tap) || !redirects(tap, link) {
@@ -236,8 +243,10 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		}
 		if err := wire(link, tap); err != nil {
 			// Nothing half-wired stays.
-			_ = clearIngress(link)
-			_ = clearIngress(tap)
+			if unredirect(link) != nil {
+				w.stale[p] = append(w.stale[p], current.link)
+			}
+			_ = unredirect(tap)
 			s.Error = err.Error()
 			w.failed[p] = failure{current.link, s.Error, time.Now()}
 			delete(w.wired, p)
@@ -315,116 +324,136 @@ func wire(link, tap netlink.Link) error {
 	return redirect(tap, link)
 }
 
-// redirect replaces from's ingress filters with one that redirects every
-// frame to the egress of to.
-func redirect(from, to netlink.Link) error {
-	if err := clearIngress(from); err != nil {
-		return err
-	}
-	name := from.Attrs().Name
-	ingress := &netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: from.Attrs().Index,
-		Handle: netlink.MakeHandle(0xffff, 0), Parent: netlink.HANDLE_INGRESS}}
-	if err := netlink.QdiscAdd(ingress); err != nil {
-		return fmt.Errorf("adding an ingress qdisc to %s: %w", name, err)
-	}
-	filter := &netlink.MatchAll{
-		FilterAttrs: netlink.FilterAttrs{LinkIndex: from.Attrs().Index, Parent: netlink.MakeHandle(0xffff, 0),
-			Priority: 1, Protocol: unix.ETH_P_ALL},
-		Actions: []netlink.Action{netlink.NewMirredAction(to.Attrs().Index)},
-	}
-	if err := netlink.FilterAdd(filter); err != nil {
-		return fmt.Errorf("redirecting %s to %s: %w", name, to.Attrs().Name, err)
-	}
-	return nil
-}
+// priority is the priority of the wiring's filters: a filter at it on an
+// interface's ingress is the wiring's; any other is left alone.
+const priority = 0x4f47
 
-// ingress is the parent of ingress filters.
-var ingress = netlink.MakeHandle(0xffff, 0)
+// ingressParent is the parent of an ingress qdisc's filters.
+var ingressParent = netlink.MakeHandle(0xffff, 0)
 
-// redirects reports whether from's ingress redirects frames to to.
-func redirects(from, to netlink.Link) bool {
-	filters, err := netlink.FilterList(from, ingress)
-	if err != nil {
-		return false
-	}
-	for _, f := range filters {
-		m, ok := f.(*netlink.MatchAll)
-		if !ok {
-			continue
-		}
-		for _, a := range m.Actions {
-			// Every frame, of every protocol.
-			if r, ok := a.(*netlink.MirredAction); ok && r.Ifindex == to.Attrs().Index && r.MirredAction == netlink.TCA_EGRESS_REDIR &&
-				m.Protocol == unix.ETH_P_ALL {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// ownIngress reports whether link's ingress filters are all redirects, as
-// the wiring installs; anything else is someone else's.
-func ownIngress(link netlink.Link) (bool, error) {
-	filters, err := netlink.FilterList(link, ingress)
-	if err != nil {
-		return false, fmt.Errorf("listing the ingress filters of %s: %w", link.Attrs().Name, err)
-	}
-	for _, f := range filters {
-		m, ok := f.(*netlink.MatchAll)
-		if !ok || len(m.Actions) != 1 {
-			return false, nil
-		}
-		if r, ok := m.Actions[0].(*netlink.MirredAction); !ok || r.MirredAction != netlink.TCA_EGRESS_REDIR {
-			return false, nil
-		}
-	}
-	return true, nil
-}
-
-// clearIngress removes link's ingress qdisc, and with it its filters, if
-// they are only redirects. A clsact qdisc, which holds the ingress hook
-// too, is someone else's, with egress filters of its own. Either way, what
-// is not the wiring's is left alone, and makes wiring fail.
-func clearIngress(link netlink.Link) error {
+// hook returns the parent of link's ingress filters: a clsact qdisc's or
+// an ingress qdisc's. With add, it adds an ingress qdisc if there is
+// neither; else it returns false.
+func hook(link netlink.Link, add bool) (uint32, bool, error) {
 	qdiscs, err := netlink.QdiscList(link)
 	if err != nil {
-		return fmt.Errorf("listing the qdiscs of %s: %w", link.Attrs().Name, err)
+		return 0, false, fmt.Errorf("listing the qdiscs of %s: %w", link.Attrs().Name, err)
 	}
 	for _, q := range qdiscs {
-		if q.Type() == "clsact" {
-			return fmt.Errorf("%s has a clsact qdisc, whose ingress hook the wiring needs", link.Attrs().Name)
+		switch q.Type() {
+		case "clsact":
+			return netlink.HANDLE_MIN_INGRESS, true, nil
+		case "ingress":
+			return ingressParent, true, nil
 		}
-		if q.Type() == "ingress" {
-			// Only redirects, such as the wiring's, are removed with it.
-			if own, err := ownIngress(link); err != nil {
-				return err
-			} else if !own {
-				return fmt.Errorf("%s has ingress filters of its own, which the wiring would remove", link.Attrs().Name)
-			}
-			if err := netlink.QdiscDel(q); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) {
-				return fmt.Errorf("removing the ingress qdisc of %s: %w", link.Attrs().Name, err)
-			}
+	}
+	if !add {
+		return 0, false, nil
+	}
+	qdisc := &netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: link.Attrs().Index, Handle: ingressParent, Parent: netlink.HANDLE_INGRESS}}
+	if err := netlink.QdiscAdd(qdisc); err != nil {
+		return 0, false, fmt.Errorf("adding an ingress qdisc to %s: %w", link.Attrs().Name, err)
+	}
+	return ingressParent, true, nil
+}
+
+// ours returns the wiring's filters on link's ingress.
+func ours(link netlink.Link) ([]netlink.Filter, error) {
+	parent, ok, err := hook(link, false)
+	if err != nil || !ok {
+		return nil, err
+	}
+	filters, err := netlink.FilterList(link, parent)
+	if err != nil {
+		return nil, fmt.Errorf("listing the ingress filters of %s: %w", link.Attrs().Name, err)
+	}
+	var own []netlink.Filter
+	for _, f := range filters {
+		if f.Attrs().Priority == priority {
+			own = append(own, f)
+		}
+	}
+	return own, nil
+}
+
+// unredirect removes the wiring's filters from link's ingress, wherever
+// they lead, and nothing else.
+func unredirect(link netlink.Link) error {
+	own, err := ours(link)
+	if err != nil {
+		return err
+	}
+	for _, f := range own {
+		if err := netlink.FilterDel(f); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("removing a redirect from %s: %w", link.Attrs().Name, err)
 		}
 	}
 	return nil
+}
+
+// redirect makes the wiring's filter on from's ingress redirect every frame
+// to the egress of to. Other filters stay.
+func redirect(from, to netlink.Link) error {
+	if err := unredirect(from); err != nil {
+		return err
+	}
+	parent, _, err := hook(from, true)
+	if err != nil {
+		return err
+	}
+	filter := &netlink.MatchAll{
+		FilterAttrs: netlink.FilterAttrs{LinkIndex: from.Attrs().Index, Parent: parent, Priority: priority, Protocol: unix.ETH_P_ALL},
+		Actions:     []netlink.Action{netlink.NewMirredAction(to.Attrs().Index)},
+	}
+	if err := netlink.FilterAdd(filter); err != nil {
+		return fmt.Errorf("redirecting %s to %s: %w", from.Attrs().Name, to.Attrs().Name, err)
+	}
+	return nil
+}
+
+// redirects reports whether the wiring's filter on from's ingress
+// redirects every frame, of every protocol, to to.
+func redirects(from, to netlink.Link) bool {
+	own, err := ours(from)
+	if err != nil || len(own) != 1 {
+		return false
+	}
+	m, ok := own[0].(*netlink.MatchAll)
+	if !ok || m.Protocol != unix.ETH_P_ALL || len(m.Actions) != 1 {
+		return false
+	}
+	r, ok := m.Actions[0].(*netlink.MirredAction)
+	return ok && r.MirredAction == netlink.TCA_EGRESS_REDIR && r.Ifindex == to.Attrs().Index
 }
 
 // addrGenModeNone is IN6_ADDR_GEN_MODE_NONE: no IPv6 link-local address.
 const addrGenModeNone = 1
 
+// unwireStale removes the redirects of interfaces port p was wired with
+// before, as far as it can.
+func (w *Wirer) unwireStale(p string) {
+	var left []int
+	for _, index := range w.stale[p] {
+		if link, err := netlink.LinkByIndex(index); err == nil && unredirect(link) != nil {
+			left = append(left, index)
+		}
+	}
+	if len(left) == 0 {
+		delete(w.stale, p)
+		return
+	}
+	w.stale[p] = left
+}
+
 // unwire removes the redirects from the interfaces it wired, which outlive
 // their TAPs.
 func (w *Wirer) unwire() {
 	for p, pair := range w.wired {
-		link, err := netlink.LinkByIndex(pair.link)
-		if err != nil {
-			continue
-		}
-		if tap, err := netlink.LinkByIndex(pair.tap); err == nil && redirects(link, tap) {
-			_ = clearIngress(link)
-		}
+		w.stale[p] = append(w.stale[p], pair.link)
 		delete(w.wired, p)
+	}
+	for p := range w.stale {
+		w.unwireStale(p)
 	}
 }
 
