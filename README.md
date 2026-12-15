@@ -166,6 +166,34 @@ OGVM_NET1_LINK=nat:ssh=2222,https=8443 ogvm run og1
 ssh -p 2222 root@127.0.0.1
 ```
 
+### How the firmware uses its ports
+
+Observed on an OM2248-10G with firmware 25.11.9.
+
+**Routing.** For each port `netn` with a gateway, the firmware installs a default route:
+with metric 110000000+n for a static gateway (`OGVM_NETn_GATEWAY`), 111000000+n for one
+learned by DHCP. So a static gateway wins over any DHCP default, and among DHCP defaults
+the lowest-numbered port's wins. This holds at boot, across DHCP renewals and after a
+reboot. When the port with the static gateway lost carrier, its address and routes were
+withdrawn and the best DHCP default took over; they returned with the carrier. The firmware also keeps a routing table
+per port, selected by firewall mark.
+
+**Reachability.** SSH (22) and HTTPS (443) answer on every port, in both firewall zones,
+at static and DHCP addresses alike; HTTP (80) does not.
+
+| Port | Zone | Direct: SSH, HTTPS | `nat` forwards: SSH, HTTPS |
+|---|---|---|---|
+| `net1` | `wan` | yes, yes | yes, yes |
+| `net2` | `lan` | yes, yes | yes, yes |
+| `net3` | `wan` | yes, yes | yes, yes |
+
+On `nat`, the guest also reaches out (DNS and HTTPS through QEMU). Keep static addresses
+out of the `nat` subnets (10.0.2.0/24 to 10.0.4.0/24): an address that overlaps another
+port's `nat` subnet sends that port's replies out of the wrong port.
+
+**LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
+enabled=true` turns it on). LLDP frames pass the container's links both ways.
+
 ## The VM directory
 
 | Entry | |
@@ -323,8 +351,19 @@ OGVM_MODEL=OM2248-10G OGVM_FIRMWARE=/path/to/bundle.raucb ../build/ogvm run
 
 ## Development
 
-`make test` runs `go vet` and the tests, `make lint` runs golangci-lint. Tests that need
-firmware are not part of this repository.
+`make test` runs `go vet` and the tests, `make lint` runs golangci-lint. The test of the
+container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a
+network namespace of its own; CI runs it with `sudo`.
+
+Tests that need firmware run only with a bundle you supply.
+[`test/e2e/network.sh`](test/e2e/network.sh) runs an OM2248-10G in containerlab with Linux
+peers and checks static addresses, ping, SSH and LLDP through its links, a link added after
+boot, a peer going down and up, and a link removed and added again:
+
+```sh
+make image
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/network.sh
+```
 
 ## License
 
