@@ -1,0 +1,13 @@
+# ogvm's read-only assets, pinned by SHA256. container/fetch-assets.sh
+# downloads each into an asset store (the container image's /usr/share/ogvm)
+# and checks it; ogvm checks the installed files again before it uses them.
+#
+# qemu BUILD URL ARCHIVE_SHA256 BUILD_MANIFEST_SHA256
+#   A build of ogvm's QEMU (github.com/philsphicas/ogvm-qemu), installed as
+#   qemu/BUILD. Its build manifest lists the SHA256 of every file.
+qemu 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
+#
+# bios NAME URL SHA256
+#   The OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
+#   bios/SHA256.bin.
+bios seabios-vpd-v0.1.0 https://github.com/philsphicas/seabios-vpd/releases/download/v0.1.0/bios-vpd.bin c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f
