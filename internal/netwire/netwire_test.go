@@ -22,7 +22,7 @@ func TestCheckPorts(t *testing.T) {
 	if err := CheckPorts([]string{"net1", "net2", "net3"}); err != nil {
 		t.Fatal(err)
 	}
-	for _, bad := range [][]string{nil, {"eth1"}, {"net0"}, {"net1", "net1"}, {"net1;"}, make([]string, 9)} {
+	for _, bad := range [][]string{nil, {"eth1"}, {"net0"}, {"net9"}, {"net10"}, {"net1", "net1"}, {"net1;"}, make([]string, 9)} {
 		if CheckPorts(bad) == nil {
 			t.Errorf("%q accepted", bad)
 		}
@@ -51,9 +51,22 @@ func TestWiring(t *testing.T) {
 		}
 		return
 	}
-	ports := []string{"net1", "net2"}
-	if err := CreateTAPs(ports, 0, 0); err != nil {
+	// An interface that is not a TAP is never taken for one.
+	if err := netlink.LinkAdd(&netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: TAPName("net3")}}); err != nil {
 		t.Fatal(err)
+	}
+	if created, err := CreateTAPs([]string{"net2", "net3"}, 0, 0); err == nil || created != nil {
+		t.Fatalf("created %v: %v", created, err)
+	}
+	if _, err := netlink.LinkByName(TAPName("net3")); err != nil {
+		t.Fatal("the other interface was removed")
+	}
+	if _, err := netlink.LinkByName(TAPName("net2")); err == nil {
+		t.Fatal("a TAP of a failed request was left")
+	}
+	ports := []string{"net1", "net2"}
+	if created, err := CreateTAPs(ports, 0, 0); err != nil || len(created) != 2 {
+		t.Fatal(created, err)
 	}
 	states := make(chan []State, 64)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -94,8 +107,8 @@ func TestWiring(t *testing.T) {
 	}
 	// The container's own stack stays off both.
 	for _, name := range []string{"net1", TAPName("net1")} {
-		if addrs, _ := netlink.AddrList(mustLink(t, name), netlink.FAMILY_V6); len(addrs) != 0 {
-			t.Errorf("%s has IPv6 addresses: %v", name, addrs)
+		if addrs, _ := netlink.AddrList(mustLink(t, name), netlink.FAMILY_ALL); len(addrs) != 0 {
+			t.Errorf("%s has addresses: %v", name, addrs)
 		}
 	}
 	checkFrames(t, "peer1", tap1)
@@ -109,6 +122,30 @@ func TestWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	await("net1's carrier on", func(s []State) bool { return s[0].Up() })
+
+	// A redirect that goes is restored.
+	if err := clearIngress(mustLink(t, TAPName("net1"))); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(resync + time.Second)
+	checkFrames(t, "peer1", tap1)
+
+	// Renamed: it no longer reaches the VM.
+	if err := netlink.LinkSetDown(mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(mustLink(t, "net1"), "old1"); err != nil {
+		t.Fatal(err)
+	}
+	await("net1 renamed", func(s []State) bool { return !s[0].Present })
+	if filters, _ := netlink.FilterList(mustLink(t, "old1"), ingress); len(filters) != 0 {
+		t.Fatalf("the renamed interface keeps %v", filters)
+	}
+	if err := netlink.LinkDel(mustLink(t, "old1")); err != nil {
+		t.Fatal(err)
+	}
+	addVeth(t, "net1", "peer1", 9500)
+	await("net1 wired after the rename", func(s []State) bool { return s[0].Up() })
 
 	// Removed, then added again.
 	if err := netlink.LinkDel(mustLink(t, "net1")); err != nil {
@@ -140,6 +177,10 @@ func addVeth(t *testing.T, name, peer string, mtu int) {
 	t.Helper()
 	veth := &netlink.Veth{LinkAttrs: netlink.LinkAttrs{Name: name, MTU: mtu}, PeerName: peer}
 	if err := netlink.LinkAdd(veth); err != nil {
+		t.Fatal(err)
+	}
+	// An address that the wiring removes.
+	if err := netlink.AddrAdd(mustLink(t, name), &netlink.Addr{IPNet: &net.IPNet{IP: net.IPv4(192, 0, 2, 1), Mask: net.CIDRMask(24, 32)}}); err != nil {
 		t.Fatal(err)
 	}
 	for _, n := range []string{name, peer} {

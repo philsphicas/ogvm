@@ -69,12 +69,11 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 	}
 	reply := message{TAPs: map[string]string{}}
 	privileged := true
-	if err := CreateTAPs(req.Ports, uid, gid); err != nil {
-		RemoveTAPs(req.Ports)
+	if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
 		privileged = false
 		reply = message{Unwired: err.Error()}
 	} else {
-		defer RemoveTAPs(req.Ports)
+		defer RemoveTAPs(created)
 		for _, p := range req.Ports {
 			reply.TAPs[p] = TAPName(p)
 		}

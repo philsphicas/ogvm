@@ -21,8 +21,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// portPattern is what a port's name can be.
-var portPattern = regexp.MustCompile(`^net[1-9][0-9]?$`)
+// portPattern is what a port's name can be: net1 to net8.
+var portPattern = regexp.MustCompile(`^net[1-8]$`)
 
 // MaxPorts bounds the ports one VM has.
 const MaxPorts = 8
@@ -63,23 +63,34 @@ func (s State) Up() bool { return s.Present && s.Wired && s.Carrier }
 
 // CreateTAPs creates a persistent TAP for each port, owned by uid and gid,
 // so that QEMU, running as them, can attach to it. A TAP left from an
-// earlier run is replaced.
-func CreateTAPs(ports []string, uid, gid int) error {
+// earlier run is replaced; any other interface with a TAP's name is an
+// error. It returns the TAPs it created, and removes them if it fails.
+func CreateTAPs(ports []string, uid, gid int) (created []string, err error) {
 	if err := CheckPorts(ports); err != nil {
-		return err
+		return nil, err
 	}
+	defer func() {
+		if err != nil {
+			RemoveTAPs(created)
+			created = nil
+		}
+	}()
 	for _, p := range ports {
 		name := TAPName(p)
 		if old, err := netlink.LinkByName(name); err == nil {
+			if old.Type() != "tuntap" {
+				return created, fmt.Errorf("the interface %s exists, and is not a TAP", name)
+			}
 			if err := netlink.LinkDel(old); err != nil {
-				return fmt.Errorf("removing the old %s: %w", name, err)
+				return created, fmt.Errorf("removing the old %s: %w", name, err)
 			}
 		}
 		tap := &netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: name}, Mode: netlink.TUNTAP_MODE_TAP,
 			Flags: netlink.TUNTAP_NO_PI | netlink.TUNTAP_ONE_QUEUE, Owner: uint32(uid), Group: uint32(gid)}
 		if err := netlink.LinkAdd(tap); err != nil {
-			return fmt.Errorf("creating %s: %w", name, err)
+			return created, fmt.Errorf("creating %s: %w", name, err)
 		}
+		created = append(created, name)
 		link, err := netlink.LinkByName(name)
 		if err == nil {
 			err = keepOff(link)
@@ -88,31 +99,43 @@ func CreateTAPs(ports []string, uid, gid int) error {
 			err = netlink.LinkSetUp(link)
 		}
 		if err != nil {
-			return fmt.Errorf("bringing %s up: %w", name, err)
+			return created, fmt.Errorf("bringing %s up: %w", name, err)
 		}
 	}
-	return nil
+	return created, nil
 }
 
-// keepOff keeps the container's own stack off link: link gets no IPv6
-// address, so the container sends nothing of its own on it.
+// keepOff keeps the container's own stack off link: link has no
+// addresses, and gets no IPv6 link-local one, so the container sends
+// nothing of its own on it.
 func keepOff(link netlink.Link) error {
+	name := link.Attrs().Name
 	if err := netlink.LinkSetIP6AddrGenMode(link, addrGenModeNone); err != nil &&
 		!errors.Is(err, unix.EAFNOSUPPORT) && !errors.Is(err, unix.EOPNOTSUPP) {
-		return fmt.Errorf("stopping IPv6 addresses on %s: %w", link.Attrs().Name, err)
+		return fmt.Errorf("stopping IPv6 addresses on %s: %w", name, err)
 	}
-	if addrs, err := netlink.AddrList(link, netlink.FAMILY_V6); err == nil {
-		for _, a := range addrs {
-			_ = netlink.AddrDel(link, &a)
+	return removeAddrs(link)
+}
+
+// removeAddrs removes link's addresses.
+func removeAddrs(link netlink.Link) error {
+	name := link.Attrs().Name
+	addrs, err := netlink.AddrList(link, netlink.FAMILY_ALL)
+	if err != nil {
+		return fmt.Errorf("listing the addresses of %s: %w", name, err)
+	}
+	for _, a := range addrs {
+		if err := netlink.AddrDel(link, &a); err != nil && !errors.Is(err, unix.EADDRNOTAVAIL) {
+			return fmt.Errorf("removing %s from %s: %w", a.IPNet, name, err)
 		}
 	}
 	return nil
 }
 
-// RemoveTAPs removes the ports' TAPs, and with them their filters.
-func RemoveTAPs(ports []string) {
-	for _, p := range ports {
-		if link, err := netlink.LinkByName(TAPName(p)); err == nil {
+// RemoveTAPs removes the named TAPs, and with them their filters.
+func RemoveTAPs(names []string) {
+	for _, name := range names {
+		if link, err := netlink.LinkByName(name); err == nil && link.Type() == "tuntap" {
 			_ = netlink.LinkDel(link)
 		}
 	}
@@ -138,7 +161,12 @@ type pair struct{ link, tap int }
 type failure struct {
 	link int
 	err  string
+	at   time.Time
 }
+
+// retry is how long a port whose wiring failed waits before it is tried
+// again, unless its interface changes first.
+const retry = 30 * time.Second
 
 // New returns a Wirer for ports. With privileged, it joins each port's
 // interface to the port's TAP, which CreateTAPs made.
@@ -168,14 +196,18 @@ func (w *Wirer) Reconcile() ([]State, error) {
 
 func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 	s := State{Port: p}
-	if link == nil {
-		if old, ok := w.wired[p]; ok {
-			delete(w.wired, p)
-			// The TAP's redirect leads nowhere now.
-			if tap != nil && tap.Attrs().Index == old.tap {
-				_ = clearIngress(tap)
-			}
+	if old, ok := w.wired[p]; ok && (link == nil || link.Attrs().Index != old.link) {
+		// The interface is gone, or another has its name: an old one
+		// still there (renamed) must not reach the VM any more.
+		delete(w.wired, p)
+		if renamed, err := netlink.LinkByIndex(old.link); err == nil {
+			_ = clearIngress(renamed)
 		}
+		if tap != nil && tap.Attrs().Index == old.tap {
+			_ = clearIngress(tap)
+		}
+	}
+	if link == nil {
 		delete(w.failed, p)
 		return s
 	}
@@ -190,14 +222,15 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		return s
 	}
 	current := pair{attrs.Index, tap.Attrs().Index}
-	if w.wired[p] != current {
-		if f, ok := w.failed[p]; ok && f.link == current.link {
+	// Wired once is not enough: the redirects must still be there.
+	if w.wired[p] != current || !redirects(link, tap) || !redirects(tap, link) {
+		if f, ok := w.failed[p]; ok && f.link == current.link && time.Since(f.at) < retry {
 			s.Error = f.err
 			return s
 		}
 		if err := wire(link, tap); err != nil {
 			s.Error = err.Error()
-			w.failed[p] = failure{current.link, s.Error}
+			w.failed[p] = failure{current.link, s.Error, time.Now()}
 			delete(w.wired, p)
 			return s
 		}
@@ -207,6 +240,12 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		if fresh, err := netlink.LinkByIndex(attrs.Index); err == nil {
 			attrs = fresh.Attrs()
 			s.Carrier = attrs.RawFlags&unix.IFF_LOWER_UP != 0 && attrs.Flags&net.FlagUp != 0
+		}
+	}
+	// An address added since is removed too.
+	for _, l := range []netlink.Link{link, tap} {
+		if err := removeAddrs(l); err != nil {
+			w.logf("warning: %v", err)
 		}
 	}
 	if tap.Attrs().MTU != attrs.MTU {
@@ -281,14 +320,39 @@ func redirect(from, to netlink.Link) error {
 	return nil
 }
 
-// clearIngress removes link's ingress qdisc, and with it its filters.
+// ingress is the parent of ingress filters.
+var ingress = netlink.MakeHandle(0xffff, 0)
+
+// redirects reports whether from's ingress redirects frames to to.
+func redirects(from, to netlink.Link) bool {
+	filters, err := netlink.FilterList(from, ingress)
+	if err != nil {
+		return false
+	}
+	for _, f := range filters {
+		m, ok := f.(*netlink.MatchAll)
+		if !ok {
+			continue
+		}
+		for _, a := range m.Actions {
+			if r, ok := a.(*netlink.MirredAction); ok && r.Ifindex == to.Attrs().Index && r.MirredAction == netlink.TCA_EGRESS_REDIR {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clearIngress removes link's ingress (or clsact) qdisc, and with it its
+// filters.
 func clearIngress(link netlink.Link) error {
 	qdiscs, err := netlink.QdiscList(link)
 	if err != nil {
 		return fmt.Errorf("listing the qdiscs of %s: %w", link.Attrs().Name, err)
 	}
 	for _, q := range qdiscs {
-		if q.Type() == "ingress" {
+		// clsact holds the ingress hook too.
+		if q.Type() == "ingress" || q.Type() == "clsact" {
 			if err := netlink.QdiscDel(q); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) {
 				return fmt.Errorf("removing the ingress qdisc of %s: %w", link.Attrs().Name, err)
 			}
