@@ -521,3 +521,31 @@ func TestOverlapping(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestLinksBesideNAT(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	r, _ := testRunner(t, map[string]string{})
+	r.inContainer = true
+	nat := qemu.Backend{NAT: &qemu.NAT{Subnet: qemu.NATSubnet(0)}}
+	mach := &machine{model: m, vm: testVM(), provisioned: true,
+		ports: []port{{name: "net1", backend: nat, linked: true}, {name: "net2"}, {name: "net3"}}}
+	// The supervisor follows only the other ports, net2 and net3.
+	if !r.applyLinks(mach, []netwire.State{{Port: "net2"}, {Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500}}, true, "") {
+		t.Fatal("no change")
+	}
+	if !mach.ports[0].linked || mach.ports[0].backend.NAT == nil || mach.ports[1].linked || !mach.ports[2].linked {
+		t.Fatalf("%+v", mach.ports)
+	}
+	links := map[string]bool{}
+	call := func(_ string, arguments any) (json.RawMessage, error) {
+		args := arguments.(map[string]any)
+		links[args["name"].(string)] = args["up"].(bool)
+		return nil, nil
+	}
+	if err := r.setCarrier(mach, call); err != nil {
+		t.Fatal(err)
+	}
+	if fmt.Sprint(links) != "map[nic0:true nic1:false nic2:true]" {
+		t.Fatal(links)
+	}
+}
