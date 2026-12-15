@@ -1,10 +1,13 @@
 name: Release
 
 # A v* tag (vX.Y.Z, or vX.Y.Z-PRE) publishes a candidate: the image
-# ghcr.io/OWNER/ogvm:X.Y.Z, also tagged candidate, and a GitHub release
-# (marked as a pre-release) with the binary from that image. latest and X.Y
-# move only when the promote workflow is run with the candidate's digest,
-# once it has passed the firmware tests.
+# ghcr.io/OWNER/ogvm:X.Y.Z, also tagged candidate while it is the newest,
+# and a GitHub release (marked as a pre-release) with the binary from that
+# image. latest and X.Y move only when the promote workflow is run with the
+# candidate's digest, once it has passed the firmware tests.
+#
+# A version is published once: a rerun reuses its image, and never changes
+# a release that has been promoted.
 
 on:
   push:
@@ -34,15 +37,33 @@ jobs:
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_OUTPUT"
-      - name: Build the image
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build or reuse the image
+        id: image
         env:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE: ${{ steps.version.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          docker build -f container/Dockerfile --build-arg VERSION="$VERSION" \
-            --label org.opencontainers.image.version="$VERSION" \
-            --label org.opencontainers.image.revision="$GITHUB_SHA" \
-            -t "$IMAGE:$VERSION" .
+          if [ "$(gh release view "$GITHUB_REF_NAME" --json isPrerelease --jq .isPrerelease 2>/dev/null)" = false ]; then
+            echo "::error::$GITHUB_REF_NAME has been promoted; it is not published again"
+            exit 1
+          fi
+          if digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}' 2>/dev/null); then
+            # Published by an earlier run: the same image, never a new build.
+            echo "reusing $IMAGE:$VERSION ($digest)"
+            docker pull -q "$IMAGE@$digest"
+            docker tag "$IMAGE@$digest" "$IMAGE:$VERSION"
+          else
+            docker build -f container/Dockerfile --build-arg VERSION="$VERSION" \
+              --label org.opencontainers.image.version="$VERSION" \
+              --label org.opencontainers.image.revision="$GITHUB_SHA" \
+              -t "$IMAGE:$VERSION" .
+            echo "built=true" >>"$GITHUB_OUTPUT"
+          fi
           test "$(docker run --rm "$IMAGE:$VERSION" version)" = "ogvm $VERSION"
           # The binary, exactly as in the image.
           container=$(docker create "$IMAGE:$VERSION")
@@ -54,15 +75,13 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE: ${{ steps.version.outputs.image }}
-          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BUILT: ${{ steps.image.outputs.built }}
         run: |
-          printf '%s\n' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$IMAGE:$VERSION"
+          if [ "$BUILT" = true ]; then
+            docker push "$IMAGE:$VERSION"
+          fi
           digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
           printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'
-          # candidate is the same image as the version's tag.
-          docker buildx imagetools create -t "$IMAGE:candidate" "$IMAGE@$digest"
-          test "$(docker buildx imagetools inspect "$IMAGE:candidate" --format '{{.Manifest.Digest}}')" = "$digest"
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Publish the release
         env:
@@ -79,7 +98,7 @@ jobs:
             *) echo "A release candidate: its image is promoted to \`latest\` and \`$(echo "$VERSION" | cut -d. -f1,2)\` once it has passed the firmware tests." ;;
             esac
             echo
-            echo "**Image:** \`$IMAGE:$VERSION\` (also \`candidate\` until the next release), digest \`$DIGEST\`:"
+            echo "**Image:** \`$IMAGE:$VERSION\`, digest \`$DIGEST\`:"
             echo
             echo '```'
             echo "docker pull $IMAGE@$DIGEST"
@@ -95,9 +114,29 @@ jobs:
             echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
           } >notes.md
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            # Still a pre-release (checked above); its binary is from the
+            # same image.
             gh release upload "$GITHUB_REF_NAME" "$binary" SHA256SUMS --clobber
             gh release edit "$GITHUB_REF_NAME" --notes-file notes.md
           else
             gh release create "$GITHUB_REF_NAME" --verify-tag --title "ogvm $VERSION" --notes-file notes.md \
               --prerelease --latest=false "$binary" SHA256SUMS
           fi
+      - name: Move candidate
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          # candidate is the newest version's image: an older tag, or one
+          # whose run finishes later, leaves it.
+          newest() { printf '%s\n' "$@" | sort -V | tail -n 1; }
+          current=
+          if docker pull -q "$IMAGE:candidate" >/dev/null 2>&1; then
+            current=$(docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' "$IMAGE:candidate")
+          fi
+          if [ -n "$current" ] && [ "$(newest "$current" "$VERSION")" != "$VERSION" ]; then
+            echo "candidate stays at $current, newer than $VERSION"
+            exit 0
+          fi
+          docker buildx imagetools create --prefer-index=false -t "$IMAGE:candidate" "$IMAGE@$DIGEST"

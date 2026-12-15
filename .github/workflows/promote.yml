@@ -49,8 +49,14 @@ jobs:
             echo "::error::$image:$version is not $DIGEST"
             exit 1
           fi
+          # Its release must exist before any tag moves.
+          if ! gh release view "v$version" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "::error::there is no release v$version to promote"
+            exit 1
+          fi
           minor=${version%.*}
-          docker buildx imagetools create -t "$image:$minor" -t "$image:latest" "$image@$DIGEST"
+          # A copy of the image, under its own digest, not an index of it.
+          docker buildx imagetools create --prefer-index=false -t "$image:$minor" -t "$image:latest" "$image@$DIGEST"
           for tag in "$minor" latest; do
             test "$(digest_of "$image:$tag")" = "$DIGEST"
           done
