@@ -577,6 +577,8 @@ type machine struct {
 	provisioned bool
 	// output watches the last boot's console output.
 	output *bootOutput
+	// wrote is whether the guest wrote to its disk in the last boot.
+	wrote diskWrites
 	// links follows the container's links.
 	links *netwire.Client
 }
@@ -774,11 +776,11 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 		if !good && m.output != nil && !m.output.spoke() {
-			// Booting on would use up the other slot's trial the same way.
-			return fmt.Errorf("the guest restarted without marking %s good, before printing anything but kernel messages (see the serial log in %s). "+
-				"The firmware does this when it cannot unseal its disk keys from the TPM, as after a change to the VM's virtual hardware or TPM state. "+
-				"Stopped so as not to use up the other slot's trial too; the next start boots the other slot if it is still good",
-				slot, filepath.Join(r.dir, vmdir.LogsDir))
+			if unsealFailure(m.wrote) {
+				// Booting on would use up the other slot's trial the same way.
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote)
+			}
+			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
 		if good {
 			failures = 0
@@ -1053,7 +1055,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
 		return 0, "", err
 	}
-	m.output = &bootOutput{}
+	m.output, m.wrote = &bootOutput{}, diskUnknown
 	consoleLog := &watchedLog{watch: m.output, log: serialLog,
 		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
@@ -1187,6 +1189,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err := sel.Started(m.rundir); err != nil {
 		return 0, "", err
 	}
+	// The disk as the guest finds it, to tell whether it writes to it.
+	before, stampErr := stampDisk(m.disk)
+	if stampErr != nil {
+		r.logf("warning: %v", stampErr)
+	}
 	// A stop that came meanwhile finds the guest not yet run: the next
 	// start restores the environment, rather than taking a new slot's
 	// trial as failed (disk.Recover).
@@ -1314,6 +1321,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:
+				if stampErr == nil {
+					after, err := stampDisk(m.disk)
+					switch {
+					case err != nil:
+						r.logf("warning: %v", err)
+					case after.changedFrom(before):
+						m.wrote = diskWritten
+					default:
+						m.wrote = diskUnwritten
+					}
+				}
 				return actionReboot, sel.Slot, nil
 			}
 			// Not the guest's doing: the attempt is undone.
@@ -1412,6 +1430,59 @@ func (o *bootOutput) spoke() bool {
 	defer o.mu.Unlock()
 	o.endLine()
 	return o.spoken
+}
+
+// diskWrites is whether a boot's guest wrote to its disk.
+type diskWrites int
+
+const (
+	diskUnknown diskWrites = iota
+	diskUnwritten
+	diskWritten
+)
+
+// diskStamp is what a write to a disk image changes, as its file system
+// shows it.
+type diskStamp struct {
+	modified time.Time
+	size     int64
+}
+
+func (s diskStamp) changedFrom(t diskStamp) bool {
+	return !s.modified.Equal(t.modified) || s.size != t.size
+}
+
+// unsealFailure reports whether a quiet restart without the slot marked
+// good, after which the guest had written as wrote says, looks like the
+// firmware failing to unseal its disk keys. That restarts before it writes
+// anything: past the keys, the firmware mounts its encrypted volumes
+// read-write (on a first boot, it makes them). A quiet restart after
+// writing is the firmware's own, such as a start timeout's forced reboot.
+// Without evidence of a write, it is taken as a failure.
+func unsealFailure(wrote diskWrites) bool { return wrote != diskWritten }
+
+// quietRestartError explains a stop after a quiet restart, in which the
+// guest, as wrote says, did not write to its disk.
+func quietRestartError(slot, logs string, wrote diskWrites) error {
+	what := "before printing anything but kernel messages or writing to its disk"
+	if wrote == diskUnknown {
+		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
+	}
+	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
+		"Likely causes: the firmware could not unseal its disk keys from the TPM, because the VM's virtual hardware (such as its CPUs or memory) "+
+		"or its TPM state is not what it was when it sealed them; or the firmware restarted itself early in its boot. "+
+		"Stopped so as not to use up the other slot's trial too. Check that the VM directory and its settings are as they were, "+
+		"then start it again: the next start boots the other slot if it is still good",
+		slot, what, logs)
+}
+
+// stampDisk returns the disk image's stamp.
+func stampDisk(path string) (diskStamp, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return diskStamp{}, fmt.Errorf("cannot tell whether the guest writes to its disk: %w", err)
+	}
+	return diskStamp{info.ModTime(), info.Size()}, nil
 }
 
 // provisioning is the outcome of a provisioning attempt.
