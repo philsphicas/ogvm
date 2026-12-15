@@ -1,0 +1,237 @@
+package runner
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/philsphicas/ogvm/internal/config"
+)
+
+// The container's ownership contract. ogvm run starts as root (the image's
+// default user) only to prepare what an unprivileged process cannot:
+//
+//   - The VM directory (/data) belongs to RunnerUID:RunnerGID. An empty
+//     directory owned by anyone else (such as a bind mount that the
+//     container runtime created as root) is given to them; a non-empty one
+//     must already be theirs.
+//   - A console directory under a mounted /consoles (/consoles/NODE), or
+//     OGVM_CONSOLES outside the VM directory, is created with mode 0755 and
+//     given to them. Its console.sock has mode 0660: anyone in RunnerGID, or
+//     root, can attach. A console directory inside the VM directory is the
+//     runner's to create.
+//   - Ownership and modes are changed through a directory opened without
+//     following symlinks, so a symlink planted by the runner user cannot
+//     redirect them.
+//   - The runner, and QEMU and swtpm under it, then run as RunnerUID with
+//     primary group RunnerGID and, as a supplementary group, the group
+//     that owns /dev/kvm (the host's kvm group), never root's group. No
+//     process can gain privileges (no_new_privs).
+//
+// Started as any other user (docker run --user), ogvm run skips this and
+// runs as that user.
+const (
+	RunnerUID = 1000
+	RunnerGID = 1000
+)
+
+// Supervise prepares ownership as root, then runs args (ogvm run) as the
+// runner user, forwarding SIGTERM, SIGINT and (unless ignored) SIGHUP to it, and returns
+// its exit code.
+func Supervise(dir string, env map[string]string, args []string) (int, error) {
+	// no_new_privs and the parent-death signal are per thread: set the one
+	// and start the child from the same thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return 1, err
+	}
+	if err := own(dir, true, 0); err != nil {
+		return 1, err
+	}
+	node, err := config.NodeName(env, true, dir)
+	if err != nil {
+		return 1, err
+	}
+	// The same console directory the runner chooses; one inside the VM
+	// directory is the runner's to create.
+	consoles, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
+	if err != nil {
+		return 1, err
+	}
+	if inside(dir, consoles) {
+		consoles = ""
+	}
+	var groups []uint32
+	if info, err := os.Stat("/dev/kvm"); err == nil {
+		if gid := info.Sys().(*syscall.Stat_t).Gid; gid != 0 && gid != RunnerGID {
+			groups = append(groups, gid)
+		}
+	}
+	if consoles != "" {
+		if err := os.MkdirAll(consoles, 0o755); err != nil {
+			return 1, err
+		}
+		if err := own(consoles, false, 0o755); err != nil {
+			return 1, err
+		}
+		if err := reachable(filepath.Dir(consoles), groups); err != nil {
+			return 1, err
+		}
+	}
+	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return 1, fmt.Errorf("cannot set no_new_privs: %w", err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return 1, err
+	}
+	cmd := exec.Command(self, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = append(os.Environ(), "HOME=/tmp")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{Uid: RunnerUID, Gid: RunnerGID, Groups: groups},
+		Pdeathsig:  syscall.SIGTERM,
+	}
+	signals := make(chan os.Signal, 4)
+	// A SIGHUP ignored when ogvm started stays ignored, here and in the
+	// runner, which inherits the disposition.
+	forwarded := []os.Signal{syscall.SIGTERM, syscall.SIGINT}
+	if !signal.Ignored(syscall.SIGHUP) {
+		forwarded = append(forwarded, syscall.SIGHUP)
+	}
+	signal.Notify(signals, forwarded...)
+	defer signal.Stop(signals)
+	if err := cmd.Start(); err != nil {
+		return 1, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	for {
+		select {
+		case sig := <-signals:
+			if err := cmd.Process.Signal(sig); err != nil {
+				fmt.Fprintf(os.Stderr, "ogvm: cannot pass %v on to the runner: %v\n", sig, err)
+			}
+		case err := <-done:
+			var exit *exec.ExitError
+			if errors.As(err, &exit) {
+				// A runner killed by a signal exits like a shell reports
+				// it: 128 plus the signal.
+				if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
+					return 128 + int(status.Signal()), nil
+				}
+				return exit.ExitCode(), nil
+			}
+			if err != nil {
+				return 1, err
+			}
+			return 0, nil
+		}
+	}
+}
+
+// reachable checks that the runner user, with the supplementary groups,
+// can search dir and the directories above it.
+func reachable(dir string, groups []uint32) error {
+	// The directories that lead to it, not to a symlink to it.
+	dir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return err
+	}
+	for {
+		info, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if class, ok := searchable(info, groups); !ok {
+			return fmt.Errorf("UID %d cannot reach the console directory through %s: allow it to search %s (for example, chmod %s+x %s)",
+				RunnerUID, dir, dir, class, dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
+}
+
+// searchable reports whether the runner user, with the supplementary
+// groups, can search a directory, by its mode as the kernel applies it:
+// the owner's bits (class u), else a member group's (g), else everyone
+// else's (o). It returns the class that applies.
+func searchable(info os.FileInfo, groups []uint32) (string, bool) {
+	st := info.Sys().(*syscall.Stat_t)
+	mode := info.Mode().Perm()
+	switch {
+	case st.Uid == RunnerUID:
+		return "u", mode&0o100 != 0
+	case st.Gid == RunnerGID || slices.Contains(groups, st.Gid):
+		return "g", mode&0o010 != 0
+	}
+	return "o", mode&0o001 != 0
+}
+
+// inside reports whether path is dir or below it.
+func inside(dir, path string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// own gives dir, which must not be a symlink, to the runner user and, with
+// a mode, sets its mode. With vmDir, an empty dir is given to them at mode
+// 0755, and any other must already be theirs: it is left as it is.
+func own(dir string, vmDir bool, mode os.FileMode) error {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
+		return fmt.Errorf("%s must be a directory, not a symlink: %w", dir, err)
+	} else if err != nil {
+		return fmt.Errorf("%s: %w", dir, err)
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var stat unix.Stat_t
+	if err := unix.Fstat(fd, &stat); err != nil {
+		return err
+	}
+	if vmDir {
+		// Inspect the directory that is open, not whatever the path
+		// names by now. Only an empty one (lost+found aside) is taken
+		// over: anything in it would stay its old owner's.
+		entries, err := os.ReadDir(fmt.Sprintf("/proc/self/fd/%d", fd))
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if e.Name() == "lost+found" && e.IsDir() {
+				continue
+			}
+			if stat.Uid != RunnerUID {
+				return fmt.Errorf("%s belongs to UID %d, but ogvm runs as UID %d: give it and its contents to %d:%d, or use an empty directory",
+					dir, stat.Uid, RunnerUID, RunnerUID, RunnerGID)
+			}
+			return nil
+		}
+		// Others may reach the console in DIR/consoles.
+		mode = 0o755
+	}
+	if stat.Uid != RunnerUID || stat.Gid != RunnerGID {
+		if err := unix.Fchown(fd, RunnerUID, RunnerGID); err != nil {
+			return fmt.Errorf("%s: %w", dir, err)
+		}
+	}
+	if mode != 0 && os.FileMode(stat.Mode).Perm() != mode {
+		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
+			return fmt.Errorf("%s: %w", dir, err)
+		}
+	}
+	return nil
+}

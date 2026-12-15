@@ -27,3 +27,21 @@ jobs:
         with:
           version: v2.16.0
 
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the container image
+        run: docker build -f container/Dockerfile -t ogvm:ci .
+      - name: Smoke test
+        run: |
+          docker run --rm ogvm:ci version
+          # Without a model, an empty VM directory is refused with advice.
+          if docker run --rm ogvm:ci run 2>err.txt; then exit 1; fi
+          grep 'set OGVM_MODEL' err.txt
+          # Without firmware, preparation gets as far as the bundle: the
+          # image's assets and disk tools check out.
+          if docker run --rm -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi
+          grep 'preparing /data: OM2248-10G' err.txt
+          grep 'OGVM_FIRMWARE: open /missing.raucb' err.txt
+          docker run --rm --entrypoint swtpm ogvm:ci --version

@@ -1,0 +1,10 @@
+# Only sources enter the image build; never firmware or VM state.
+*
+!go.mod
+!go.sum
+!LICENSE
+!cmd/**/*.go
+!internal/**/*.go
+!internal/assets/assets.txt
+!container/fetch-assets.sh
+**/*_test.go
