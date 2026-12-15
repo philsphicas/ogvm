@@ -244,6 +244,8 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		{"", map[string]string{config.EnvGolden: made, "OGVM_MODEL": "OM2216"}, false},
 		{"", map[string]string{config.EnvGolden: made, "OGVM_MEMORY": "4096"}, false},
 		{"", map[string]string{config.EnvGolden: "/missing", "OGVM_MODEL": "OM2248-10G"}, false},
+		{"", map[string]string{config.EnvGolden: made, config.EnvStartupConfig: "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\n"}, true},
+		{"", map[string]string{config.EnvGolden: made, config.EnvStartupConfig: "VERSION=\"22.11.0\"\nSKU=\"OM2248-10G\"\n"}, false},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
@@ -374,6 +376,14 @@ func TestProgressRecords(t *testing.T) {
 	progress.Addresses[1].Applied, progress.AddressesDone = true, true
 	if got := recorded(p, progress); !got.AddressesDone || !got.Addresses[1].Applied || got.Addresses[1].Gateway != "" ||
 		got.Addresses[0] != p.Addresses[0] || got.RootPassword != "Opengear1" {
+		t.Fatalf("%+v", got)
+	}
+	// A clone's identity step.
+	if progressOf(p).IdentityRegenerated {
+		t.Fatal("an identity regenerated")
+	}
+	progress.IdentityRegenerated = true
+	if got := recorded(p, progress); !got.IdentityRegenerated || !progressOf(got).IdentityRegenerated {
 		t.Fatalf("%+v", got)
 	}
 	// Once complete, only the password goes.

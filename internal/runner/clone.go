@@ -98,11 +98,9 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		if _, err := s.GuestHostname(r.node); err != nil {
 			return nil, err
 		}
+		// cloneConflict checked it.
 		startup, err := s.LoadStartupConfig(provision.MaxStartupConfig)
 		if err != nil {
-			return nil, err
-		}
-		if err := config.CheckStartupConfig(startup, m.Name, golden.Firmware.Version); err != nil {
 			return nil, err
 		}
 		r.prepared = startup
@@ -218,7 +216,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 
 // cloneConflict refuses settings that contradict what the golden image
 // fixed for its clones: its model, CPUs and memory may be set only to its
-// own.
+// own, and a startup config must be for its firmware.
 func (r *runner) cloneConflict(golden *vmdir.VM) error {
 	s := r.settings
 	if s.Model != "" && s.Model != golden.Model {
@@ -231,6 +229,16 @@ func (r *runner) cloneConflict(golden *vmdir.VM) error {
 		}
 		return fmt.Errorf("the golden image %s has %d CPUs and %d MiB, which its clones keep; unset %s and %s",
 			s.Golden, cpus, mem, config.EnvCPUs, config.EnvMemory)
+	}
+	if !s.OptOut {
+		// Its VERSION line, against the firmware the clone first boots.
+		startup, err := s.LoadStartupConfig(provision.MaxStartupConfig)
+		if err != nil {
+			return err
+		}
+		if err := config.CheckStartupConfig(startup, golden.Model, golden.Firmware.Version); err != nil {
+			return err
+		}
 	}
 	return nil
 }
