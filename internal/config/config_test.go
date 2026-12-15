@@ -3,12 +3,13 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
 
 func TestParseDefaults(t *testing.T) {
-	s, warnings, err := Parse(map[string]string{})
+	s, warnings, err := Parse(map[string]string{}, false)
 	if err != nil || len(warnings) != 0 {
 		t.Fatal(err, warnings)
 	}
@@ -19,18 +20,18 @@ func TestParseDefaults(t *testing.T) {
 
 func TestParse(t *testing.T) {
 	s, _, err := Parse(map[string]string{EnvModel: "OM2248-10G", EnvFirmware: "/fw.raucb", EnvRootPassword: "Secret123",
-		EnvHostname: "lab-og1", EnvCPUs: "2", EnvMemory: "4096"})
+		EnvHostname: "lab-og1", EnvCPUs: "2", EnvMemory: "4096"}, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want := Settings{Model: "OM2248-10G", Firmware: "/fw.raucb", RootPassword: "Secret123", Hostname: "lab-og1", CPUs: 2, MemoryMiB: 4096}
-	if s != want {
+	if !reflect.DeepEqual(s, want) {
 		t.Fatalf("got %+v, want %+v", s, want)
 	}
 }
 
 func TestEmptyPasswordOptsOut(t *testing.T) {
-	s, _, err := Parse(map[string]string{EnvRootPassword: ""})
+	s, _, err := Parse(map[string]string{EnvRootPassword: ""}, false)
 	if err != nil || !s.OptOut || s.RootPassword != "" {
 		t.Fatalf("%+v, %v", s, err)
 	}
@@ -43,7 +44,7 @@ func TestCheckProvisioning(t *testing.T) {
 		"bad hostname":      {EnvHostname: "-og1"},
 		"dotted hostname":   {EnvHostname: "og1.lab"},
 	} {
-		s, _, err := Parse(env)
+		s, _, err := Parse(env, false)
 		if err != nil {
 			t.Fatalf("%s: Parse: %v", name, err)
 		}
@@ -53,7 +54,7 @@ func TestCheckProvisioning(t *testing.T) {
 	}
 	for _, env := range []map[string]string{{}, {EnvRootPassword: ""}, {EnvHostname: ""}, {EnvHostname: "og-1"},
 		{EnvRootPassword: "", EnvHostname: "og1.lab"}} {
-		s, _, _ := Parse(env)
+		s, _, _ := Parse(env, false)
 		if err := s.CheckProvisioning(); err != nil {
 			t.Errorf("%v: %v", env, err)
 		}
@@ -67,7 +68,7 @@ func TestParseRejects(t *testing.T) {
 		"memory with unit":  {EnvMemory: "4G"},
 		"leading zero":      {EnvMemory: "04096"},
 	} {
-		if _, _, err := Parse(env); err == nil {
+		if _, _, err := Parse(env, false); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -75,13 +76,13 @@ func TestParseRejects(t *testing.T) {
 
 func TestCheckWarnings(t *testing.T) {
 	warnings := Check(map[string]string{
-		EnvModel: "x", "OGVM_MOD": "x", "OGVM_INITIAL_ROOT_PASSWORD": "x", "OGVM_NET1_ADDR": "x",
+		EnvModel: "x", "OGVM_MOD": "x", "OGVM_INITIAL_ROOT_PASSWORD": "x", "OGVM_NET1_LINK": "x", "OGVM_NET2_LNK": "x",
 		"OGVM_SOMETHING_ELSE": "x", "PATH": "/bin",
 	})
 	want := []string{
 		"OGVM_INITIAL_ROOT_PASSWORD is not used: use OGVM_ROOT_PASSWORD",
 		"OGVM_MOD is not an ogvm variable; did you mean OGVM_MODEL?",
-		"OGVM_NET1_ADDR is ignored: this version of ogvm does not configure network ports",
+		"OGVM_NET2_LNK is not an ogvm variable; did you mean OGVM_NET2_LINK?",
 		"OGVM_SOMETHING_ELSE is not an ogvm variable",
 	}
 	if strings.Join(warnings, "\n") != strings.Join(want, "\n") {

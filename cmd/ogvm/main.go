@@ -50,6 +50,8 @@ Environment:
   OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
   OGVM_CPUS           vCPUs, instead of the model's.
   OGVM_MEMORY         Memory in MiB, instead of the model's.
+  OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
+                      tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_DIR            The VM directory.
   OGVM_CONSOLES       The directory for console.sock and the serial ports'
                       sockets, port01.sock to portNN.sock.
@@ -203,11 +205,31 @@ func show(out io.Writer, dir string) error {
 	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
 	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
 	row("Assets", "QEMU %s, BIOS %s", vm.Assets.QEMU, short(vm.Assets.BIOSSHA256))
-	status, statusErr := vmdir.ReadStatus(dir)
+	status, err := vmdir.ReadStatus(dir)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	m, modelErr := model.Lookup(vm.Model)
 	if modelErr == nil {
+		wiring := map[string]vmdir.PortStatus{}
+		if status != nil {
+			for _, p := range status.Ports {
+				wiring[p.Name] = p
+			}
+		}
 		for i, port := range m.Ports {
-			row(port.Name, "%s, MAC %s, not cabled", port.Description, vm.MAC(i))
+			text := fmt.Sprintf("%s, MAC %s", port.Description, vm.MAC(i))
+			if p, ok := wiring[port.Name]; ok {
+				link, carrier := p.Link, "no carrier"
+				if link == "" {
+					link = "no link"
+				}
+				if p.Carrier {
+					carrier = "carrier"
+				}
+				text += fmt.Sprintf("; %s, %s", link, carrier)
+			}
+			row(port.Name, "%s", text)
 		}
 		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
@@ -230,12 +252,33 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
-	if errors.Is(statusErr, os.ErrNotExist) {
+	resources := func(cpus, mem int, fixed bool) {
+		if cpus == 0 || modelErr != nil {
+			return
+		}
+		spec := m.Spec()
+		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
+		var overrides []string
+		if cpus != spec.DefaultCPUs {
+			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
+		}
+		if mem != spec.DefaultMemory {
+			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
+		}
+		if len(overrides) > 0 {
+			text += " (" + strings.Join(overrides, "; ") + ")"
+		}
+		if fixed {
+			text += ", fixed at creation"
+		}
+		row("Resources", "%s", text)
+	}
+	if vm.Resources != nil {
+		resources(vm.Resources.CPUs, vm.Resources.MemoryMiB, true)
+	}
+	if status == nil {
 		row("State", "never run")
 		return nil
-	}
-	if statusErr != nil {
-		return statusErr
 	}
 	label := "last observed "
 	if status.Alive() {
@@ -253,20 +296,10 @@ func show(out io.Writer, dir string) error {
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
 	}
-	if status.CPUs != 0 && modelErr == nil {
-		spec := m.Spec()
-		resources := fmt.Sprintf("%d CPUs, %d MiB", status.CPUs, status.MemoryMiB)
-		var overrides []string
-		if status.CPUs != spec.DefaultCPUs {
-			overrides = append(overrides, fmt.Sprintf("%s; the model has %d", config.EnvCPUs, spec.DefaultCPUs))
-		}
-		if status.MemoryMiB != spec.DefaultMemory {
-			overrides = append(overrides, fmt.Sprintf("%s; the model has %d MiB", config.EnvMemory, spec.DefaultMemory))
-		}
-		if len(overrides) > 0 {
-			resources += " (" + strings.Join(overrides, "; ") + ")"
-		}
-		row("Resources", "%s", resources)
+	// A VM not run since an ogvm that did not record its resources: those
+	// of its last run.
+	if vm.Resources == nil {
+		resources(status.CPUs, status.MemoryMiB, false)
 	}
 	if status.Slot != "" {
 		row("Boot", "%s, firmware %s (boot %d of this run)", status.Slot, status.FirmwareVersion, status.Boots)
