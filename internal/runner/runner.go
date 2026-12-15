@@ -740,6 +740,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
+	if m.model.Cellular && !vm.Provisioning.Complete {
+		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
+	}
 	held := false
 	for _, p := range m.ports {
 		if p.linked {

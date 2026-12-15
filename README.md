@@ -9,12 +9,35 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 
 ## Status
 
-Work in progress. This version runs the **OM2248-10G** (x86, under KVM) and the
-**CM8148-10G** (32-bit ARM, emulated; see [CM8100](#cm8100)). Their network ports are
-linked to the container's interfaces `net1`-`netN` (such as containerlab links), or
-natively to host TAPs or QEMU's user-mode NAT. Their 48 serial ports listen on Unix
+Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
+models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models). Their
+network ports are linked to the container's interfaces `net1`-`netN` (such as containerlab
+links), or natively to host TAPs or QEMU's user-mode NAT. Their serial ports listen on Unix
 sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
-The other models come later.
+
+## Models
+
+| Models | Serial ports | Network ports | Factory static address on |
+|---|---|---|---|
+| OM2216, OM2232, OM2248 | 16, 32, 48 | `net1`, `net2`: 1G copper/SFP | `net1` |
+| OM2248-10G | 48 | `net1`, `net2`: 10G SFP+; `net3`: 1G copper | `net3` |
+| CM8116-10G, CM8132-10G, CM8148-10G | 16, 32, 48 | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper | `net3` |
+
+Each also comes with the hardware's ordering suffixes: the OM2200 models with `-US`, `-L`,
+`-LSP`, `-DDC`, `-DDC-L` or `-DDC-LSP` (as in `OM2248-10G-DDC-L`), the CM8100 models with
+`-US`, `-C`, `-LSP`, `-DDC` or `-DDC-LSP`, and the CM8116-10G and CM8148-10G also with
+`-USB` or `-USB-LSP`: 50 SKUs in all. The firmware gets the SKU in full, as on hardware, so
+configuration exports name it as a real unit's do.
+
+- `-L` (OM2200) and `-C` (CM8100): a cellular modem, which isn't emulated. The firmware
+  waits five minutes for it on first boot.
+- `-USB`: eight more USB console ports, which the firmware lists but which aren't emulated,
+  like the two front ones that every model lists.
+- `-US`, `-DDC` and `-LSP` (power cords, power supplies and an ordering code): as the model
+  without them.
+
+Not supported: the OM2224-24E (its 24-port switch isn't emulated), the CM8196-10G (96 serial
+ports), and the CM8116, CM8132 and CM8148 without `-10G` (another board).
 
 ## Quick start (container)
 
@@ -61,7 +84,7 @@ with a suggestion when one is a likely typo.
 
 | Variable | |
 |---|---|
-| `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G` or `CM8148-10G`. |
+| `OGVM_MODEL` | The model, needed to prepare a VM, such as `OM2248-10G` or `CM8148-10G`; see [Models](#models). |
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
@@ -92,10 +115,11 @@ static addresses refuses one whose `vm.json` this version has written.
 Every port of the model always exists in the VM, as on the hardware. A port without a
 link has no carrier. Port numbers are checked against the model.
 
-| Model | Ports |
+| Models | Ports |
 |---|---|
+| OM2216, OM2232, OM2248 | `net1`, `net2`: 1G copper/SFP |
 | OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
-| CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
+| CM8116-10G, CM8132-10G, CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
 Linked ports get carrier only once first-boot provisioning is done, so the factory static
 address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
@@ -264,8 +288,8 @@ belongs to 1000 as it is.
 
 ## CM8100
 
-The CM8148-10G runs on QEMU's `virt` machine under emulation (TCG), so it needs no
-`/dev/kvm`, but it is slow: with 4 vCPUs, a first boot reaches the end of provisioning in
+The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
+`/dev/kvm`, but they are slow: with 4 vCPUs, a first boot reaches the end of provisioning in
 about ten minutes and later boots reach the login prompt in about three. More vCPUs boot
 faster (`OGVM_CPUS=4` takes about half the time of the default 2); give the container at
 least as many CPUs as the guest.

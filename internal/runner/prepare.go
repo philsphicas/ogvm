@@ -30,7 +30,7 @@ import (
 func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	s := r.settings
 	if s.Model == "" {
-		return nil, fmt.Errorf("%s is empty: set %s to create a VM (supported: %s)", r.dir, config.EnvModel, strings.Join(model.Names(), ", "))
+		return nil, fmt.Errorf("%s is empty: set %s to create a VM (supported: %s)", r.dir, config.EnvModel, model.Supported())
 	}
 	m, err := model.Lookup(s.Model)
 	if err != nil {

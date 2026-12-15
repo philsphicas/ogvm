@@ -244,3 +244,56 @@ func TestArgsCM8100(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+func TestArgsOneGig(t *testing.T) {
+	m := testMachine(t)
+	var err error
+	if m.Model, err = model.Lookup("OM2216-L"); err != nil {
+		t.Fatal(err)
+	}
+	m.MACs = m.MACs[:2]
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		// The firmware's SKU, in full.
+		"sku=OM2216-L,",
+		// i210s: net1 at 07:00.0, net2 at 01:00.0.
+		"-device pcie-root-port,id=ogvm-net1-rp,bus=pcie.0,addr=0x2.2,chassis=40,x-pci-vendor-id=0x8086,x-pci-device-id=0x1538",
+		"-device pcie-root-port,id=ogvm-net2-rp,bus=pcie.0,addr=0x2.0,chassis=41,x-pci-vendor-id=0x8086,x-pci-device-id=0x1538,multifunction=on",
+		// One serial card, at 04:00.0, behind the switch.
+		"-device xr17v8358,id=ogvm-serial0,bus=ogvm-serial-dp1",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	if strings.Contains(joined, "ogvm-serial1") || strings.Contains(joined, "ogvm-net3") || len(option(args, "-netdev")) != 2 {
+		t.Errorf("more than the model's ports: %s", joined)
+	}
+}
+
+func TestArgsCM8132(t *testing.T) {
+	m := testCM8100(t)
+	var err error
+	if m.Model, err = model.Lookup("CM8132-10G-C"); err != nil {
+		t.Fatal(err)
+	}
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cards []string
+	for _, d := range option(args, "-device") {
+		if strings.HasPrefix(d, "xr17v8358,") {
+			cards = append(cards, d)
+		}
+	}
+	// Ports 1-16 on 05:00.0 and 17-32 on 04:00.0, as on hardware.
+	if len(cards) != 2 || !strings.HasPrefix(cards[0], "xr17v8358,id=ogvm-serial0,bus=ogvm-serial-dp3,chardev1=ogvm-port01,") ||
+		!strings.HasPrefix(cards[1], "xr17v8358,id=ogvm-serial1,bus=ogvm-serial-dp2,chardev1=ogvm-port17,") {
+		t.Fatalf("serial cards %v", cards)
+	}
+}

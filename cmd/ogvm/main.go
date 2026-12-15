@@ -44,7 +44,7 @@ DIR is OGVM_DIR if set, else /data in ogvm's container image, else the
 current directory.
 
 Environment:
-  OGVM_MODEL          The model, needed to prepare a VM: %s.
+  OGVM_MODEL          The model, needed to prepare a VM (see Models).
   OGVM_FIRMWARE       The firmware bundle (.raucb), needed to prepare a VM.
   OGVM_ROOT_PASSWORD  The root password first boot sets (default Opengear1).
                       Set it empty to keep the factory state and provision
@@ -63,8 +63,27 @@ Environment:
   OGVM_ASSETS         The asset store (QEMU, the OM2200 BIOS and the CM8100
                       kernels).
 
+Models:
+%s
 Not affiliated with Opengear.
 `
+
+// modelList lists the models' families for the usage, wrapped.
+func modelList() string {
+	var b strings.Builder
+	for _, family := range model.Families() {
+		line := " "
+		for _, word := range strings.Fields(family) {
+			if len(line)+1+len(word) > 78 {
+				b.WriteString(line + "\n")
+				line = "   "
+			}
+			line += " " + word
+		}
+		b.WriteString(line + "\n")
+	}
+	return b.String()
+}
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -72,13 +91,13 @@ func main() {
 
 func run(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintf(os.Stderr, usage, strings.Join(model.Names(), ", "))
+		fmt.Fprintf(os.Stderr, usage, modelList())
 		return 2
 	}
 	command, rest := args[0], args[1:]
 	switch command {
 	case "help", "-h", "--help":
-		fmt.Printf(usage, strings.Join(model.Names(), ", "))
+		fmt.Printf(usage, modelList())
 		return 0
 	case "version", "--version":
 		fmt.Println("ogvm", version)
