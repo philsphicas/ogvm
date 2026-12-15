@@ -7,6 +7,9 @@
 //   - At start it removes a stale socket that nothing listens on (the
 //     connection is refused), never one that a live listener owns.
 //   - Nobody can connect before the socket has its mode.
+//   - ogvm's listeners take a lock on the socket's directory (flock) while
+//     they replace, publish or remove a socket, so two of them cannot both
+//     claim a path.
 //
 // Admission, such as one client at a time, is the caller's job.
 package listener
@@ -21,6 +24,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // MaxPath is the longest socket pathname Linux takes.
@@ -40,6 +45,12 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 	if len(path) > MaxPath {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
+	dir := filepath.Dir(path)
+	unlock, err := lockDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
@@ -58,15 +69,20 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 	}
 	// Bind in a private directory beside path, set the mode, then link the
 	// socket into place: nobody can connect before the mode applies, and
-	// the link fails if another listener has claimed path meanwhile. The
-	// staging name (DIR/.cXXXX/s) is no longer than a final name of eight
-	// bytes or more, such as console.sock or port01.sock.
-	private, err := privateDir(filepath.Dir(path))
+	// the link fails if anything else has claimed path meanwhile. The
+	// private directory is reached through its descriptor, so the staging
+	// path is short however long path is.
+	private, err := privateDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	defer os.RemoveAll(private)
-	staged := filepath.Join(private, "s")
+	fd, err := unix.Open(private, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: private, Err: err}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	staged := fmt.Sprintf("/proc/self/fd/%d/s", fd)
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
 	if err != nil {
 		return nil, err
@@ -89,6 +105,20 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 	return &Listener{UnixListener: l, path: path, info: info}, nil
 }
 
+// lockDir takes the lock on dir that ogvm's listeners share; the returned
+// function releases it.
+func lockDir(dir string) (func(), error) {
+	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+		_ = unix.Close(fd)
+		return nil, &os.PathError{Op: "flock", Path: dir, Err: err}
+	}
+	return func() { _ = unix.Close(fd) }, nil
+}
+
 // privateDir creates a new directory, only for this user, in dir, with a
 // short name.
 func privateDir(dir string) (string, error) {
@@ -108,13 +138,20 @@ func privateDir(dir string) (string, error) {
 // Path is the socket's path.
 func (l *Listener) Path() string { return l.path }
 
+// Addr is the socket's address: its path, not the staging path it was bound
+// at.
+func (l *Listener) Addr() net.Addr { return &net.UnixAddr{Name: l.path, Net: "unix"} }
+
 // Close stops listening and removes the socket, if the path still names the
 // socket Listen created.
 func (l *Listener) Close() error {
 	var err error
 	l.once.Do(func() {
-		if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
-			os.Remove(l.path)
+		if unlock, lockErr := lockDir(filepath.Dir(l.path)); lockErr == nil {
+			if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
+				os.Remove(l.path)
+			}
+			unlock()
 		}
 		err = l.UnixListener.Close()
 	})

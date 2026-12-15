@@ -73,9 +73,17 @@ func TestCloseLeavesAnotherListenersSocket(t *testing.T) {
 }
 
 func TestLongPath(t *testing.T) {
-	// A socket path at the limit works; nothing longer is bound.
+	// A socket path at the limit works, even with a short name in a long
+	// directory; nothing longer is bound.
 	dir := t.TempDir()
-	path := filepath.Join(dir, strings.Repeat("c", MaxPath-len(dir)-1))
+	long := filepath.Join(dir, strings.Repeat("d", MaxPath-len(dir)-3))
+	if err := os.Mkdir(long, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(long, "s")
+	if len(path) != MaxPath {
+		t.Fatalf("path is %d bytes", len(path))
+	}
 	if _, err := Listen(path+"x", 0o660); err == nil {
 		t.Fatal("listened on a path clients cannot dial")
 	}
@@ -83,5 +91,39 @@ func TestLongPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	l.Close()
+	defer l.Close()
+	// The address is the socket's path, which clients dial.
+	conn, err := net.Dial("unix", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+}
+
+func TestConcurrentListenersClaimOnce(t *testing.T) {
+	// Listeners racing for one stale socket: exactly one wins.
+	path := filepath.Join(t.TempDir(), "port01.sock")
+	stale, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stale.SetUnlinkOnClose(false)
+	stale.Close()
+	results := make(chan *Listener, 8)
+	for range cap(results) {
+		go func() {
+			l, _ := Listen(path, 0o660)
+			results <- l
+		}()
+	}
+	won := 0
+	for range cap(results) {
+		if l := <-results; l != nil {
+			won++
+			defer l.Close()
+		}
+	}
+	if won != 1 {
+		t.Fatalf("%d listeners claimed the socket", won)
+	}
 }
