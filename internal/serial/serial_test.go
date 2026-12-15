@@ -449,32 +449,47 @@ func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 }
 
 func TestChangesAreNeverLost(t *testing.T) {
-	// The events overflow their queue; the last change still arrives.
+	// The notifier is held up while more events are queued than fit; the
+	// change queued after them still arrives.
 	release := make(chan struct{})
-	var changes atomic.Int32
+	held := make(chan struct{}, 1)
+	changed := make(chan struct{}, 1)
 	p := &Ports{
-		Event:  func(string) { <-release },
-		Change: func() { changes.Add(1) },
+		Event: func(string) {
+			select {
+			case held <- struct{}{}:
+			default:
+			}
+			<-release
+		},
+		Change: func() {
+			select {
+			case changed <- struct{}{}:
+			default:
+			}
+		},
 	}
-	dir := listen(t, p, 1)
-	for range maxNotices {
-		dial(t, dir, 1).Close()
+	listen(t, p, 1)
+	p.event("first")
+	<-held
+	for range maxNotices + 10 {
+		p.event("more")
 	}
-	unplugged(t, p)
-	before := changes.Load()
-	conn := dial(t, dir, 1)
-	for len(p.Connected()) == 0 {
-		time.Sleep(time.Millisecond)
-	}
+	p.changed()
 	close(release)
-	deadline := time.Now().Add(5 * time.Second)
-	for changes.Load() == before {
-		if time.Now().After(deadline) {
-			t.Fatal("the change was lost")
-		}
-		time.Sleep(time.Millisecond)
+	select {
+	case <-changed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the change was lost")
 	}
-	conn.Close()
+}
+
+func TestNoListeningAfterClose(t *testing.T) {
+	p := &Ports{}
+	p.Close()
+	if err := p.Listen(t.TempDir(), 1, 0o660); err == nil {
+		t.Fatal("listened after Close")
+	}
 }
 
 func TestUnreachableQEMUIsReported(t *testing.T) {

@@ -147,18 +147,22 @@ const drainTimeout = time.Second
 
 // Ports are the serial ports' listeners. Set the callbacks before Listen.
 // They are called from one goroutine, never with a lock held, and must not
-// call Close, which waits for them.
+// call Listen, Attach, Detach or Close, which may wait for them.
 type Ports struct {
 	// Event, if set, is called with a message whenever a client connects
 	// or disconnects, or a port cannot reach QEMU, in order.
 	Event func(msg string)
-	// Change, if set, is called after clients connect or disconnect; one
-	// call may stand for several changes, but none is lost.
+	// Change, if set, is called after clients connect or disconnect, so
+	// that the caller can look at Connected. One call may stand for
+	// several changes, and its order relative to Event's is unspecified,
+	// but none is lost.
 	Change func()
 
 	ports []*port
-	// lifecycle serializes Attach, Detach and Close.
+	// lifecycle serializes Listen, Attach, Detach and Close; closed is set
+	// by Close.
 	lifecycle sync.Mutex
+	closed    bool
 	// The callbacks are called by one goroutine, the notifier, so that a
 	// slow one never holds up a port. Events wait in notices; changes are
 	// a flag, changes, so none is lost.
@@ -196,7 +200,12 @@ type port struct {
 // Listen creates the sockets of ports 1 to count in dir, with mode, and
 // serves them until Close. Ports listen once.
 func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
-	if p.ports != nil {
+	p.lifecycle.Lock()
+	defer p.lifecycle.Unlock()
+	switch {
+	case p.closed:
+		return errors.New("the serial ports are closed")
+	case p.ports != nil:
 		return errors.New("the serial ports are already listening")
 	}
 	ports := make([]*port, 0, count)
@@ -257,6 +266,7 @@ func (p *Ports) queue(f func()) {
 func (p *Ports) Close() {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
+	p.closed = true
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.closed = true
