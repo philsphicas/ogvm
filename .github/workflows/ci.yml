@@ -67,4 +67,12 @@ jobs:
           if docker run --rm -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi
           grep 'preparing /data: OM2248-10G' err.txt
           grep 'OGVM_FIRMWARE: open /missing.raucb' err.txt
+          # So does a CM8100, which needs no /dev/kvm.
+          if docker run --rm -e OGVM_MODEL=CM8148-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi
+          grep 'preparing /data: CM8148-10G' err.txt
+          grep 'OGVM_FIRMWARE: open /missing.raucb' err.txt
+          # The image carries every pinned ogvm kernel.
+          for sum in $(sed -n 's/^kernel [^ ]* [^ ]* //p' internal/assets/assets.txt); do
+            docker run --rm --entrypoint test ogvm:ci -f /usr/share/ogvm/kernels/$sum.zImage
+          done
           docker run --rm --entrypoint swtpm ogvm:ci --version

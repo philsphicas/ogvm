@@ -492,17 +492,19 @@ func checkConsoleDir(consoles, rundir string) error {
 
 // machine is what a run of the VM needs.
 type machine struct {
-	vm        *vmdir.VM
-	model     model.Model
-	spec      model.Spec
-	qemu      assets.QEMU
-	bios      string
-	cert      *x509.Certificate
-	tools     disk.Tools
-	cpus, mem int
-	rundir    string
-	disk      string
-	broker    *console.Broker
+	vm    *vmdir.VM
+	model model.Model
+	spec  model.Spec
+	qemu  assets.QEMU
+	bios  string
+	// deviceTree is the CM8100's device tree, in rundir.
+	deviceTree string
+	cert       *x509.Certificate
+	tools      disk.Tools
+	cpus, mem  int
+	rundir     string
+	disk       string
+	broker     *console.Broker
 	// serialPorts are the serial ports' sockets, or nil if they are empty
 	// jacks.
 	serialPorts *serial.Ports
@@ -555,8 +557,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
 	}
-	if m.bios, err = r.store.BIOS(vm.Assets.BIOSSHA256); err != nil {
-		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+	if m.model.Platform == model.OM2200 {
+		if m.bios, err = r.store.BIOS(vm.Assets.BIOSSHA256); err != nil {
+			return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+		}
 	}
 	if m.cert, err = bundle.ParseCertificate([]byte(vm.Firmware.SignerCertificate)); err != nil {
 		return fmt.Errorf("vm.json signer certificate: %w", err)
@@ -602,6 +606,14 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	if err := disk.Check(ctx, m.disk, m.spec, m.tools); err != nil {
 		return err
+	}
+	if m.model.Platform == model.CM8100 {
+		if m.deviceTree, err = r.deviceTree(ctx, m); err != nil {
+			if ctx.Err() != nil {
+				return fmt.Errorf("stopped while starting: %w", ctx.Err())
+			}
+			return fmt.Errorf("building the device tree: %w", err)
+		}
 	}
 	// Clean up after a runner that died: its disk work directories, and
 	// its unsettled boot attempt.
@@ -886,9 +898,28 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", err
 		}
 	}
-	vpd := filepath.Join(m.rundir, "vpd.bin")
-	if err := fsutil.WriteAtomic(vpd, qemu.VPD([]byte(m.vm.Firmware.SignerCertificate)), 0o600); err != nil {
-		return 0, "", err
+	machine := qemu.Machine{Name: "ogvm-" + m.vm.ID, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
+		Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), Backends: m.backends(), SerialSockets: m.serialPorts != nil}
+	for i := range m.model.Ports {
+		machine.MACs = append(machine.MACs, m.vm.MAC(i))
+	}
+	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, sel.Version)
+	switch m.model.Platform {
+	case model.OM2200:
+		machine.BIOS, machine.VPD = m.bios, filepath.Join(m.rundir, "vpd.bin")
+		if err := fsutil.WriteAtomic(machine.VPD, qemu.VPD([]byte(m.vm.Firmware.SignerCertificate)), 0o600); err != nil {
+			return 0, "", err
+		}
+	case model.CM8100:
+		release := ""
+		if machine.Kernel, machine.Initrd, release, err = r.stageKernel(m, sel.Kernel); err != nil {
+			return 0, "", err
+		}
+		machine.DeviceTree, machine.UplinkMAC = m.deviceTree, m.vm.MAC(uplinkMAC)
+		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, sel.Version, release)
+	}
+	if m.spec.KernelOptions != "" {
+		machine.Append += " " + m.spec.KernelOptions
 	}
 	processLog, err := os.OpenFile(filepath.Join(logs, stamp+"-qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
@@ -923,14 +954,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 		return 0, "", fmt.Errorf("swtpm: %w", err)
 	}
-	name := "ogvm-" + m.vm.ID
-	macs := make([]string, len(m.model.Ports))
-	for i := range macs {
-		macs[i] = m.vm.MAC(i)
-	}
-	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
-		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs,
-		Backends: m.backends(), SerialSockets: m.serialPorts != nil}.Args()
+	name := machine.Name
+	args, err := machine.Args()
 	if err != nil {
 		return 0, "", err
 	}
@@ -1042,7 +1067,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	r.publish(func(s *vmdir.Status) {
 		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
 	})
-	r.logf("booting %s (firmware %s); serial log %s", sel.Slot, sel.Version, serialLog.path)
+	r.logf("%s; serial log %s", booting, serialLog.path)
 
 	reason := ""
 	tpmDone := tpm.Done()
@@ -1159,9 +1184,10 @@ type bootOutput struct {
 	skipping bool
 }
 
-// kernelLine matches a kernel message, or the kernel's notice as it
-// restarts or halts.
-var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\]( |$)|reboot: |ACPI: PM: )`)
+// kernelLine matches a kernel message, one of printk's own notices (such
+// as "** replaying previous printk message **"), or the kernel's notice as
+// it restarts or halts.
+var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\]( |$)|\*\* [^*]+ \*\*$|reboot: |ACPI: PM: )`)
 
 func (o *bootOutput) Write(p []byte) (int, error) {
 	o.mu.Lock()
@@ -1239,7 +1265,11 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname}
 	results := make(chan provisioning, 1)
 	go func() {
-		err := provision.Run(session, m.plan, progress, provision.DefaultTimeouts, record, r.logf)
+		timeouts := provision.DefaultTimeouts
+		if !m.spec.KVM() {
+			timeouts = provision.EmulatedTimeouts
+		}
+		err := provision.Run(session, m.plan, progress, timeouts, record, r.logf)
 		results <- provisioning{err: err, session: session}
 	}()
 	return results

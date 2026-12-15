@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -189,11 +190,25 @@ func TestVMRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
+	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || !reflect.DeepEqual(got.Assets, vm.Assets) || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
 	}
 	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
 		t.Fatal(vm.Serial(), vm.MAC(2))
+	}
+}
+
+func TestCM8100RoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Model, vm.Platform = "CM8148-10G", "cm8100"
+	vm.Assets.Kernels, vm.Assets.BIOSSHA256 = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256}, ""
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || !reflect.DeepEqual(got.Assets, vm.Assets) {
+		t.Fatal(got, err)
 	}
 }
 
@@ -209,9 +224,19 @@ func TestLoadRejects(t *testing.T) {
 		"model":                   func(vm *VM) { vm.Model = "OM9999" },
 		"platform":                func(vm *VM) { vm.Platform = "cm8100" },
 		"BIOS pin":                func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
-		"signer pin":              func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
-		"signer":                  func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
-		"resources":               func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
+		"OM2200 kernel pin":       func(vm *VM) { vm.Assets.Kernels = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256} },
+		"CM8100 BIOS pin": func(vm *VM) {
+			vm.Model, vm.Platform = "CM8148-10G", "cm8100"
+			vm.Assets.Kernels = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256}
+		},
+		"CM8100 kernel pins": func(vm *VM) { vm.Model, vm.Platform, vm.Assets.BIOSSHA256 = "CM8148-10G", "cm8100", "" },
+		"kernel release": func(vm *VM) {
+			vm.Model, vm.Platform = "CM8148-10G", "cm8100"
+			vm.Assets.Kernels, vm.Assets.BIOSSHA256 = map[string]string{"6.18.33": vm.Assets.BIOSSHA256}, ""
+		},
+		"signer pin": func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
+		"signer":     func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+		"resources":  func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)

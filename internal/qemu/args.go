@@ -34,14 +34,19 @@ type Machine struct {
 	// RunDir holds the sockets.
 	RunDir string
 	// BIOS is SeaBIOS-VPD, and VPD the file with the VPD blob that it
-	// publishes.
+	// publishes (OM2200).
 	BIOS, VPD string
-	// Kernel and Append are the checked kernel and its command line.
+	// DeviceTree is the machine's device tree (CM8100; see DeviceTree),
+	// and Initrd the firmware's initramfs, which the ogvm kernel boots.
+	DeviceTree, Initrd string
+	// Kernel and Append are the kernel and its command line.
 	Kernel, Append string
-	// Serial is the SMBIOS serial number.
+	// Serial is the serial number.
 	Serial string
-	// MACs are the network ports' MAC addresses, in port order.
-	MACs []string
+	// MACs are the network ports' MAC addresses, in port order, and
+	// UplinkMAC the internal uplink's, if the model has one.
+	MACs      []string
+	UplinkMAC string
 	// SerialSockets gives each serial port a listening socket in RunDir,
 	// serial.Socket(n), for the runner's port to connect to; without it,
 	// every port is an empty jack.
@@ -152,10 +157,16 @@ const portsPerCard = 16
 // resumes it with QMP cont.
 func (m Machine) Args() ([]string, error) {
 	spec := m.Model.Spec()
-	if m.Model.Platform != model.OM2200 {
+	paths := []string{m.Disk, m.RunDir, m.Kernel}
+	switch m.Model.Platform {
+	case model.OM2200:
+		paths = append(paths, m.BIOS, m.VPD)
+	case model.CM8100:
+		paths = append(paths, m.DeviceTree, m.Initrd)
+	default:
 		return nil, fmt.Errorf("unsupported platform %s", m.Model.Platform)
 	}
-	for _, p := range []string{m.Disk, m.RunDir, m.BIOS, m.VPD, m.Kernel} {
+	for _, p := range paths {
 		if !pathPattern.MatchString(p) {
 			return nil, fmt.Errorf("path %q cannot be passed to QEMU: it must be absolute, with letters, digits and ./_+@- only", p)
 		}
@@ -171,6 +182,9 @@ func (m Machine) Args() ([]string, error) {
 	}
 	if len(m.MACs) != len(m.Model.Ports) {
 		return nil, errors.New("one MAC address per network port is needed")
+	}
+	if (m.Model.Uplink != nil) != (m.UplinkMAC != "") {
+		return nil, errors.New("a MAC address is needed for the uplink, and only for it")
 	}
 	if m.Backends != nil && len(m.Backends) != len(m.Model.Ports) {
 		return nil, errors.New("one backend per network port is needed")
@@ -188,43 +202,79 @@ func (m Machine) Args() ([]string, error) {
 		"-chardev", "socket,id=serial0,path=" + run(SerialSocket) + ",server=on,wait=off",
 		"-serial", "chardev:serial0",
 		"-drive", "file=" + m.Disk + ",format=qcow2,if=none,id=osdisk",
-		"-device", "ide-hd,drive=osdisk,bus=ide.1,bootindex=1",
-		"-bios", m.BIOS,
-		"-fw_cfg", "name=opt/seabios/tpm-platform-auth-handoff,string=1",
-		"-fw_cfg", "name=opt/seabios/cert-vpd,file=" + m.VPD,
-		"-kernel", m.Kernel, "-append", m.Append,
-		"-smbios", "type=1,manufacturer=Opengear,product=platypus,sku=" + m.Model.Name + ",serial=" + m.Serial,
-		"-smbios", "type=2,manufacturer=Opengear,product=platypus",
-		"-chardev", "socket,id=chrtpm,path=" + run(TPMSocket),
-		"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
-		"-device", spec.TPMDevice + ",tpmdev=tpm0",
 	}
+	if m.Model.Platform == model.OM2200 {
+		args = append(args,
+			"-device", "ide-hd,drive=osdisk,bus=ide.1,bootindex=1",
+			"-bios", m.BIOS,
+			"-fw_cfg", "name=opt/seabios/tpm-platform-auth-handoff,string=1",
+			"-fw_cfg", "name=opt/seabios/cert-vpd,file="+m.VPD,
+			"-kernel", m.Kernel, "-append", m.Append,
+			"-smbios", "type=1,manufacturer=Opengear,product=platypus,sku="+m.Model.Name+",serial="+m.Serial,
+			"-smbios", "type=2,manufacturer=Opengear,product=platypus")
+	} else {
+		// The firmware's initramfs mounts the eMMC, mmcblk0: the ogvm
+		// kernel gives the disk that name (see DeviceTree).
+		args = append(args,
+			"-device", fmt.Sprintf("virtio-blk-device,drive=osdisk,bus=virtio-mmio-bus.%d", cm8100DiskMMIO),
+			"-dtb", m.DeviceTree, "-kernel", m.Kernel, "-initrd", m.Initrd, "-append", m.Append)
+	}
+	args = append(args,
+		"-chardev", "socket,id=chrtpm,path="+run(TPMSocket),
+		"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
+		"-device", spec.TPMDevice+",tpmdev=tpm0")
 	rundir := ""
 	if m.SerialSockets {
 		rundir = m.RunDir
 	}
-	args = append(args, serialArgs(m.Model.SerialPorts, rundir)...)
-	network, err := networkArgs(m.Model, m.MACs, m.Backends)
+	args = append(args, serialArgs(m.Model.Platform, m.Model.SerialPorts, rundir)...)
+	network, err := networkArgs(m.Model, m.MACs, m.UplinkMAC, m.Backends)
 	if err != nil {
 		return nil, err
 	}
 	return append(args, network...), nil
 }
 
+// uplinkSubnet is the subnet of the uplink's user-mode network, apart from
+// the ports' (NATSubnet).
+const uplinkSubnet = "10.0.15.0/24"
+
+// cm8100DiskMMIO is the virtio-mmio transport of the CM8100's disk.
+const cm8100DiskMMIO = 5
+
+// DumpArgs returns the arguments with which QEMU writes the device tree of
+// the machine (without its devices) to path and exits.
+func (m Machine) DumpArgs(path string) []string {
+	spec := m.Model.Spec()
+	return []string{
+		"-machine", spec.Machine + ",dumpdtb=" + path, "-accel", spec.Accel, "-cpu", spec.CPU,
+		"-smp", fmt.Sprint(m.CPUs), "-m", fmt.Sprint(m.MemoryMiB), "-display", "none", "-nodefaults",
+	}
+}
+
 // serialArgs places the serial cards. With a runtime directory, each port's
 // character device is a socket there that QEMU listens on; the port's UART
 // sees carrier while it is connected. Without one, the ports have no
 // character device: they are empty jacks, like an unconnected port.
-func serialArgs(ports int, rundir string) []string {
+//
+// On OM2200, see portsPerCard. On CM8100, the ogvm kernel numbers the buses:
+// root port 00:01.0, switch 01:00.0, downstream ports 02:01.0-02:03.0 and
+// cards 03:00.0, 04:00.0 and 05:00.0, which on hardware has ports 1-16; 04:00.0
+// has 17-32 and 03:00.0 33-48.
+func serialArgs(platform model.Platform, ports int, rundir string) []string {
+	slot, downstream := "0x2.1", []int{1, 2, 3}
+	if platform == model.CM8100 {
+		slot, downstream = "0x1.0", []int{3, 2, 1}
+	}
 	args := []string{
-		"-device", "pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=0x2.1,chassis=33",
+		"-device", "pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=" + slot + ",chassis=33",
 		"-device", "x3130-upstream,id=ogvm-serial-up,bus=ogvm-serial-rp",
 	}
 	for d := 1; d <= 3; d++ {
 		args = append(args, "-device", fmt.Sprintf("xio3130-downstream,id=ogvm-serial-dp%d,bus=ogvm-serial-up,addr=0x%d.0,chassis=%d,slot=%d", d, d, 33+d, d))
 	}
 	for card := range ports / portsPerCard {
-		device := fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=ogvm-serial-dp%d", card, card+1)
+		device := fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=ogvm-serial-dp%d", card, downstream[card])
 		if rundir != "" {
 			for i := 1; i <= portsPerCard; i++ {
 				n := card*portsPerCard + i
@@ -241,10 +291,12 @@ func serialArgs(ports int, rundir string) []string {
 // NIC is the QMP name of network port i's NIC, for set_link.
 func NIC(i int) string { return fmt.Sprintf("nic%d", i) }
 
-// networkArgs places each network port's igb NIC behind a root port that
-// presents the hardware NIC's IDs (see model.Port). Every port has a
-// backend, since QEMU cannot add one later.
-func networkArgs(m model.Model, macs []string, backends []Backend) ([]string, error) {
+// networkArgs places each network port's NIC where the firmware expects
+// the hardware's: on OM2200, an igb NIC behind a root port that presents
+// the hardware NIC's IDs; on CM8100, a virtio NIC on the port's virtio-mmio
+// transport (see model.Port). Every port has a backend, since QEMU cannot
+// add one later.
+func networkArgs(m model.Model, macs []string, uplinkMAC string, backends []Backend) ([]string, error) {
 	var args []string
 	for i, port := range m.Ports {
 		var backend Backend
@@ -255,6 +307,11 @@ func networkArgs(m model.Model, macs []string, backends []Backend) ([]string, er
 		if err != nil {
 			return nil, err
 		}
+		if m.Platform == model.CM8100 {
+			args = append(args, "-netdev", netdev,
+				"-device", fmt.Sprintf("virtio-net-device,netdev=%s,id=%s,bus=virtio-mmio-bus.%d,mac=%s", port.Name, NIC(i), port.MMIO, macs[i]))
+			continue
+		}
 		root := fmt.Sprintf("pcie-root-port,id=ogvm-%s-rp,bus=pcie.0,addr=%s,chassis=%d,x-pci-vendor-id=0x%04x,x-pci-device-id=0x%04x",
 			port.Name, port.Slot, 40+i, port.Vendor, port.Device)
 		if strings.HasSuffix(port.Slot, ".0") {
@@ -263,6 +320,15 @@ func networkArgs(m model.Model, macs []string, backends []Backend) ([]string, er
 		args = append(args, "-device", root,
 			"-netdev", netdev,
 			"-device", fmt.Sprintf("igb,netdev=%s,id=%s,bus=ogvm-%s-rp,mac=%s", port.Name, NIC(i), port.Name, macs[i]))
+	}
+	if u := m.Uplink; u != nil {
+		// The switch is not emulated, so the uplink leads nowhere. It has
+		// carrier, as on hardware, and the firmware sends on it: its
+		// backend must take what it sends, which QEMU's user-mode network
+		// does, here restricted to the guest (a hub port alone takes
+		// nothing, and stalls the NIC's transmit queue).
+		args = append(args, "-netdev", fmt.Sprintf("user,id=%s,net=%s,restrict=on,ipv6=off", u.Name, uplinkSubnet),
+			"-device", fmt.Sprintf("virtio-net-device,netdev=%s,id=ogvm-%s,bus=virtio-mmio-bus.%d,mac=%s", u.Name, u.Name, u.MMIO, uplinkMAC))
 	}
 	return args, nil
 }

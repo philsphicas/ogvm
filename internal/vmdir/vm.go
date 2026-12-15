@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"time"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -59,7 +60,13 @@ type Firmware struct {
 type Assets struct {
 	QEMU               string `json:"qemu"`
 	QEMUManifestSHA256 string `json:"qemu_manifest_sha256"`
-	BIOSSHA256         string `json:"bios_sha256,omitempty"`
+	// BIOSSHA256 is the OM2200 BIOS.
+	BIOSSHA256 string `json:"bios_sha256,omitempty"`
+	// Kernels are the SHA256s of the CM8100 ogvm kernels the VM boots, by
+	// the release of the firmware kernel each stands in for. A release is
+	// pinned when the VM first boots it, as after an upgrade; the map is
+	// replaced, never changed, when one is added.
+	Kernels map[string]string `json:"kernels,omitempty"`
 }
 
 // Resources are the VM's CPUs and memory, fixed at creation: the guest
@@ -158,8 +165,20 @@ func (vm *VM) validate() error {
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
 	}
-	if m.Platform == model.OM2200 && vm.Assets.BIOSSHA256 == "" {
-		return errors.New("no BIOS pin")
+	for release, sum := range vm.Assets.Kernels {
+		if !assets.ReleasePattern.MatchString(release) || !sha256Pattern.MatchString(sum) {
+			return errors.New("invalid kernel pin")
+		}
+	}
+	switch m.Platform {
+	case model.OM2200:
+		if vm.Assets.BIOSSHA256 == "" || len(vm.Assets.Kernels) != 0 {
+			return errors.New("an OM2200 pins a BIOS and no kernels")
+		}
+	case model.CM8100:
+		if vm.Assets.BIOSSHA256 != "" || len(vm.Assets.Kernels) == 0 {
+			return errors.New("a CM8100 pins kernels and no BIOS")
+		}
 	}
 	cert, err := bundle.ParseCertificate([]byte(vm.Firmware.SignerCertificate))
 	if err != nil {

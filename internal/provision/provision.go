@@ -64,6 +64,10 @@ type Timeouts struct {
 // DefaultTimeouts suit a KVM guest.
 var DefaultTimeouts = Timeouts{Boot: 15 * time.Minute, Step: 45 * time.Second, Command: 2 * time.Minute}
 
+// EmulatedTimeouts suit an emulated (TCG) guest, which boots and runs
+// commands many times slower.
+var EmulatedTimeouts = Timeouts{Boot: 45 * time.Minute, Step: 3 * time.Minute, Command: 10 * time.Minute}
+
 // ShellOpenError means provisioning failed while logged in and could not
 // confirm the logout: the console may still hold a root shell, so it must
 // not be handed to a client.
@@ -94,7 +98,7 @@ var (
 	retypePrompt    = regexp.MustCompile(`(?i)retype new password: *$`)
 	shellPrompt     = regexp.MustCompile(`root@[^\r\n]*# *$`)
 	loginIncorrect  = regexp.MustCompile(`(?i)login incorrect`)
-	kernelMessage   = regexp.MustCompile(`\[ *[0-9]+\.[0-9]+\] [^\r\n]*\r?\n`)
+	kernelMessage   = regexp.MustCompile(`(\[ *[0-9]+\.[0-9]+\] [^\r\n]*|\*\* [^\r\n*]+ \*\*)\r?\n`)
 	changeRefused   = regexp.MustCompile(`(?i)bad password|do not match|manipulation error|exhausted maximum`)
 )
 
