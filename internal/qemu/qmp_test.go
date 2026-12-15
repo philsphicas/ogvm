@@ -90,9 +90,9 @@ func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 	if _, err := q.Call("system_powerdown", nil); err == nil {
 		t.Fatal("a command reached an exited QEMU")
 	}
+	start := time.Now()
 	go q.readLoop()
 	// The reader reads to the end, then the event must be there.
-	start := time.Now()
 	<-q.Done()
 	if q.Ended().Before(start) || q.Ended().After(time.Now()) {
 		t.Fatalf("ended at %v", q.Ended())
