@@ -3,6 +3,7 @@
 # store DEST, checking each download against its pinned SHA256:
 #   DEST/qemu/BUILD/...        ogvm's QEMU build
 #   DEST/bios/SHA256.bin       the OM2200 BIOS
+#   DEST/kernels/SHA256.zImage the CM8100 ogvm kernels
 # make assets runs it for ~/.cache/ogvm, the store a native ogvm uses by
 # default (OGVM_ASSETS names another); a container image's store is
 # /usr/share/ogvm.
@@ -21,11 +22,11 @@ cleanup() {
 		chmod -R u+w "$work"
 		rm -rf "$work"
 	fi
-	# Only the two directories this script made writable: what is in them
-	# was made read-only before it was published.
-	chmod a+rx,a-w "$dest/qemu" "$dest/bios" 2>/dev/null || true
+	# Only the directories this script made writable: what is in them was
+	# made read-only before it was published.
+	chmod a+rx,a-w "$dest/qemu" "$dest/bios" "$dest/kernels" 2>/dev/null || true
 }
-for sub in qemu bios; do
+for sub in qemu bios kernels; do
 	if [ -L "$dest/$sub" ] || { [ -e "$dest/$sub" ] && [ ! -d "$dest/$sub" ]; }; then
 		echo "$dest/$sub must be a directory (not a symlink); the store must hold its assets itself" >&2
 		exit 1
@@ -33,8 +34,8 @@ for sub in qemu bios; do
 done
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
-mkdir -p "$dest/qemu" "$dest/bios"
-chmod u+w "$dest/qemu" "$dest/bios"
+mkdir -p "$dest/qemu" "$dest/bios" "$dest/kernels"
+chmod u+w "$dest/qemu" "$dest/bios" "$dest/kernels"
 # Work on the destination's file system, so that each final mv publishes a
 # complete asset atomically.
 work=$(mktemp -d "$dest/.fetch.XXXXXX")
@@ -76,8 +77,8 @@ check_qemu() {
 		for program in "$1"/bin/*; do [ -x "$program" ] || return 1; done
 }
 
-grep -q '^qemu ' "$pins" && grep -q '^bios ' "$pins" ||
-	{ echo "$pins must pin a QEMU build and a BIOS" >&2; exit 1; }
+grep -q '^qemu ' "$pins" && grep -q '^bios ' "$pins" && grep -q '^kernel ' "$pins" ||
+	{ echo "$pins must pin a QEMU build, a BIOS and a kernel" >&2; exit 1; }
 grep '^qemu ' "$pins" | while read -r _ build url sum manifest; do
 	if [ -e "$dest/qemu/$build" ] || [ -L "$dest/qemu/$build" ]; then
 		check_qemu "$dest/qemu/$build" "$manifest" && published "$dest/qemu/$build" ||
@@ -108,4 +109,16 @@ grep '^bios ' "$pins" | while read -r _ name url sum; do
 	fetch "$url" "$sum" "$work/bios.bin" 1048576
 	chmod a+r,a-w "$work/bios.bin"
 	mv -T "$work/bios.bin" "$target"
+done
+grep '^kernel ' "$pins" | while read -r _ release url sum; do
+	target=$dest/kernels/$sum.zImage
+	if [ -e "$target" ] || [ -L "$target" ]; then
+		[ -f "$target" ] && [ ! -L "$target" ] && small "$target" 65536 && published "$target" && hash_is "$target" "$sum" ||
+			{ echo "$target is not the pinned kernel; remove it and run this again" >&2; exit 1; }
+		continue
+	fi
+	echo "kernel $release: $url"
+	fetch "$url" "$sum" "$work/kernel" 67108864
+	chmod a+r,a-w "$work/kernel"
+	mv -T "$work/kernel" "$target"
 done

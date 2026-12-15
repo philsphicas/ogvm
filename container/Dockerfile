@@ -1,6 +1,6 @@
-# ogvm's base image: ogvm, its pinned QEMU build and the OM2200 BIOS (a
-# read-only, hash-checked asset store in /usr/share/ogvm), and the programs
-# ogvm runs. It holds no firmware: mount a bundle and name it with
+# ogvm's base image: ogvm, its pinned QEMU build, the OM2200 BIOS and the
+# CM8100 ogvm kernels (a read-only, hash-checked asset store in
+# /usr/share/ogvm), and the programs ogvm runs. It holds no firmware: mount a bundle and name it with
 # OGVM_FIRMWARE, or build a firmware image FROM this one.
 #
 #   docker build -f container/Dockerfile -t ogvm .

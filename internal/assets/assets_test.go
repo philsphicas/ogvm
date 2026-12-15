@@ -13,7 +13,7 @@ import (
 
 func TestPinnedParses(t *testing.T) {
 	p := Pinned()
-	if p.CurrentQEMU().ID == "" || p.CurrentBIOS().SHA256 == "" {
+	if p.CurrentQEMU().ID == "" || p.CurrentBIOS().SHA256 == "" || len(p.KernelReleases()) == 0 {
 		t.Fatalf("%+v", p)
 	}
 }
@@ -167,5 +167,49 @@ func TestHashFileRejects(t *testing.T) {
 func TestLocate(t *testing.T) {
 	if s, err := Locate("rel"); err != nil || !filepath.IsAbs(s.Dir) {
 		t.Fatal(s, err)
+	}
+}
+
+func TestKernel(t *testing.T) {
+	store := Store{t.TempDir()}
+	data := []byte("zImage")
+	sum := hexSum(data)
+	write(t, filepath.Join(store.Dir, "kernels", sum+".zImage"), data)
+	if path, err := store.Kernel(sum); err != nil || path != filepath.Join(store.Dir, "kernels", sum+".zImage") {
+		t.Fatal(path, err)
+	}
+	other := hexSum([]byte("other"))
+	write(t, filepath.Join(store.Dir, "kernels", other+".zImage"), data)
+	if _, err := store.Kernel(other); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("a kernel that does not match its name: %v", err)
+	}
+	if _, err := store.Kernel(hexSum([]byte("missing"))); err == nil || !strings.Contains(err.Error(), "does not have") {
+		t.Fatalf("a missing kernel: %v", err)
+	}
+	if _, err := store.Kernel("../x"); err == nil {
+		t.Fatal("an invalid SHA256 was accepted")
+	}
+}
+
+func TestCurrentKernel(t *testing.T) {
+	a, b, c := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	p, err := parsePins("qemu 9.2.4-0123456789ab https://x " + a + " " + a + "\nbios b https://x " + a +
+		"\nkernel 6.6.84-og https://k/1 " + a + "\nkernel 6.18.33-og https://k/2 " + b + "\nkernel 6.6.84-og https://k/3 " + c + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k, ok := p.CurrentKernel("6.6.84-og"); !ok || k.SHA256 != c {
+		t.Fatalf("%+v %v", k, ok)
+	}
+	if _, ok := p.CurrentKernel("6.1.0-og"); ok {
+		t.Fatal("found a kernel for an unpinned release")
+	}
+	if got := p.KernelReleases(); strings.Join(got, " ") != "6.6.84-og 6.18.33-og" {
+		t.Fatal(got)
+	}
+	for _, line := range []string{"kernel 6.6.84 https://k " + a, "kernel 6.6.84-og http://k " + a, "kernel 6.6.84-og https://k x"} {
+		if _, err := parsePins("qemu 9.2.4-0123456789ab https://x " + a + " " + a + "\nbios b https://x " + a + "\n" + line + "\n"); err == nil {
+			t.Errorf("accepted %q", line)
+		}
 	}
 }
