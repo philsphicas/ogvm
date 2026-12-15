@@ -54,27 +54,45 @@ steps:
         # manifest, read with the base image's unsquashfs.
         manifest=$(docker run --rm --network none --entrypoint unsquashfs \
           -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$base" -cat /firmware.raucb manifest.raucm)
-        # field KEY: the value of KEY in the manifest's [update] section, trimmed,
-        # with each run of whitespace in it made one space.
-        field() {
-          printf '%s\n' "$manifest" | awk -v key="$1" '
-            /^[[:space:]]*\[/ { section = $0; gsub(/[[:space:]]/, "", section); next }
-            section == "[update]" && index($0, "=") {
-              k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
-              gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
-              gsub(/[[:space:]]+/, " ", v)
-              if (k == key) { print v; exit }
-            }'
-        }
+        # The manifest's platform and version, read as ogvm reads them: an INI
+        # file without duplicate sections or keys; the platform is that of the first
+        # compatible it knows.
+        info=$(printf '%s\n' "$manifest" | awk '
+          { line = $0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", line) }
+          line == "" || line ~ /^[#;]/ { next }
+          line ~ /^\[.*\]$/ {
+            section = substr(line, 2, length(line) - 2)
+            if (section in sections) bad = 1
+            sections[section] = 1; next
+          }
+          section == "" || !index(line, "=") { bad = 1; next }
+          {
+            k = substr(line, 1, index(line, "=") - 1); v = substr(line, index(line, "=") + 1)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", k); gsub(/^[[:space:]]+|[[:space:]]+$/, "", v)
+            if ((section, k) in fields) bad = 1
+            fields[section, k] = v
+          }
+          END {
+            if (bad) exit 1
+            n = split(fields["update", "compatible"], c, /[[:space:]]+/)
+            for (i = 1; i <= n && p == ""; i++) {
+              if (c[i] == "opengear-ogpuma") p = "om2200"
+              if (c[i] == "opengear-ogarmada") p = "cm8100"
+            }
+            print p, fields["update", "version"]
+          }') ||
+          { echo "the bundle has a manifest ogvm cannot read" >&2; exit 1; }
+        platform=${info%% *}
+        firmware=${info#* }
+        case $platform in
+        om2200 | cm8100) ;;
+        *) echo "not OM2200 or CM8100 firmware" >&2; exit 1 ;;
+        esac
+        printf '%s\n' "$firmware" | grep -Eqx '[0-9A-Za-z._-]+' || { echo "unexpected firmware version" >&2; exit 1; }
         # ogvm's version, from the base image's binary.
         ogvm=$(docker run --rm "$base" version | sed -n 's/^ogvm //p')
         printf '%s\n' "$ogvm" | grep -Eqx '[0-9A-Za-z._-]+'
-        case " $(field compatible) " in
-        *" opengear-ogpuma "*) platform=om2200 ;;
-        *" opengear-ogarmada "*) platform=cm8100 ;;
-        *) echo "not OM2200 or CM8100 firmware" >&2; exit 1 ;;
-        esac
-        tag=$REGISTRY/ogvm-$platform:$(field version)-ogvm$ogvm
+        tag=$REGISTRY/ogvm-$platform:$firmware-ogvm$ogvm
         # The image: the base, and the bundle where ogvm looks for it.
         # ogvm verifies the bundle when it prepares a VM.
         printf '%s\n' "FROM $base" 'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' >bundle/Dockerfile
