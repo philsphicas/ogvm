@@ -18,7 +18,8 @@ func TestModels(t *testing.T) {
 		if _, ok := SpecFor(m.Platform); !ok {
 			t.Errorf("%s: no spec", m.Name)
 		}
-		if m.SerialPorts%16 != 0 || m.SerialPorts < 16 || m.SerialPorts > 48 {
+		// One to three 16-port cards, or on CM8100 two boards of three.
+		if m.SerialPorts%16 != 0 || m.SerialPorts < 16 || m.SerialPorts > 48 && (m.Platform != CM8100 || m.SerialPorts != 96) {
 			t.Errorf("%s: %d serial ports", m.Name, m.SerialPorts)
 		}
 		var names []string
@@ -58,7 +59,7 @@ func TestModels(t *testing.T) {
 			t.Errorf("%s: lookup %v", m.Name, err)
 		}
 	}
-	if count[OM2200] != 28 || count[CM8100] != 22 {
+	if count[OM2200] != 28 || count[CM8100] != 27 {
 		t.Fatalf("models per platform %v", count)
 	}
 }
@@ -78,6 +79,8 @@ func TestModelExamples(t *testing.T) {
 		{"CM8116-10G", 16, 4, "net3", false, true},
 		{"CM8132-10G-C", 32, 4, "net3", true, true},
 		{"CM8148-10G-USB-LSP", 48, 4, "net3", false, true},
+		{"CM8196-10G", 96, 4, "net3", false, true},
+		{"CM8196-10G-DDC-LSP", 96, 4, "net3", false, true},
 	} {
 		m, err := Lookup(c.name)
 		if err != nil {
@@ -88,7 +91,7 @@ func TestModelExamples(t *testing.T) {
 			t.Errorf("%s: %+v", c.name, m)
 		}
 	}
-	for _, name := range []string{"CM8132-10G-USB", "OM2248-L-LSP", "OM2224-24E", "CM8148", "CM8196-10G", "om2216"} {
+	for _, name := range []string{"CM8132-10G-USB", "OM2248-L-LSP", "OM2224-24E", "CM8148", "CM8196-10G-C", "CM8196-10G-USB", "om2216"} {
 		if _, err := Lookup(name); err == nil {
 			t.Errorf("%s was found", name)
 		}

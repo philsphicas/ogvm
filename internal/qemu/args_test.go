@@ -297,3 +297,69 @@ func TestArgsCM8132(t *testing.T) {
 		t.Fatalf("serial cards %v", cards)
 	}
 }
+
+func TestArgsCM8196(t *testing.T) {
+	m := testCM8100(t)
+	var err error
+	if m.Model, err = model.Lookup("CM8196-10G"); err != nil {
+		t.Fatal(err)
+	}
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	devices := option(args, "-device")
+	var cards []string
+	for _, d := range devices {
+		if strings.HasPrefix(d, "xr17v8358,") {
+			cards = append(cards, d)
+		}
+	}
+	// The second board's root port, 00:02.0, and switch.
+	for _, want := range []string{
+		"pcie-root-port,id=ogvm-serial2-rp,bus=pcie.0,addr=0x2.0,chassis=37",
+		"x3130-upstream,id=ogvm-serial2-up,bus=ogvm-serial2-rp",
+		"xio3130-downstream,id=ogvm-serial2-dp3,bus=ogvm-serial2-up,addr=0x3.0,chassis=40,slot=3",
+		"pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=0x1.0,chassis=33",
+	} {
+		if !slices.Contains(devices, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	// Ports 1-48 on the second board's 08:00.0, 09:00.0 and 0a:00.0, and
+	// 49-96 on the first board's 05:00.0, 04:00.0 and 03:00.0.
+	want := []string{
+		"id=ogvm-serial0,bus=ogvm-serial2-dp1,chardev1=ogvm-port01,",
+		"id=ogvm-serial1,bus=ogvm-serial2-dp2,chardev1=ogvm-port17,",
+		"id=ogvm-serial2,bus=ogvm-serial2-dp3,chardev1=ogvm-port33,",
+		"id=ogvm-serial3,bus=ogvm-serial-dp3,chardev1=ogvm-port49,",
+		"id=ogvm-serial4,bus=ogvm-serial-dp2,chardev1=ogvm-port65,",
+		"id=ogvm-serial5,bus=ogvm-serial-dp1,chardev1=ogvm-port81,",
+	}
+	if len(cards) != len(want) {
+		t.Fatalf("serial cards %v", cards)
+	}
+	for i, c := range cards {
+		if !strings.HasPrefix(c, "xr17v8358,"+want[i]) {
+			t.Errorf("card %d: %s", i, c)
+		}
+	}
+	if !strings.HasSuffix(cards[5], ",chardev16=ogvm-port96") || len(option(args, "-chardev")) != 98 {
+		t.Errorf("not 96 ports: %s", cards[5])
+	}
+}
+
+func TestSerialCards(t *testing.T) {
+	for _, c := range []struct {
+		platform model.Platform
+		ports    int
+		ok       bool
+	}{
+		{model.OM2200, 48, true}, {model.OM2200, 96, false}, {model.OM2200, 0, false},
+		{model.CM8100, 16, true}, {model.CM8100, 64, false}, {model.CM8100, 96, true}, {model.CM8100, 20, false},
+	} {
+		if got := serialCards(c.platform, c.ports); (got != nil) != c.ok || got != nil && len(got) != c.ports/portsPerCard {
+			t.Errorf("%s with %d ports: %v", c.platform, c.ports, got)
+		}
+	}
+}

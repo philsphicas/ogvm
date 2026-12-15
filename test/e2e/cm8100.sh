@@ -2,7 +2,8 @@
 # The guest's commands are quoted so that its shell expands them.
 # shellcheck disable=SC2016
 #
-# End-to-end test of a CM8148-10G in containerlab, with real firmware: og1
+# End-to-end test of a CM8100 model (MODEL, default CM8148-10G) in
+# containerlab, with real firmware: og1
 # with Linux peers on its switch ports net1 and net2 and on net3, and its
 # serial port 1 cabled through a patch panel (console-xconnect) to a peer's
 # console.
@@ -10,7 +11,8 @@
 #   OGVM_FIRMWARE=/path/to/CM81xx-....raucb test/e2e/cm8100.sh
 #
 # It checks first-boot provisioning (static addresses on net1 and net3, with
-# a gateway on net3), the switch ports with ogcli (net1 provisioned, net2
+# a gateway on net3), that the firmware has each of the model's serial ports,
+# the switch ports with ogcli (net1 provisioned, net2
 # created by hand; read back, traffic and a guest reboot), the serial port's
 # carrier and data both ways, the console, a provisioning interrupted by a
 # killed container, and a restarted and a recreated container keeping the
@@ -24,6 +26,7 @@ set -eu
 
 : "${OGVM_FIRMWARE:?set OGVM_FIRMWARE to a CM81xx firmware bundle}"
 IMAGE=${IMAGE:-ogvm:dev}
+MODEL=${MODEL:-CM8148-10G}
 LAB=${LAB:-ogvm-e2e-cm}
 CPUS=${CPUS:-4}
 XC_IMAGE=${XC_IMAGE:-ghcr.io/philsphicas/console-xconnect:1.0.0}
@@ -114,7 +117,7 @@ topology:
         - __clabNodeDir__/data:/data
         - __clabDir__/consoles:/consoles
       env:
-        OGVM_MODEL: CM8148-10G
+        OGVM_MODEL: $MODEL
         OGVM_FIRMWARE: /firmware.raucb
         OGVM_CPUS: "$CPUS"
         OGVM_NET1_ADDR: 10.1.1.2/24
@@ -174,6 +177,15 @@ wait_for 300 "SSH to net3" guest true
 guest_has "ip -4 addr show dev net3" "inet 10.0.1.2/30" || fail "net3 lacks 10.0.1.2/30"
 if guest_has "ip -4 addr show dev net3" "192.168.0.1"; then fail "net3 still has 192.168.0.1"; fi
 wait_for 120 "the default route via 10.0.1.1" guest_has "ip -4 route show default" "via 10.0.1.1 dev net3"
+
+log "the serial ports"
+# Each of the model's ports, named by the firmware for a tty of its own.
+ports=$(node og1 ogvm show | sed -n 's/^Serial ports *\([0-9]*\),.*/\1/p')
+[ "${ports:-0}" -ge 16 ] || fail "ogvm show reports no serial ports"
+named=$(guest 'readlink -f /dev/serial/by-opengear-id/port* | sort -u | wc -l')
+[ "$named" -eq "$ports" ] || fail "the firmware names $named serial ports, not $ports"
+[ "$(guest "ogcli get ports | grep -c '^ports\[[0-9]*\]\.label='")" -ge "$ports" ] ||
+	fail "ogcli lists fewer than $ports ports"
 
 log "the switch ports with ogcli"
 guest "ogcli create conn mode=\\\"static\\\" physif=\\\"net2\\\" ipv4_static_settings.address=\\\"10.1.2.2\\\" ipv4_static_settings.netmask=\\\"255.255.255.0\\\"" >/dev/null

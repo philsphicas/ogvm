@@ -33,7 +33,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/listener"
 )
 
-// Name is port n's name, port01 to port48.
+// Name is port n's name, port01 to port96.
 func Name(n int) string { return fmt.Sprintf("port%02d", n) }
 
 // Socket is the file name of port n's socket, in the consoles directory and,

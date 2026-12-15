@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/model"
@@ -189,7 +190,7 @@ func (m Machine) Args() ([]string, error) {
 	if m.Backends != nil && len(m.Backends) != len(m.Model.Ports) {
 		return nil, errors.New("one backend per network port is needed")
 	}
-	if m.Model.SerialPorts%portsPerCard != 0 || m.Model.SerialPorts > 3*portsPerCard {
+	if serialCards(m.Model.Platform, m.Model.SerialPorts) == nil {
 		return nil, fmt.Errorf("unsupported serial port count %d", m.Model.SerialPorts)
 	}
 	run := func(name string) string { return filepath.Join(m.RunDir, name) }
@@ -252,29 +253,79 @@ func (m Machine) DumpArgs(path string) []string {
 	}
 }
 
-// serialArgs places the serial cards. With a runtime directory, each port's
-// character device is a socket there that QEMU listens on; the port's UART
-// sees carrier while it is connected. Without one, the ports have no
-// character device: they are empty jacks, like an unconnected port.
+// A serial board: a root port, at slot on pcie.0, with a switch whose
+// three downstream ports hold the board's cards. Its devices' IDs start
+// with id.
+type serialBoard struct {
+	id, slot string
+	chassis  int
+}
+
+// A serial card: its board and its switch's downstream port, 1 to 3.
+type serialCard struct {
+	board      serialBoard
+	downstream int
+}
+
+// serialCards returns where the cards for ports serial ports go, in port
+// order (ports 1-16 on the first card), or nil if the platform has no such
+// model.
 //
-// On OM2200, see portsPerCard. On CM8100, the ogvm kernel numbers the buses:
-// root port 00:01.0, switch 01:00.0, downstream ports 02:01.0-02:03.0 and
-// cards 03:00.0, 04:00.0 and 05:00.0, which on hardware has ports 1-16; 04:00.0
-// has 17-32 and 03:00.0 33-48.
+// On OM2200, see portsPerCard. On CM8100, the ogvm kernel numbers the
+// buses: root port 00:01.0, switch 01:00.0, downstream ports 02:01.0-02:03.0
+// and cards 03:00.0, 04:00.0 and 05:00.0, which on hardware has ports 1-16;
+// 04:00.0 has 17-32 and 03:00.0 33-48. The CM8196-10G has a second board
+// above that one, as on hardware a root port of its own: 00:02.0, switch
+// 06:00.0, and cards 08:00.0 (ports 1-16), 09:00.0 (17-32) and 0a:00.0
+// (33-48); the first board has ports 49-96. The firmware takes a card at
+// 08:00.0 as the second board.
+func serialCards(platform model.Platform, ports int) []serialCard {
+	if ports <= 0 || ports%portsPerCard != 0 {
+		return nil
+	}
+	n := ports / portsPerCard
+	if platform == model.OM2200 && n <= 3 {
+		board := serialBoard{id: "ogvm-serial", slot: "0x2.1", chassis: 33}
+		return []serialCard{{board, 1}, {board, 2}, {board, 3}}[:n]
+	}
+	if platform != model.CM8100 || n > 3 && n != 6 {
+		return nil
+	}
+	lower := serialBoard{id: "ogvm-serial", slot: "0x1.0", chassis: 33}
+	cards := []serialCard{{lower, 3}, {lower, 2}, {lower, 1}}[:min(n, 3)]
+	if n == 6 {
+		upper := serialBoard{id: "ogvm-serial2", slot: "0x2.0", chassis: 37}
+		cards = append([]serialCard{{upper, 1}, {upper, 2}, {upper, 3}}, cards...)
+	}
+	return cards
+}
+
+// serialArgs places the serial cards (see serialCards). With a runtime
+// directory, each port's character device is a socket there that QEMU
+// listens on; the port's UART sees carrier while it is connected. Without
+// one, the ports have no character device: they are empty jacks, like an
+// unconnected port. On OM2200, the switch is there even on models with
+// fewer ports.
 func serialArgs(platform model.Platform, ports int, rundir string) []string {
-	slot, downstream := "0x2.1", []int{1, 2, 3}
-	if platform == model.CM8100 {
-		slot, downstream = "0x1.0", []int{3, 2, 1}
+	var args []string
+	cards := serialCards(platform, ports)
+	// Each board, with its switch, once.
+	var boards []serialBoard
+	for _, c := range cards {
+		if !slices.Contains(boards, c.board) {
+			boards = append(boards, c.board)
+		}
 	}
-	args := []string{
-		"-device", "pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=" + slot + ",chassis=33",
-		"-device", "x3130-upstream,id=ogvm-serial-up,bus=ogvm-serial-rp",
+	for _, b := range boards {
+		args = append(args,
+			"-device", fmt.Sprintf("pcie-root-port,id=%s-rp,bus=pcie.0,addr=%s,chassis=%d", b.id, b.slot, b.chassis),
+			"-device", fmt.Sprintf("x3130-upstream,id=%s-up,bus=%s-rp", b.id, b.id))
+		for d := 1; d <= 3; d++ {
+			args = append(args, "-device", fmt.Sprintf("xio3130-downstream,id=%s-dp%d,bus=%s-up,addr=0x%d.0,chassis=%d,slot=%d", b.id, d, b.id, d, b.chassis+d, d))
+		}
 	}
-	for d := 1; d <= 3; d++ {
-		args = append(args, "-device", fmt.Sprintf("xio3130-downstream,id=ogvm-serial-dp%d,bus=ogvm-serial-up,addr=0x%d.0,chassis=%d,slot=%d", d, d, 33+d, d))
-	}
-	for card := range ports / portsPerCard {
-		device := fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=ogvm-serial-dp%d", card, downstream[card])
+	for card, c := range cards {
+		device := fmt.Sprintf("xr17v8358,id=ogvm-serial%d,bus=%s-dp%d", card, c.board.id, c.downstream)
 		if rundir != "" {
 			for i := 1; i <= portsPerCard; i++ {
 				n := card*portsPerCard + i

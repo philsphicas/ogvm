@@ -97,14 +97,16 @@ var specs = map[Platform]Spec{
 		Emulator: "qemu-system-arm", TPMDevice: "tpm-tis-device", Console: "ttyAMA0,115200",
 		// The ogvm kernel has every firmware module built in, and the
 		// firmware's modules, built for its own kernel, must never load
-		// into it. Emulation is slow: units get ten minutes to start, not
-		// 90 seconds. CPU vulnerability mitigations and mmap
+		// into it. Emulation is slow: units get ten minutes to start, and
+		// devices ten minutes to appear, not 90 seconds (udev is still
+		// naming a CM8196-10G's 96 serial ports when systemd first waits
+		// for the TPM). CPU vulnerability mitigations and mmap
 		// randomization, which only guard the guest against itself, cost
 		// emulated boots about 40% of their time. Kernel messages carry
 		// their time, as on OM2200, so that ogvm tells them apart from the
 		// firmware's output.
 		KernelOptions: "sysctl.kernel.modules_disabled=1 systemd.mask=systemd-modules-load.service " +
-			"systemd.default_timeout_start_sec=600 mitigations=off norandmaps printk.time=1",
+			"systemd.default_timeout_start_sec=600 systemd.default_device_timeout_sec=600 mitigations=off norandmaps printk.time=1",
 		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
 		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
 		DiskBytes:  8 * gib,
@@ -233,11 +235,12 @@ type family struct {
 //     trailing -L or -C as cellular, so no real SKU puts -US or -LSP after
 //     it.
 //   - -USB (CM8100): eight more USB console ports, which the firmware lists
-//     but are not emulated, like the two front ones every model has.
+//     but are not emulated, like the two front ones every model has. Their
+//     board takes the slot of the CM8196-10G's second serial board, so it
+//     has no -USB; nor is it sold with a modem.
 //
-// Not supported: the OM2224-24E (its 24-port switch is not emulated), the
-// CM8196-10G (96 serial ports), and the CM8116, CM8132 and CM8148 without
-// -10G (another board).
+// Not supported: the OM2224-24E (its 24-port switch is not emulated), and
+// the CM8116, CM8132 and CM8148 without -10G (another board).
 var families = []family{
 	{
 		bases: []Model{
@@ -264,6 +267,13 @@ var families = []family{
 			{Name: "CM8148-10G", Platform: CM8100, SerialPorts: 48, Ports: cm8100Ports, FactoryStatic: "net3", Uplink: cm8100Uplink},
 		},
 		suffixes: []string{"-USB", "-USB-LSP"},
+		cellular: "-C",
+	},
+	{
+		bases: []Model{
+			{Name: "CM8196-10G", Platform: CM8100, SerialPorts: 96, Ports: cm8100Ports, FactoryStatic: "net3", Uplink: cm8100Uplink},
+		},
+		suffixes: []string{"", "-US", "-LSP", "-DDC", "-DDC-LSP"},
 		cellular: "-C",
 	},
 }

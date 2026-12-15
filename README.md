@@ -22,12 +22,12 @@ Their firmware upgrades itself as on hardware (see [Firmware upgrades](#firmware
 |---|---|---|---|
 | OM2216, OM2232, OM2248 | 16, 32, 48 | `net1`, `net2`: 1G copper/SFP | `net1` |
 | OM2248-10G | 48 | `net1`, `net2`: 10G SFP+; `net3`: 1G copper | `net3` |
-| CM8116-10G, CM8132-10G, CM8148-10G | 16, 32, 48 | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper | `net3` |
+| CM8116-10G, CM8132-10G, CM8148-10G, CM8196-10G | 16, 32, 48, 96 | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper | `net3` |
 
 Each also comes with the hardware's ordering suffixes: the OM2200 models with `-US`, `-L`,
 `-LSP`, `-DDC`, `-DDC-L` or `-DDC-LSP` (as in `OM2248-10G-DDC-L`), the CM8100 models with
-`-US`, `-C`, `-LSP`, `-DDC` or `-DDC-LSP`, and the CM8116-10G and CM8148-10G also with
-`-USB` or `-USB-LSP`: 50 SKUs in all. The firmware gets the SKU in full, as on hardware, so
+`-US`, `-C`, `-LSP`, `-DDC` or `-DDC-LSP` (the CM8196-10G without `-C`), and the CM8116-10G
+and CM8148-10G also with `-USB` or `-USB-LSP`: 55 SKUs in all. The firmware gets the SKU in full, as on hardware, so
 configuration exports name it as a real unit's do.
 
 - `-L` (OM2200) and `-C` (CM8100): a cellular modem, which isn't emulated. The firmware
@@ -37,8 +37,8 @@ configuration exports name it as a real unit's do.
 - `-US`, `-DDC` and `-LSP` (power cords, power supplies and an ordering code): as the model
   without them.
 
-Not supported: the OM2224-24E (its 24-port switch isn't emulated), the CM8196-10G (96 serial
-ports), and the CM8116, CM8132 and CM8148 without `-10G` (another board).
+Not supported: the OM2224-24E (its 24-port switch isn't emulated), and the CM8116, CM8132
+and CM8148 without `-10G` (another board).
 
 ## Quick start (container)
 
@@ -154,7 +154,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_DIR` | The VM directory. |
-| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
+| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock` (`port96.sock` on a CM8196-10G); default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
@@ -298,7 +298,7 @@ enabled=true` turns it on). LLDP frames pass the container's links both ways.
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
 | `logs/` | Each boot's serial console log and QEMU log. |
-| `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
+| `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock` (`port96.sock` on a CM8196-10G), unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. |
 
@@ -320,12 +320,13 @@ works too.
 ## Serial ports
 
 Each serial port listens on its own socket beside the console: `port01.sock` to
-`port48.sock`. Connecting to one plugs a cable into that port, and the Opengear sees
-carrier (DCD, with DSR and CTS) on it exactly while the connection lasts; carrier means
-"cable connected", not "device healthy", as on hardware. The Opengear has no cabling
-configuration of its own: to cable a port to a device's console, connect the two sockets,
-with a patch panel such as [console-xconnect](https://github.com/philsphicas/console-xconnect)
-or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.sock`.
+`port48.sock`, or as many as the model has (`port96.sock` on a CM8196-10G). Connecting to
+one plugs a cable into that port, and the Opengear sees carrier (DCD, with DSR and CTS) on
+it exactly while the connection lasts; carrier means "cable connected", not "device
+healthy", as on hardware. The Opengear has no cabling configuration of its own: to cable a
+port to a device's console, connect the two sockets, with a patch panel such as
+[console-xconnect](https://github.com/philsphicas/console-xconnect) or by hand with
+`socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.sock`.
 
 - A port takes one client at a time; another is disconnected at once, without a message
   (anything written would reach the device at the other end of the cable).
