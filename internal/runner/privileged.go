@@ -192,19 +192,28 @@ func separate(dir, consoles string) bool {
 	return !inside(dir, consoles) && !inside(resolve(dir), resolve(consoles)) && !vmDirectory(dir, consoles)
 }
 
-// vmDirectory reports whether path, if it exists, is the VM directory dir
-// or one of its own directories, under any name, such as a bind mount.
+// vmDirectory reports whether path, or any of its ancestors, is the VM
+// directory dir or one of its own directories, under any name, such as a
+// bind mount.
 func vmDirectory(dir, path string) bool {
-	info, err := os.Stat(path)
-	if err != nil {
-		return false
-	}
+	var own []os.FileInfo
 	for _, d := range []string{dir, filepath.Join(dir, vmdir.TmpDir), filepath.Join(dir, vmdir.TPMDir), filepath.Join(dir, vmdir.LogsDir)} {
-		if other, err := os.Stat(d); err == nil && os.SameFile(info, other) {
-			return true
+		if info, err := os.Stat(d); err == nil {
+			own = append(own, info)
 		}
 	}
-	return false
+	for p := path; ; p = filepath.Dir(p) {
+		if info, err := os.Stat(p); err == nil {
+			for _, o := range own {
+				if os.SameFile(info, o) {
+					return true
+				}
+			}
+		}
+		if p == filepath.Dir(p) {
+			return false
+		}
+	}
 }
 
 // resolve returns path with the symlinks in its longest existing prefix

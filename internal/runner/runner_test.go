@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -299,5 +300,58 @@ func TestMakeReachable(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
 		t.Fatal("created a directory through a symlink")
+	}
+}
+
+func TestPublisher(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan struct{}, 8)
+	var published atomic.Int32
+	p := startPublisher(func() {
+		started <- struct{}{}
+		<-release
+		published.Add(1)
+	})
+	p.Signal()
+	<-started
+	// While one publish is in progress, signals coalesce into one more.
+	for range 5 {
+		p.Signal()
+	}
+	release <- struct{}{}
+	<-started
+	stopped := make(chan struct{})
+	go func() {
+		p.Stop()
+		close(stopped)
+	}()
+	// Stop waits for the publish in progress.
+	select {
+	case <-stopped:
+		t.Fatal("Stop did not wait")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(release)
+	<-stopped
+	p.Signal()
+	time.Sleep(50 * time.Millisecond)
+	if got := published.Load(); got != 2 {
+		t.Fatalf("%d publishes", got)
+	}
+}
+
+func TestPublishLastIsLast(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	r.publish(func(s *vmdir.Status) { s.State, s.ConnectedPorts = vmdir.StateRunning, []int{1} })
+	r.publishLast(nil)
+	// A late change, such as a serial port's, after the runner let go.
+	r.publish(func(s *vmdir.Status) { s.State, s.ConnectedPorts = vmdir.StateRunning, []int{2} })
+	status, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.State != vmdir.StateStopped || len(status.ConnectedPorts) != 0 {
+		t.Fatalf("status %s, connected %v", status.State, status.ConnectedPorts)
 	}
 }

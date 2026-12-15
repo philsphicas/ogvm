@@ -8,6 +8,8 @@ import (
 	"syscall"
 	"testing"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/philsphicas/ogvm/internal/listener"
 )
 
@@ -255,5 +257,30 @@ func TestOwnConsoleDirectory(t *testing.T) {
 	}
 	if uid, mode := stat(dir); uid != RunnerUID || mode != 0o700 {
 		t.Fatalf("owner %d, mode %v", uid, mode)
+	}
+}
+
+func TestSeparateThroughABindMount(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	base := t.TempDir()
+	data := filepath.Join(base, "data")
+	mount := filepath.Join(base, "consoles")
+	for _, d := range []string{filepath.Join(data, "tmp"), mount} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount(data, mount, "", unix.MS_BIND, ""); err != nil {
+		t.Skipf("cannot bind mount: %v", err)
+	}
+	defer func() { _ = unix.Unmount(mount, 0) }()
+	// The VM directory, its runtime directory, and a directory still to
+	// be made in it, all under the mount.
+	for _, path := range []string{mount, filepath.Join(mount, "tmp"), filepath.Join(mount, "new", "consoles")} {
+		if separate(data, path) {
+			t.Errorf("%s counted as separate", path)
+		}
 	}
 }

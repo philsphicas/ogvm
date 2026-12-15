@@ -78,6 +78,57 @@ func (r *runner) logf(format string, args ...any) {
 	fmt.Fprintf(r.log, "ogvm: "+format+"\n", args...)
 }
 
+// publishLast publishes the final status, stopped or failed with err, and
+// then nothing more: nothing late, such as a serial port's callback, may
+// overwrite the next runner's status once the lock is released.
+func (r *runner) publishLast(err error) {
+	r.publish(func(s *vmdir.Status) {
+		s.State, s.ConnectedPorts = vmdir.StateStopped, nil
+		if err != nil {
+			s.State, s.Error = vmdir.StateFailed, err.Error()
+		}
+	})
+	r.mu.Lock()
+	r.publishing = false
+	r.mu.Unlock()
+}
+
+// publisher calls publish on a goroutine of its own whenever signalled,
+// coalescing signals that arrive meanwhile, until stopped.
+type publisher struct {
+	signal, stop chan struct{}
+	done         sync.WaitGroup
+}
+
+func startPublisher(publish func()) *publisher {
+	p := &publisher{signal: make(chan struct{}, 1), stop: make(chan struct{})}
+	p.done.Go(func() {
+		for {
+			select {
+			case <-p.signal:
+				publish()
+			case <-p.stop:
+				return
+			}
+		}
+	})
+	return p
+}
+
+// Signal asks for a publish, never waiting.
+func (p *publisher) Signal() {
+	select {
+	case p.signal <- struct{}{}:
+	default:
+	}
+}
+
+// Stop waits for a publish in progress; there is none afterwards.
+func (p *publisher) Stop() {
+	close(p.stop)
+	p.done.Wait()
+}
+
 // publish updates the status snapshot.
 func (r *runner) publish(update func(*vmdir.Status)) {
 	r.mu.Lock()
@@ -148,17 +199,7 @@ func Run(ctx context.Context, o Options) (err error) {
 			r.logf("stopped: %v", err)
 			err = nil
 		}
-		r.publish(func(s *vmdir.Status) {
-			s.State, s.ConnectedPorts = vmdir.StateStopped, nil
-			if err != nil {
-				s.State, s.Error = vmdir.StateFailed, err.Error()
-			}
-		})
-		// That is the last word: a late serial port callback must not
-		// overwrite the next runner's status once the lock is released.
-		r.mu.Lock()
-		r.publishing = false
-		r.mu.Unlock()
+		r.publishLast(err)
 	}()
 	vm, err := r.open(ctx)
 	if err != nil {
@@ -475,30 +516,11 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if ports && m.model.SerialPorts > 0 {
 		// Changes are published by a worker, which coalesces them and never
 		// holds up a port; it stops once the ports have closed.
-		changed, stopped := make(chan struct{}, 1), make(chan struct{})
-		var worker sync.WaitGroup
-		worker.Go(func() {
-			for {
-				select {
-				case <-changed:
-					r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.ports.Connected() })
-				case <-stopped:
-					return
-				}
-			}
-		})
-		defer func() {
-			close(stopped)
-			worker.Wait()
-		}()
+		connected := startPublisher(func() { r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.ports.Connected() }) })
+		defer connected.Stop()
 		m.ports = &serial.Ports{
-			Event: func(msg string) { r.logf("serial %s", msg) },
-			Change: func() {
-				select {
-				case changed <- struct{}{}:
-				default:
-				}
-			},
+			Event:  func(msg string) { r.logf("serial %s", msg) },
+			Change: connected.Signal,
 		}
 		if err := m.ports.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {
 			return err
