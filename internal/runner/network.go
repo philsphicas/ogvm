@@ -12,6 +12,8 @@ import (
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 	"golang.org/x/sys/unix"
@@ -27,10 +29,15 @@ type port struct {
 	linked bool
 	// carrier is the carrier last set.
 	carrier bool
+	// state is the port's link in the container.
+	state netwire.State
+	// tapIndex is the interface index of the port's TAP in the container.
+	tapIndex int
 }
 
 // wire decides what each of the model's ports is joined to for this run:
-// natively, OGVM_NETn_LINK; otherwise nothing.
+// in a container, the interface named after the port, if it can be wired;
+// natively, OGVM_NETn_LINK.
 func (r *runner) wire(m *machine) error {
 	if err := r.settings.CheckPorts(m.model); err != nil {
 		return err
@@ -38,6 +45,11 @@ func (r *runner) wire(m *machine) error {
 	m.ports = make([]port, len(m.model.Ports))
 	for i, p := range m.model.Ports {
 		m.ports[i].name = p.Name
+	}
+	if r.inContainer {
+		return r.wireContainer(m)
+	}
+	for i := range m.model.Ports {
 		link := r.settings.Ports[i+1].Link
 		name := config.EnvNet(i+1, "LINK")
 		switch link.Kind {
@@ -77,11 +89,162 @@ func (r *runner) wire(m *machine) error {
 	return nil
 }
 
-// backends returns the ports' backends, for QEMU.
+// hello tells the privileged supervisor, if any, the ports it expects the
+// VM to have, from vm.json or OGVM_MODEL, before preparing it, so that it
+// can keep them quiet meanwhile. Settings that will stop the run leave
+// the container's interfaces alone.
+func (r *runner) hello() {
+	if r.links == nil {
+		return
+	}
+	name := r.settings.Model
+	if vm, err := vmdir.Load(r.dir); err == nil {
+		name = vm.Model
+	}
+	m, err := model.Lookup(name)
+	if err != nil || r.settings.CheckPorts(m) != nil {
+		return
+	}
+	names := make([]string, len(m.Ports))
+	for i, p := range m.Ports {
+		names[i] = p.Name
+	}
+	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err == nil {
+		_ = tun.Close()
+	}
+	if err := netwire.Hello(r.links, names, err == nil); err != nil {
+		r.logf("warning: telling the supervisor the VM's ports: %v", err)
+	}
+}
+
+// privileges are what a container needs for its links to be wired.
+const privileges = "--cap-add NET_ADMIN and --device /dev/net/tun"
+
+// wireContainer gives each port the TAP that the privileged supervisor
+// joins to the container's interface named after the port. Without the
+// supervisor, or its privileges, the ports have no backend, and a link
+// that appears is reported.
+func (r *runner) wireContainer(m *machine) error {
+	names := make([]string, len(m.ports))
+	for i, p := range m.ports {
+		names[i] = p.name
+	}
+	conn := r.links
+	r.links = nil
+	if conn == nil {
+		m.links = netwire.Watch(names, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf)
+		return nil
+	}
+	// QEMU, as this user, opens the TAPs through /dev/net/tun.
+	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err != nil {
+		_ = conn.Close()
+		reason := fmt.Sprintf("QEMU, as UID %d, cannot open /dev/net/tun (%v); give that user read and write access to it", os.Getuid(), err)
+		if errors.Is(err, os.ErrNotExist) {
+			reason = "the container has no /dev/net/tun; recreate the container with " + privileges
+		}
+		m.links = netwire.Watch(names, reason, r.logf)
+		return nil
+	}
+	_ = tun.Close()
+	client, err := netwire.Request(conn, names)
+	if err != nil {
+		return err
+	}
+	m.links = client
+	if client.TAPs == nil {
+		if client.Unprivileged {
+			client.Unwired = fmt.Sprintf("%s; recreate the container with %s", client.Unwired, privileges)
+		}
+		return nil
+	}
+	for i, p := range m.ports {
+		m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
+		m.ports[i].tapIndex = client.TAPs[p.name]
+	}
+	return nil
+}
+
+// updateLinks takes the latest states of the container's links, and
+// reports what changed. It returns whether any port's link changed.
+func (r *runner) updateLinks(m *machine) bool {
+	if m.links == nil {
+		return false
+	}
+	return r.applyLinks(m, m.links.States(), m.links.TAPs != nil, m.links.Unwired)
+}
+
+// applyLinks takes states; wired says whether the ports have TAPs, and
+// unwired why not.
+func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwired string) bool {
+	changed := false
+	for i, st := range states {
+		if i >= len(m.ports) || st.Port != m.ports[i].name {
+			break
+		}
+		p := &m.ports[i]
+		old := p.state
+		p.state = st
+		if st == old {
+			continue
+		}
+		pending := ""
+		if !m.provisioned {
+			pending = "; carrier once first-boot provisioning is done"
+		}
+		switch {
+		case !st.Present:
+			p.link = ""
+			if old.Present {
+				r.logf("%s: the container's %s is gone", p.name, p.name)
+			}
+		case !wired:
+			p.link = fmt.Sprintf("the container's %s, not wired", p.name)
+			if !old.Present {
+				r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s", p.name, unwired)
+			}
+		case !st.Wired:
+			p.link = fmt.Sprintf("the container's %s, not wired", p.name)
+			if st.Error != old.Error {
+				r.logf("warning: %s: cannot wire the container's %s: %s", p.name, p.name, st.Error)
+			}
+		default:
+			p.link = fmt.Sprintf("the container's %s, MTU %d", p.name, st.MTU)
+			switch {
+			case !old.Wired:
+				peer := ""
+				if !st.Carrier {
+					peer = "; its peer is down"
+				}
+				r.logf("%s: linked to the container's %s (MTU %d)%s%s", p.name, p.name, st.MTU, peer, pending)
+			case st.Carrier != old.Carrier && st.Carrier:
+				r.logf("%s: the link's peer is up", p.name)
+			case st.Carrier != old.Carrier:
+				r.logf("%s: the link's peer is down", p.name)
+			case st.MTU != old.MTU:
+				r.logf("%s: the link's MTU is now %d", p.name, st.MTU)
+			}
+		}
+		p.linked = st.Up()
+		changed = true
+	}
+	return changed
+}
+
+// backends returns the ports' backends, for QEMU. A container's TAP is
+// known by its index, and QEMU opens it by its name as it is now: renamed,
+// it is still the port's; gone, the port has no backend.
 func (m *machine) backends() []qemu.Backend {
 	backends := make([]qemu.Backend, len(m.ports))
 	for i, p := range m.ports {
 		backends[i] = p.backend
+		if p.tapIndex > 0 {
+			backends[i].TAP = ""
+			if iface, err := net.InterfaceByIndex(p.tapIndex); err == nil {
+				backends[i].TAP = iface.Name
+			}
+		}
 	}
 	return backends
 }

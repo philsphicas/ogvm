@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/listener"
+	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -40,6 +42,12 @@ import (
 //     primary group RunnerGID and, as a supplementary group, the group
 //     that owns /dev/kvm (the host's kvm group), never root's group. No
 //     process can gain privileges (no_new_privs).
+//   - This process stays, as root, for the container's network links and
+//     to pass signals on; with CAP_NET_ADMIN and /dev/net/tun, it gives
+//     each of the VM's ports a TAP owned by RunnerUID:RunnerGID, which QEMU
+//     attaches to, and joins the container's interfaces to them as they
+//     come and go (package netwire). The runner learns of the links over a
+//     socket it inherits.
 //
 // Started as any other user (docker run --user), ogvm run skips this and
 // runs as that user.
@@ -99,9 +107,15 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
+	links, runnerLinks, err := netwire.Pair()
+	if err != nil {
+		return 1, err
+	}
+	defer func() { _ = links.Close() }()
 	cmd := exec.Command(self, args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "HOME=/tmp")
+	cmd.ExtraFiles = []*os.File{runnerLinks}
+	cmd.Env = append(os.Environ(), "HOME=/tmp", netwire.EnvFD+"=3")
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Credential: &syscall.Credential{Uid: RunnerUID, Gid: RunnerGID, Groups: groups},
 		Pdeathsig:  syscall.SIGTERM,
@@ -115,9 +129,19 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	}
 	signal.Notify(signals, forwarded...)
 	defer signal.Stop(signals)
-	if err := cmd.Start(); err != nil {
+	err = cmd.Start()
+	runnerLinks.Close()
+	if err != nil {
 		return 1, err
 	}
+	logf := func(format string, args ...any) { fmt.Fprintf(os.Stderr, "ogvm: "+format+"\n", args...) }
+	ctx, cancel := context.WithCancel(context.Background())
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		netwire.Serve(ctx, links, RunnerUID, RunnerGID, logf)
+	}()
+	defer func() { cancel(); <-served }()
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 	for {

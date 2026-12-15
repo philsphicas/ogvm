@@ -109,7 +109,7 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		case suffixLink:
 			if inContainer {
 				// The port number is still checked against the model.
-				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container, whose ports this version of ogvm does not link", name))
+				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container: link the container's interface net%d instead", name, n))
 				s.Ports[n] = port
 				continue
 			}

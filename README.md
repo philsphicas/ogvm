@@ -9,11 +9,11 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 
 ## Status
 
-Work in progress. This version runs the **OM2248-10G** (x86, under KVM). Natively, its
-network ports can be linked to host TAPs or to QEMU's user-mode NAT; in the container they
-have no links yet. Its 48 serial ports listen on Unix sockets, which a patch panel cables
-to other consoles (see [Serial ports](#serial-ports)). Container network wiring, CM8100 and
-the other models come later.
+Work in progress. This version runs the **OM2248-10G** (x86, under KVM). Its network
+ports are linked to the container's interfaces `net1`-`net3` (such as containerlab
+links), or natively to host TAPs or QEMU's user-mode NAT. Its 48 serial ports listen on
+Unix sockets, which a patch panel cables to other consoles (see
+[Serial ports](#serial-ports)). CM8100 and the other models come later.
 
 ## Quick start (container)
 
@@ -62,7 +62,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's (4). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's (8192). |
-| `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Network ports](#network-ports). Ignored, with a warning, in the container. |
+| `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -84,6 +84,42 @@ Every port of the model always exists in the VM, as on the hardware (OM2248-10G:
 and `net2`, 10G SFP+; `net3`, 1G copper). A port without a link has no carrier. Port
 numbers are checked against the model.
 
+Linked ports get carrier only once first-boot provisioning is done, so the factory static
+address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
+
+### Links in the container
+
+The container's interface named after a port, such as the containerlab endpoint
+`og1:net2`, is that port's link. ogvm joins it to the port's TAP with `tc` mirred
+redirects both ways, so every frame passes unchanged, LLDP, STP and LACP included. It
+watches the container's interfaces throughout: a link present at start, added later, or
+removed and added again is wired; when the link's peer goes down, so does the port's
+carrier. The TAP takes the link's MTU. The container's own network stack is kept off
+both (no IPv6 addresses), and `eth0`, the container's management interface, is never
+connected to the VM. Other interfaces are reported as not connected.
+
+Wiring needs `--cap-add NET_ADMIN` and `--device /dev/net/tun`, and `ogvm run` starting as
+root (the image's default): its root process stays to wire links as they come and go,
+while the VM runs unprivileged. Without them, the VM still runs, its ports unlinked, and a
+link that appears is reported as needing the container to be recreated with them.
+
+In containerlab, with the node as in [In containerlab](#in-containerlab):
+
+```yaml
+  nodes:
+    og1:
+      # ... as in "In containerlab"
+      devices: [/dev/kvm, /dev/net/tun]
+      cap-add: [NET_ADMIN]
+    host1:
+      kind: linux
+      image: alpine
+  links:
+    - endpoints: ["og1:net3", "host1:eth1"]
+```
+
+### Links natively
+
 Natively, `OGVM_NETn_LINK` links port `netn` to:
 
 | Value | |
@@ -97,9 +133,6 @@ Natively, `OGVM_NETn_LINK` links port `netn` to:
 OGVM_NET1_LINK=nat:ssh=2222,https=8443 ogvm run og1
 ssh -p 2222 root@127.0.0.1
 ```
-
-Linked ports get carrier only once first-boot provisioning is done, so the factory static
-address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
 
 ## The VM directory
 
@@ -158,10 +191,12 @@ belongs to 1000 as it is.
 
 ## In the container
 
-The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root only to
+The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root to
 give `/data` (and a console directory under a mounted `/consoles`) to UID 1000 and to find
 the group that owns `/dev/kvm`; it then runs the VM, QEMU and the software TPM as
-1000:1000 with that group, without capabilities or a way to gain any. An empty `/data`
+1000:1000 with that group, without capabilities or a way to gain any. The root process
+stays only to pass signals on and to wire the container's network links (see
+[Links in the container](#links-in-the-container)). An empty `/data`
 owned by another user is given to 1000 at mode 0755; a non-empty one must already belong
 to 1000 and is left as it is. A console directory outside `/data` (`/consoles/NODE`, or
 `OGVM_CONSOLES`) that doesn't already belong to 1000 is given to 1000:1000 at mode 0755,
@@ -203,7 +238,8 @@ og1:
   kind: linux
   image: ogvm:dev
   restart-policy: "no"          # kind linux would restart an Opengear powered off
-  devices: [/dev/kvm]
+  devices: [/dev/kvm, /dev/net/tun]   # /dev/net/tun and NET_ADMIN: network links
+  cap-add: [NET_ADMIN]
   env:
     OGVM_MODEL: OM2248-10G
     OGVM_FIRMWARE: /firmware.raucb
