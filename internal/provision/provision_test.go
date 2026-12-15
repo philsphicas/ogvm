@@ -813,6 +813,17 @@ func TestAddressesResume(t *testing.T) {
 	if len(g.static("net1")) != 1 || len(g.static("net2")) != 0 || g.static("net3")[0]["ipv4_static_settings.address"] != "10.0.1.2" || !got.Complete {
 		t.Fatalf("conns %v, progress %+v", g.conns, got)
 	}
+	// A connection with the address under another netmask is updated, not
+	// duplicated.
+	g = newGuest("Opengear1", false)
+	g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net1", "mode": "static",
+		"ipv4_static_settings.address": "172.16.0.5", "ipv4_static_settings.netmask": "255.255.0.0"})
+	if _, _, err := runGuest(t, g, addressPlan, Progress{RootPassword: "Opengear1"}); err != nil {
+		t.Fatal(err)
+	}
+	if net1 := g.static("net1"); len(net1) != 1 || net1[0]["ipv4_static_settings.netmask"] != "255.255.255.0" {
+		t.Fatalf("net1 %v", net1)
+	}
 	// An address already given is skipped.
 	g = newGuest("Opengear1", false)
 	recorded = slices.Clone(addressPlan.Addresses)

@@ -594,18 +594,22 @@ func (s *session) address(a Address, factoryStatic string) error {
 		return err
 	}
 	addr, mask := a.Prefix.Addr().String(), netmask(a.Prefix.Bits())
-	// The connection to update: one with this address already (an
-	// interrupted step), else, on the factory-static port, the factory's.
+	// The connection to update: one with this address already, whatever
+	// its netmask (an interrupted step, or an earlier configuration), else,
+	// on the factory-static port, the factory's.
 	var target *connection
-	for _, want := range []netip.Prefix{a.Prefix, FactoryAddress} {
+	for i, c := range conns {
+		if c.physif == a.Port && c.mode == "static" && c.address == addr {
+			target = &conns[i]
+			break
+		}
+	}
+	if target == nil && a.Port == factoryStatic {
 		for i, c := range conns {
-			if c.physif == a.Port && c.mode == "static" && c.address == want.Addr().String() && c.netmask == netmask(want.Bits()) {
+			if c.physif == a.Port && c.mode == "static" && c.address == FactoryAddress.Addr().String() && c.netmask == netmask(FactoryAddress.Bits()) {
 				target = &conns[i]
 				break
 			}
-		}
-		if target != nil || a.Port != factoryStatic {
-			break
 		}
 	}
 	settings := fmt.Sprintf(`ipv4_static_settings.address=\"%s\" ipv4_static_settings.netmask=\"%s\"`, addr, mask)
