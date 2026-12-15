@@ -2,8 +2,13 @@ package provision
 
 import (
 	"errors"
+	"fmt"
+	"net/netip"
 	"os"
+	"reflect"
 	"regexp"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -43,11 +48,97 @@ type fakeGuest struct {
 	stalledBanner bool
 	// quietRefusal: a refused new password only gets the prompt again.
 	quietRefusal bool
+	// conns are the network connections, in ogcli's order.
+	conns []map[string]string
+	// connsIgnored: ogcli update and create conn succeed without effect.
+	connsIgnored bool
+	// createFails: ogcli create conn exits 1.
+	createFails bool
+}
+
+// factoryConns are the factory's network connections on an OM2248-10G.
+func factoryConns() []map[string]string {
+	conns := []map[string]string{}
+	add := func(physif, mode string, fields ...string) {
+		c := map[string]string{"id": fmt.Sprintf("system_net_conns-%d", len(conns)+1), "physif": physif, "mode": mode}
+		for i := 0; i < len(fields); i += 2 {
+			c[fields[i]] = fields[i+1]
+		}
+		conns = append(conns, c)
+	}
+	add("net1", "dhcp")
+	add("net1", "ipv6_automatic")
+	add("net2", "dhcp")
+	add("net2", "ipv6_automatic")
+	add("net3", "static", "ipv4_static_settings.address", "192.168.0.1", "ipv4_static_settings.netmask", "255.255.255.0")
+	add("net3", "dhcp")
+	add("net3", "ipv6_automatic")
+	return conns
+}
+
+var (
+	ogcliSetting = regexp.MustCompile(`([a-z0-9_.]+)=\\"([^"\\]*)\\"`)
+	ogcliUpdate  = regexp.MustCompile(`^ogcli update conn ([A-Za-z0-9_-]+) (.*)$`)
+)
+
+// ogcliConns answers the ogcli conn commands provisioning uses.
+func (g *fakeGuest) ogcliConns(command string) (string, string, bool) {
+	settings := func(text string) map[string]string {
+		fields := map[string]string{}
+		for _, m := range ogcliSetting.FindAllStringSubmatch(text, -1) {
+			fields[m[1]] = m[2]
+		}
+		return fields
+	}
+	switch {
+	case strings.HasPrefix(command, "ogcli get conns | grep "):
+		var out strings.Builder
+		for i, c := range g.conns {
+			fmt.Fprintf(&out, "ogcli get conn \"conn-%d\"\r\n", i+1)
+			var keys []string
+			for k := range c {
+				keys = append(keys, k)
+			}
+			sort.Strings(keys)
+			for _, k := range keys {
+				fmt.Fprintf(&out, "  %s=\"%s\"\r\n", k, c[k])
+			}
+		}
+		return out.String(), "0", true
+	case ogcliUpdate.MatchString(command):
+		m := ogcliUpdate.FindStringSubmatch(command)
+		for _, c := range g.conns {
+			if c["id"] == m[1] {
+				if !g.connsIgnored {
+					for k, v := range settings(m[2]) {
+						if v == "" {
+							delete(c, k)
+						} else {
+							c[k] = v
+						}
+					}
+				}
+				return "", "0", true
+			}
+		}
+		return "  Error: no such conn\r\n", "1", true
+	case strings.HasPrefix(command, "ogcli create conn "):
+		if g.createFails {
+			return "  Error: '10.8.0.300' is not a valid network address\r\n", "1", true
+		}
+		if !g.connsIgnored {
+			c := settings(command)
+			c["id"] = fmt.Sprintf("system_net_conns-%d", len(g.conns)+1)
+			g.conns = append(g.conns, c)
+		}
+		return "", "0", true
+	}
+	return "", "", false
 }
 
 func newGuest(password string, forced bool) *fakeGuest {
 	g := &fakeGuest{out: make(chan []byte, 1024), state: "login", hostname: "om2248-10g",
-		password: password, forced: forced, minLength: 8}
+		password: password, forced: forced, minLength: 8, conns: factoryConns()}
 	g.emit("\r\nom2248-10g login: ")
 	return g
 }
@@ -214,6 +305,10 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		output, rc := "", "0"
+		if out, code, ok := g.ogcliConns(m[1]); ok {
+			g.emit(out + "\r\n" + m[2] + "_" + code + "_END\r\nroot@" + g.hostname + ":~# ")
+			return
+		}
 		switch {
 		case strings.HasPrefix(m[1], `ogcli update system/hostname hostname=\"`):
 			if g.hostnameFails {
@@ -268,14 +363,14 @@ func TestFirstBoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := Progress{RootPassword: "Opengear1", Hostname: "og1", Complete: true}
-	if got != want {
+	want := Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", Complete: true}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("progress %+v, want %+v", got, want)
 	}
 	// The pending password is recorded before the change, then each step
 	// as it completes.
-	if len(records) != 4 || records[0] != (Progress{PendingRootPassword: "Opengear1"}) ||
-		records[1] != (Progress{RootPassword: "Opengear1"}) {
+	if len(records) != 5 || !reflect.DeepEqual(records[0], Progress{PendingRootPassword: "Opengear1"}) ||
+		!reflect.DeepEqual(records[1], Progress{RootPassword: "Opengear1"}) {
 		t.Fatalf("records %+v", records)
 	}
 	if g.password != "Opengear1" || g.hostname != "og1" || g.state != "login" {
@@ -301,7 +396,7 @@ func TestResumesFromRecordedProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The recorded password is used, not a changed request.
-	if !got.Complete || g.password != "Opengear1" || len(records) != 2 {
+	if !got.Complete || g.password != "Opengear1" || len(records) != 3 {
 		t.Fatalf("progress %+v, records %+v", got, records)
 	}
 }
@@ -621,4 +716,100 @@ func (c noIO) Read(time.Duration) ([]byte, error) {
 func (c noIO) Write([]byte) (int, error) {
 	c.t.Error("wrote to the console")
 	return 0, errors.New("no console")
+}
+
+var addressPlan = Plan{RootPassword: "Opengear1", Hostname: "og1", FactoryStatic: "net3", Addresses: []Address{
+	{Port: "net1", Prefix: netip.MustParsePrefix("172.16.0.5/24")},
+	{Port: "net3", Prefix: netip.MustParsePrefix("10.0.1.2/30"), Gateway: netip.MustParseAddr("10.0.1.1")},
+}}
+
+// static returns the guest's static connections on port.
+func (g *fakeGuest) static(port string) []map[string]string {
+	var conns []map[string]string
+	for _, c := range g.conns {
+		if c["physif"] == port && c["mode"] == "static" {
+			conns = append(conns, c)
+		}
+	}
+	return conns
+}
+
+func TestAddresses(t *testing.T) {
+	g := newGuest(FactoryPassword, true)
+	got, records, err := runGuest(t, g, addressPlan, Progress{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The factory's static connection on net3 is updated; net1 gets a new
+	// one; DHCP and IPv6 stay.
+	net3, net1 := g.static("net3"), g.static("net1")
+	if len(net3) != 1 || net3[0]["id"] != "system_net_conns-5" || net3[0]["ipv4_static_settings.address"] != "10.0.1.2" ||
+		net3[0]["ipv4_static_settings.netmask"] != "255.255.255.252" || net3[0]["ipv4_static_settings.gateway"] != "10.0.1.1" {
+		t.Fatalf("net3 %v", net3)
+	}
+	if len(net1) != 1 || net1[0]["ipv4_static_settings.address"] != "172.16.0.5" || net1[0]["ipv4_static_settings.netmask"] != "255.255.255.0" ||
+		net1[0]["ipv4_static_settings.gateway"] != "" {
+		t.Fatalf("net1 %v", net1)
+	}
+	if len(g.conns) != 8 {
+		t.Fatalf("%d connections", len(g.conns))
+	}
+	if !got.Complete || !got.AddressesDone || len(got.Addresses) != 2 || !got.Addresses[0].Applied || !got.Addresses[1].Applied {
+		t.Fatalf("%+v", got)
+	}
+	// The addresses are recorded before any is given, then each as it is.
+	if len(records) < 4 || len(records[2].Addresses) != 2 || records[2].Addresses[0].Applied || !records[3].Addresses[0].Applied ||
+		records[3].Addresses[1].Applied {
+		t.Fatalf("records %+v", records)
+	}
+	if g.state != "login" {
+		t.Fatal(g.state)
+	}
+}
+
+func TestAddressesResume(t *testing.T) {
+	// The step was interrupted after net1's connection was created but
+	// before that was recorded: it is not created again.
+	g := newGuest("Opengear1", false)
+	g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net1", "mode": "static",
+		"ipv4_static_settings.address": "172.16.0.5", "ipv4_static_settings.netmask": "255.255.255.0"})
+	recorded := slices.Clone(addressPlan.Addresses)
+	// A changed request does not matter: the recorded addresses do.
+	changed := addressPlan
+	changed.Addresses = []Address{{Port: "net2", Prefix: netip.MustParsePrefix("10.2.2.2/24")}}
+	got, _, err := runGuest(t, g, changed, Progress{RootPassword: "Opengear1", Addresses: recorded})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(g.static("net1")) != 1 || len(g.static("net2")) != 0 || g.static("net3")[0]["ipv4_static_settings.address"] != "10.0.1.2" || !got.Complete {
+		t.Fatalf("conns %v, progress %+v", g.conns, got)
+	}
+	// An address already given is skipped.
+	g = newGuest("Opengear1", false)
+	recorded = slices.Clone(addressPlan.Addresses)
+	recorded[0].Applied = true
+	if _, _, err := runGuest(t, g, addressPlan, Progress{RootPassword: "Opengear1", Addresses: recorded}); err != nil {
+		t.Fatal(err)
+	}
+	if len(g.static("net1")) != 0 {
+		t.Fatal("an applied address was given again")
+	}
+}
+
+func TestAddressFailures(t *testing.T) {
+	for name, setup := range map[string]func(*fakeGuest){
+		"not read back": func(g *fakeGuest) { g.connsIgnored = true },
+		"create fails":  func(g *fakeGuest) { g.createFails = true },
+	} {
+		g := newGuest("Opengear1", false)
+		setup(g)
+		got, _, err := runGuest(t, g, addressPlan, Progress{RootPassword: "Opengear1"})
+		var open *ShellOpenError
+		if err == nil || errors.As(err, &open) || !strings.Contains(err.Error(), "giving net1 172.16.0.5/24") {
+			t.Errorf("%s: %v", name, err)
+		}
+		if got.Complete || got.AddressesDone || got.Hostname != "" || g.state != "login" {
+			t.Errorf("%s: progress %+v, guest %s", name, got, g.state)
+		}
+	}
 }

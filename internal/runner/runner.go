@@ -337,7 +337,48 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
 		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
 	}
+	if requested := addressesText(toRecorded(r.settings.Addressing())); requested != "" {
+		switch {
+		case p.OptedOut:
+			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: this VM was created with provisioning opted out")
+		case requested != addressesText(p.Addresses):
+			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gave %s", orNone(addressesText(p.Addresses)))
+		}
+	}
 	return nil
+}
+
+// toRecorded converts requested addresses for vm.json.
+func toRecorded(addrs []config.Address) []vmdir.Address {
+	var recorded []vmdir.Address
+	for _, a := range addrs {
+		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String()}
+		if a.Gateway.IsValid() {
+			v.Gateway = a.Gateway.String()
+		}
+		recorded = append(recorded, v)
+	}
+	return recorded
+}
+
+// addressesText describes addresses, as in "net3 10.0.1.2/30 via 10.0.1.1".
+func addressesText(addrs []vmdir.Address) string {
+	var parts []string
+	for _, a := range addrs {
+		text := a.Port + " " + a.Address
+		if a.Gateway != "" {
+			text += " via " + a.Gateway
+		}
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, ", ")
+}
+
+func orNone(text string) string {
+	if text == "" {
+		return "no static addresses"
+	}
+	return text
 }
 
 // consoleDir is where the console socket goes, as an absolute path:
@@ -562,14 +603,14 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		*vm = next
 		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
 	}
-	if err := r.planProvisioning(m); err != nil {
-		return err
-	}
 	if err := r.wire(m); err != nil {
 		return err
 	}
 	if m.links != nil {
 		defer m.links.Close()
+	}
+	if err := r.planProvisioning(m); err != nil {
+		return err
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
@@ -728,11 +769,22 @@ func (r *runner) planProvisioning(m *machine) error {
 	// Opting out is possible only before a password change has started.
 	if r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == "" {
 		r.logf("first boot: %s is empty: provisioning nothing", config.EnvRootPassword)
+		if len(r.settings.Addressing()) > 0 {
+			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: provisioning is opted out")
+		}
 		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		return m.vm.Save(r.dir)
 	}
 	// Only the steps still to do need their settings.
-	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname}
+	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: m.model.FactoryStatic}
+	if !p.AddressesDone && p.Addresses == nil {
+		if err := r.settings.CheckAddressing(); err != nil {
+			return err
+		}
+		for _, a := range r.settings.Addressing() {
+			plan.Addresses = append(plan.Addresses, provision.Address{Port: a.Port, Prefix: a.Prefix, Gateway: a.Gateway})
+		}
+	}
 	if plan.RootPassword == "" {
 		check := r.settings
 		check.Hostname = ""
@@ -1269,6 +1321,15 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		next.Provisioning.PendingRootPassword = progress.PendingRootPassword
 		next.Provisioning.RootPassword = progress.RootPassword
 		next.Provisioning.Hostname = progress.Hostname
+		next.Provisioning.AddressesDone = progress.AddressesDone
+		next.Provisioning.Addresses = nil
+		for _, a := range progress.Addresses {
+			v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Applied: a.Applied}
+			if a.Gateway.IsValid() {
+				v.Gateway = a.Gateway.String()
+			}
+			next.Provisioning.Addresses = append(next.Provisioning.Addresses, v)
+		}
 		next.Provisioning.Complete = progress.Complete
 		if progress.Complete {
 			// The password is needed only to resume provisioning.
@@ -1280,7 +1341,13 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		*m.vm = next
 		return nil
 	}
-	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname}
+	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
+		AddressesDone: p.AddressesDone}
+	for _, a := range p.Addresses {
+		// vm.json's addresses were checked when it was loaded.
+		prefix, gateway, _ := a.Parse()
+		progress.Addresses = append(progress.Addresses, provision.Address{Port: a.Port, Prefix: prefix, Gateway: gateway, Applied: a.Applied})
+	}
 	results := make(chan provisioning, 1)
 	go func() {
 		err := provision.Run(session, m.plan, progress, provision.DefaultTimeouts, record, r.logf)
@@ -1297,7 +1364,11 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
 	switch {
 	case res.err == nil:
-		r.logf("first boot: provisioning complete: root password set, hostname %s; console logged out", m.vm.Provisioning.Hostname)
+		given := ""
+		if text := addressesText(m.vm.Provisioning.Addresses); text != "" {
+			given = ", " + text
+		}
+		r.logf("first boot: provisioning complete: root password set%s, hostname %s; console logged out", given, m.vm.Provisioning.Hostname)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
 	case errors.Is(res.err, console.ErrGuestGone):
 		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")

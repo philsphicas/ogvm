@@ -52,6 +52,9 @@ Environment:
   OGVM_MEMORY         Memory in MiB, instead of the model's.
   OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
                       tap:NAME, or nat[:ssh=PORT,https=PORT].
+  OGVM_NETn_ADDR      A static IPv4 address first boot gives port netn,
+                      such as 10.0.1.2/30.
+  OGVM_NETn_GATEWAY   A gateway for it, such as 10.0.1.1; one port at most.
   OGVM_DIR            The VM directory.
   OGVM_CONSOLES       The directory for console.sock and the serial ports'
                       sockets, port01.sock to portNN.sock.
@@ -238,11 +241,20 @@ func show(out io.Writer, dir string) error {
 	case p.OptedOut:
 		row("Provisioning", "opted out (factory root password)")
 	case p.Complete:
-		row("Provisioning", "complete: root password set, hostname %s", p.Hostname)
+		given := ""
+		for _, a := range p.Addresses {
+			given += ", " + address(a)
+		}
+		row("Provisioning", "complete: root password set%s, hostname %s", given, p.Hostname)
 	default:
 		var done []string
 		if p.RootPassword != "" {
 			done = append(done, "root password set")
+		}
+		for _, a := range p.Addresses {
+			if a.Applied {
+				done = append(done, address(a))
+			}
 		}
 		if p.Hostname != "" {
 			done = append(done, "hostname "+p.Hostname)
@@ -341,6 +353,14 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 		label = "connected when last observed"
 	}
 	return ports + "; " + label + ": " + strings.Join(names, ", ")
+}
+
+// address describes a static address that provisioning gives.
+func address(a vmdir.Address) string {
+	if a.Gateway != "" {
+		return fmt.Sprintf("%s %s via %s", a.Port, a.Address, a.Gateway)
+	}
+	return a.Port + " " + a.Address
 }
 
 func short(sum string) string {

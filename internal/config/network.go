@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strconv"
@@ -76,10 +77,15 @@ func (l Link) String() string {
 type Port struct {
 	// Link is OGVM_NETn_LINK, natively.
 	Link Link
+	// Addr is OGVM_NETn_ADDR, if valid.
+	Addr netip.Prefix
+	// Gateway is OGVM_NETn_GATEWAY, if valid.
+	Gateway netip.Addr
 }
 
 // parseNetwork reads the per-port variables into s.Ports. In a container,
-// links are ignored with a warning.
+// links are ignored with a warning. Errors in the addresses are kept for
+// CheckAddressing, since they matter only until provisioning is done.
 func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]string, error) {
 	var names []string
 	for name := range env {
@@ -89,6 +95,7 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 	}
 	sort.Strings(names)
 	var warnings []string
+	var addrErrs []error
 	for _, name := range names {
 		m := netVariable.FindStringSubmatch(name)
 		suffix := m[2]
@@ -116,12 +123,23 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 			if port.Link, err = parseLink(value); err != nil {
 				return warnings, fmt.Errorf("%s=%q: %w", name, value, err)
 			}
-		default:
-			warnings = append(warnings, fmt.Sprintf("%s is ignored: this version of ogvm does not configure the guest's addresses", name))
+		case suffixAddr:
+			if port.Addr, err = parseAddr(value); err != nil {
+				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
+			}
+		case suffixGateway:
+			if port.Gateway, err = parseGateway(value); err != nil {
+				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
+			}
 		}
 		s.Ports[n] = port
 	}
-	return warnings, checkLinks(s.Ports)
+	if err := checkLinks(s.Ports); err != nil {
+		return warnings, err
+	}
+	addrErrs = append(addrErrs, checkGateways(env, s.Ports)...)
+	s.addressing = errors.Join(addrErrs...)
+	return warnings, nil
 }
 
 func isNetSuffix(suffix string) bool {
@@ -200,6 +218,79 @@ func checkLinks(ports map[int]Port) error {
 	return nil
 }
 
+// parseAddr parses an IPv4 address with its prefix length, as in
+// 10.0.1.2/30.
+func parseAddr(value string) (netip.Prefix, error) {
+	p, err := netip.ParsePrefix(value)
+	if err != nil || !p.Addr().Is4() {
+		return netip.Prefix{}, errors.New("give an IPv4 address and prefix length, as in 10.0.1.2/30")
+	}
+	a := p.Addr()
+	switch {
+	case p.Bits() == 0:
+		return netip.Prefix{}, errors.New("the prefix length must be 1-32")
+	case a.IsUnspecified() || a.IsLoopback() || a.IsMulticast() || a.IsLinkLocalUnicast() || a == netip.AddrFrom4([4]byte{255, 255, 255, 255}):
+		return netip.Prefix{}, errors.New("not a usable host address")
+	case p.Bits() <= 30 && (a == p.Masked().Addr() || a == broadcast(p)):
+		return netip.Prefix{}, fmt.Errorf("%s is the network or broadcast address of %s; give a host address", a, p.Masked())
+	}
+	return p, nil
+}
+
+func parseGateway(value string) (netip.Addr, error) {
+	a, err := netip.ParseAddr(value)
+	if err != nil || !a.Is4() {
+		return netip.Addr{}, errors.New("give an IPv4 address, as in 10.0.1.1")
+	}
+	return a, nil
+}
+
+// checkGateways checks each gateway against its port's address: it needs
+// one, and must be another host in its prefix. At most one port has one.
+func checkGateways(env map[string]string, ports map[int]Port) []error {
+	var errs []error
+	var with []string
+	for _, n := range sortedPorts(ports) {
+		port := ports[n]
+		name := EnvNet(n, suffixGateway)
+		value, set := env[name]
+		if !set {
+			continue
+		}
+		with = append(with, name)
+		if !port.Gateway.IsValid() {
+			continue
+		}
+		p, a, gw := port.Addr, port.Addr.Addr(), port.Gateway
+		switch {
+		case !p.IsValid():
+			if _, ok := env[EnvNet(n, suffixAddr)]; !ok {
+				errs = append(errs, fmt.Errorf("%s=%s needs %s, the address on the same port", name, value, EnvNet(n, suffixAddr)))
+			}
+		case p.Bits() == 32:
+			errs = append(errs, fmt.Errorf("%s=%s: a /32 address has no other host in its prefix to route through", name, value))
+		case !p.Masked().Contains(gw):
+			errs = append(errs, fmt.Errorf("%s=%s is outside %s=%s", name, value, EnvNet(n, suffixAddr), p))
+		case gw == a:
+			errs = append(errs, fmt.Errorf("%s=%s is the port's own address", name, value))
+		case p.Bits() <= 30 && (gw == p.Masked().Addr() || gw == broadcast(p)):
+			errs = append(errs, fmt.Errorf("%s=%s is not a host address in %s", name, value, p.Masked()))
+		}
+	}
+	if len(with) > 1 {
+		errs = append(errs, fmt.Errorf("only one port can have a gateway: %s are all set", strings.Join(with, ", ")))
+	}
+	return errs
+}
+
+// broadcast returns p's broadcast address.
+func broadcast(p netip.Prefix) netip.Addr {
+	b := p.Masked().Addr().As4()
+	host := uint32(1)<<(32-p.Bits()) - 1
+	v := uint32(b[0])<<24 | uint32(b[1])<<16 | uint32(b[2])<<8 | uint32(b[3]) | host
+	return netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)})
+}
+
 func sortedPorts(ports map[int]Port) []int {
 	ns := make([]int, 0, len(ports))
 	for n := range ports {
@@ -217,6 +308,27 @@ func (s Settings) CheckPorts(m model.Model) error {
 		}
 	}
 	return nil
+}
+
+// CheckAddressing checks OGVM_NETn_ADDR and OGVM_NETn_GATEWAY.
+func (s Settings) CheckAddressing() error { return s.addressing }
+
+// Addressing returns the static addresses to provision, in port order.
+func (s Settings) Addressing() []Address {
+	var addrs []Address
+	for _, n := range sortedPorts(s.Ports) {
+		if p := s.Ports[n]; p.Addr.IsValid() {
+			addrs = append(addrs, Address{Port: fmt.Sprintf("net%d", n), Prefix: p.Addr, Gateway: p.Gateway})
+		}
+	}
+	return addrs
+}
+
+// Address is a static address to give a port.
+type Address struct {
+	Port    string
+	Prefix  netip.Prefix
+	Gateway netip.Addr
 }
 
 // closestNetSuffix suggests the per-port variable nearest to name, which

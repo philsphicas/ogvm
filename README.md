@@ -31,8 +31,9 @@ docker exec og1 ogvm show
 
 On its first start the container verifies the bundle, builds the VM's disk in `/data`
 and boots it. First-boot provisioning then logs in on the console, does the firmware's
-forced password change to `OGVM_ROOT_PASSWORD` (default `Opengear1`), sets the hostname
-to the node name and logs out again. Log in as `root` with that password.
+forced password change to `OGVM_ROOT_PASSWORD` (default `Opengear1`), gives ports any
+static addresses (`OGVM_NETn_ADDR`), sets the hostname to the node name and logs out
+again. Log in as `root` with that password.
 
 `/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
 volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
@@ -59,6 +60,8 @@ with a suggestion when one is a likely typo.
 | `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G`. |
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
+| `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
+| `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's (4). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's (8192). |
@@ -67,8 +70,9 @@ with a suggestion when one is a likely typo.
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
-First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`
-and `OGVM_HOSTNAME` values are ignored, with a note; the guest owns its configuration.
+First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
+`OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY` and `OGVM_HOSTNAME` values are ignored, with a note;
+the guest owns its configuration.
 
 `OGVM_CPUS` and `OGVM_MEMORY` apply only when the VM is created; `vm.json` records the
 values. The firmware seals its disk keys to the TPM against measurements that include
@@ -86,6 +90,33 @@ numbers are checked against the model.
 
 Linked ports get carrier only once first-boot provisioning is done, so the factory static
 address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
+
+### Static addresses
+
+In its factory configuration, the Opengear runs DHCP and IPv6 autoconfiguration on every
+port, and has the static address 192.168.0.1/24 on `net3` (on models with a `net3`; else
+`net1`). `OGVM_NETn_ADDR` gives port `netn` a static IPv4 address during first-boot
+provisioning, after the password change and before the hostname:
+
+- On the factory-static port, it replaces the factory's static address, in the same
+  connection. On any other port, it adds a static connection.
+- DHCP, IPv6 autoconfiguration, other connections and firewall zones are left as they
+  are. (`net1` and `net3` are in the `wan` zone, `net2` in `lan`.)
+- `OGVM_NETn_GATEWAY` needs `OGVM_NETn_ADDR` on the same port and must be another host in
+  its prefix: the other address of a /31; a /32 cannot have one. At most one port has a
+  gateway.
+- Each address is read back with `ogcli`, and its progress recorded in `vm.json`, so an
+  interrupted first boot resumes where it stopped.
+
+```yaml
+      env:
+        OGVM_NET3_ADDR: 10.0.1.2/30
+        OGVM_NET3_GATEWAY: 10.0.1.1
+```
+
+Without `OGVM_NETn_ADDR`, the factory configuration is left as it is. Since links get
+carrier only after provisioning, the factory's 192.168.0.1 appears on a link only if no
+address replaces it.
 
 ### Links in the container
 

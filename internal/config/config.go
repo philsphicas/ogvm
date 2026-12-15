@@ -69,6 +69,8 @@ type Settings struct {
 	CPUs, MemoryMiB int
 	// Ports are the per-port settings, OGVM_NETn_*, by port number n.
 	Ports map[int]Port
+	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
+	addressing error
 }
 
 // Environ turns os.Environ-style entries into a map; the first entry of a
@@ -136,7 +138,7 @@ func (s Settings) CheckProvisioning() error {
 	if s.Hostname != "" && !ValidHostname(s.Hostname) {
 		return fmt.Errorf("%s=%q is not a valid hostname: use 1-63 letters, digits and hyphens, not starting or ending with a hyphen", EnvHostname, s.Hostname)
 	}
-	return nil
+	return s.addressing
 }
 
 func validPassword(password string) error {

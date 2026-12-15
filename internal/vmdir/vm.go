@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"time"
@@ -81,13 +82,45 @@ type Provisioning struct {
 	// RootPassword is the password the root password step set, kept until
 	// provisioning is complete.
 	RootPassword string `json:"root_password,omitempty"`
+	// Addresses are the static addresses the address step gives, recorded
+	// as it starts; each records whether it was given.
+	Addresses []Address `json:"addresses,omitempty"`
+	// AddressesDone: the address step is done.
+	AddressesDone bool `json:"addresses_done,omitempty"`
 	// Hostname is the hostname the hostname step set.
 	Hostname string `json:"hostname,omitempty"`
 	// Complete: every step is done and the console was logged out.
 	Complete bool `json:"complete,omitempty"`
 }
 
+// Address is a static address that provisioning gives a port.
+type Address struct {
+	Port string `json:"port"`
+	// Address is the IPv4 address and prefix length, as in 10.0.1.2/30.
+	Address string `json:"address"`
+	// Gateway is the IPv4 gateway, if any.
+	Gateway string `json:"gateway,omitempty"`
+	// Applied: the guest has it.
+	Applied bool `json:"applied,omitempty"`
+}
+
+// Parse returns the address and gateway (invalid if none).
+func (a Address) Parse() (netip.Prefix, netip.Addr, error) {
+	p, err := netip.ParsePrefix(a.Address)
+	if err != nil || !p.Addr().Is4() {
+		return netip.Prefix{}, netip.Addr{}, fmt.Errorf("invalid address %q", a.Address)
+	}
+	var gw netip.Addr
+	if a.Gateway != "" {
+		if gw, err = netip.ParseAddr(a.Gateway); err != nil || !gw.Is4() {
+			return netip.Prefix{}, netip.Addr{}, fmt.Errorf("invalid gateway %q", a.Gateway)
+		}
+	}
+	return p, gw, nil
+}
+
 var (
+	portPattern   = regexp.MustCompile(`^net[1-9][0-9]?$`)
 	idPattern     = regexp.MustCompile(`^[0-9a-f]{24}$`)
 	buildPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
 	sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -150,6 +183,11 @@ func (vm *VM) validate() error {
 	case !buildPattern.MatchString(vm.Assets.QEMU) || !sha256Pattern.MatchString(vm.Assets.QEMUManifestSHA256) ||
 		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
 		return errors.New("invalid asset pins")
+	}
+	for _, a := range vm.Provisioning.Addresses {
+		if _, _, err := a.Parse(); err != nil || !portPattern.MatchString(a.Port) {
+			return fmt.Errorf("invalid provisioning address %+v", a)
+		}
 	}
 	m, err := model.Lookup(vm.Model)
 	if err != nil {

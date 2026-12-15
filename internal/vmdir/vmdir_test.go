@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -180,7 +181,8 @@ func testVM(t *testing.T) *VM {
 func TestVMRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
-	vm.Provisioning = Provisioning{RootPassword: "Opengear1"}
+	vm.Provisioning = Provisioning{RootPassword: "Opengear1", Addresses: []Address{
+		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}, {Port: "net1", Address: "172.16.0.5/24"}}}
 	vm.Resources.MemoryMiB = 3072
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
@@ -189,8 +191,15 @@ func TestVMRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
+	if got.ID != vm.ID || !reflect.DeepEqual(got.Provisioning, vm.Provisioning) || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
+	}
+	for _, bad := range []Address{{Port: "net1", Address: "10.0.1.2"}, {Port: "eth1", Address: "10.0.1.2/30"},
+		{Port: "net1", Address: "10.0.1.2/30", Gateway: "fe80::1"}} {
+		vm.Provisioning.Addresses = []Address{bad}
+		if err := vm.Save(dir); err == nil {
+			t.Errorf("%+v saved", bad)
+		}
 	}
 	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
 		t.Fatal(vm.Serial(), vm.MAC(2))
