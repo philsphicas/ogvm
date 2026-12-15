@@ -150,8 +150,11 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   example to another Opengear's port; `ogvm console` then reports it as in use.
 
 Every container that mounts a lab's consoles directory is trusted: each can already
-connect to, or tamper with, any socket there. ogvm's sockets keep out other users on the
-host (mode 0660, in a directory only the runner writes), not the lab's own containers.
+connect to, or tamper with, any socket there. ogvm's sockets have mode 0660, which keeps
+out other users on the host only if the directories they are in can be written by UID 1000
+alone, and the socket's group (1000, or a setgid directory's) has only the lab's users in
+it. ogvm creates or takes over a console directory that way, but leaves one that already
+belongs to 1000 as it is.
 
 ## In the container
 
