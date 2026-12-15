@@ -174,6 +174,21 @@ func TestCarrierFollowsTheClient(t *testing.T) {
 	q.noCarrier(t)
 }
 
+func TestInputSentJustBeforeUnpluggingArrives(t *testing.T) {
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	write(t, client, "show version\r")
+	client.Close()
+	guest.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got, err := io.ReadAll(guest); string(got) != "show version\r" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
 func TestClientBeforeQEMU(t *testing.T) {
 	p := &Ports{}
 	dir := listen(t, p, 1)
