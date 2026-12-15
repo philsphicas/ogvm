@@ -1,0 +1,937 @@
+// Package runner runs a VM directory: it prepares an empty one, then boots
+// the VM in the foreground, relaunching QEMU when the guest reboots, with
+// the console broker serving the console throughout.
+package runner
+
+import (
+	"context"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/assets"
+	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/console"
+	"github.com/philsphicas/ogvm/internal/disk"
+	"github.com/philsphicas/ogvm/internal/fsutil"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/qemu"
+	"github.com/philsphicas/ogvm/internal/tool"
+	"github.com/philsphicas/ogvm/internal/vmdir"
+)
+
+// Options configure a run.
+type Options struct {
+	// Dir is the VM directory.
+	Dir string
+	// Env is the environment.
+	Env map[string]string
+	// InContainer is true in ogvm's container image.
+	InContainer bool
+	// Version is ogvm's version.
+	Version string
+	// Log receives ogvm's messages.
+	Log io.Writer
+}
+
+type runner struct {
+	dir         string
+	env         map[string]string
+	inContainer bool
+	version     string
+	log         io.Writer
+	settings    config.Settings
+	store       assets.Store
+	node        string
+
+	// logMu serializes log lines, written from several goroutines.
+	logMu sync.Mutex
+
+	mu     sync.Mutex
+	status vmdir.Status
+	// publishing is false until the directory is known to be ogvm's, so a
+	// refused directory's files are left alone.
+	publishing bool
+}
+
+func (r *runner) logf(format string, args ...any) {
+	r.logMu.Lock()
+	defer r.logMu.Unlock()
+	fmt.Fprintf(r.log, "ogvm: "+format+"\n", args...)
+}
+
+// publish updates the status snapshot.
+func (r *runner) publish(update func(*vmdir.Status)) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	update(&r.status)
+	if !r.publishing {
+		return
+	}
+	if err := vmdir.WriteStatus(r.dir, &r.status); err != nil {
+		r.logf("warning: cannot publish the status: %v", err)
+	}
+}
+
+// Run runs the VM directory o.Dir until the guest powers off or ctx ends
+// (on SIGTERM), which is a clean stop.
+func Run(ctx context.Context, o Options) (err error) {
+	// The kernel sends children their parent-death signal when the thread
+	// that started them exits, so start them all from this thread.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	r := &runner{dir: o.Dir, env: o.Env, inContainer: o.InContainer, version: o.Version, log: o.Log}
+	var warnings []string
+	r.settings, warnings, err = config.Parse(o.Env)
+	for _, w := range warnings {
+		r.logf("warning: %s", w)
+	}
+	if err != nil {
+		return err
+	}
+	if r.store, err = assets.Locate(o.Env[config.EnvAssets]); err != nil {
+		return err
+	}
+	if r.node, err = config.NodeName(o.Env, o.InContainer, o.Dir); err != nil {
+		return err
+	}
+	consoles, err := r.consoleDir()
+	if err != nil {
+		return err
+	}
+	if err := r.checkPaths(consoles); err != nil {
+		return err
+	}
+	// Refuse an unrelated directory before creating the lock in it; open
+	// checks again under the lock.
+	if state, unexpected, err := vmdir.Inspect(r.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	} else if err == nil && state == vmdir.Unrelated {
+		return unrelated(r.dir, unexpected)
+	}
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		return err
+	}
+	lock, err := vmdir.Lock(r.dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	pid := os.Getpid()
+	start, err := vmdir.ProcessStart(pid)
+	if err != nil {
+		return err
+	}
+	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
+	defer func() {
+		if err != nil && ctx.Err() != nil && onlyCancellation(err) {
+			// A stop requested while preparing or starting is a clean
+			// stop; an interrupted preparation is redone next time.
+			r.logf("stopped: %v", err)
+			err = nil
+		}
+		r.publish(func(s *vmdir.Status) {
+			s.State = vmdir.StateStopped
+			if err != nil {
+				s.State, s.Error = vmdir.StateFailed, err.Error()
+			}
+		})
+	}()
+	vm, err := r.open(ctx)
+	if err != nil {
+		return err
+	}
+	return r.run(ctx, vm, lock, consoles)
+}
+
+// onlyCancellation reports whether err consists only of context
+// cancellation: errors joined to it, such as a failed cleanup, count.
+func onlyCancellation(err error) bool {
+	if joined, ok := err.(interface{ Unwrap() []error }); ok {
+		for _, e := range joined.Unwrap() {
+			if !onlyCancellation(e) {
+				return false
+			}
+		}
+		return true
+	}
+	return errors.Is(err, context.Canceled)
+}
+
+// unrelated is the error for a directory that is not ogvm's.
+func unrelated(dir string, unexpected []string) error {
+	return fmt.Errorf("%s is neither empty nor an ogvm VM directory (it has %s); use an empty directory", dir, strings.Join(unexpected, ", "))
+}
+
+// open returns the VM in the directory, preparing it if it is empty. It
+// changes nothing in a directory it refuses.
+func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
+	state, unexpected, err := vmdir.Inspect(r.dir)
+	if err != nil {
+		return nil, err
+	}
+	if state == vmdir.Unrelated {
+		return nil, unrelated(r.dir, unexpected)
+	}
+	var vm *vmdir.VM
+	if state == vmdir.Complete {
+		if vm, err = vmdir.Load(r.dir); err != nil {
+			return nil, err
+		}
+	}
+	// The directory is ogvm's: clean up after interruptions, and publish.
+	if err := vmdir.CheckTmp(r.dir); err != nil {
+		return nil, err
+	}
+	if err := vmdir.RemoveTemps(r.dir); err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	r.publishing = true
+	r.mu.Unlock()
+	// Replace the last run's status with this run's.
+	r.publish(func(*vmdir.Status) {})
+	switch state {
+	case vmdir.Staging:
+		r.logf("cleaning up an interrupted preparation of %s", r.dir)
+		if err := vmdir.CleanStaging(r.dir); err != nil {
+			return nil, err
+		}
+		fallthrough
+	case vmdir.Empty:
+		return r.prepare(ctx)
+	}
+	if err := vmdir.FinishedStaging(r.dir); err != nil {
+		return nil, err
+	}
+	if err := r.checkIdentity(vm); err != nil {
+		return nil, err
+	}
+	return vm, nil
+}
+
+// checkIdentity refuses settings that contradict the VM's identity, and
+// reports settings that no longer apply.
+func (r *runner) checkIdentity(vm *vmdir.VM) error {
+	s := r.settings
+	if s.Model != "" && s.Model != vm.Model {
+		return fmt.Errorf("%s=%s, but %s holds a %s; unset %s or use another directory", config.EnvModel, s.Model, r.dir, vm.Model, config.EnvModel)
+	}
+	if s.Firmware != "" {
+		sum, _, err := fsutil.HashRegular(s.Firmware, bundle.MaxBytes)
+		if err != nil {
+			return fmt.Errorf("%s: %w", config.EnvFirmware, err)
+		}
+		if sum != vm.Firmware.BundleSHA256 {
+			return fmt.Errorf("%s names a different bundle from the one %s was created from (firmware %s); unset %s or use another directory",
+				config.EnvFirmware, r.dir, vm.Firmware.Version, config.EnvFirmware)
+		}
+	}
+	p := vm.Provisioning
+	if !p.Complete {
+		return nil
+	}
+	_, setPassword := r.env[config.EnvRootPassword]
+	switch {
+	case p.OptedOut && setPassword && !s.OptOut:
+		r.logf("note: %s is ignored: this VM was created with provisioning opted out", config.EnvRootPassword)
+	case !p.OptedOut && s.OptOut:
+		r.logf("note: %s is ignored: first-boot provisioning was already done", config.EnvRootPassword)
+	case !p.OptedOut && setPassword:
+		r.logf("note: %s is ignored: first-boot provisioning already set the root password", config.EnvRootPassword)
+	}
+	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
+		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
+	}
+	return nil
+}
+
+// consoleDir is where the console socket goes, as an absolute path:
+// OGVM_CONSOLES, else /consoles/NODE when /consoles is mounted in a
+// container, else DIR/consoles.
+func (r *runner) consoleDir() (string, error) {
+	if dir := r.env[config.EnvConsoles]; dir != "" {
+		return filepath.Abs(dir)
+	}
+	if r.inContainer {
+		if info, err := os.Stat("/consoles"); err == nil && info.IsDir() {
+			return filepath.Join("/consoles", r.node), nil
+		}
+	}
+	return filepath.Join(r.dir, vmdir.ConsolesDir), nil
+}
+
+// checkPaths checks, before anything is prepared, that QEMU can take the
+// VM directory's and the asset store's paths, and every Unix socket path
+// against the kernel's limit.
+func (r *runner) checkPaths(consoles string) error {
+	for _, dir := range []string{r.dir, r.store.Dir} {
+		if !qemu.ValidPath(dir) {
+			return fmt.Errorf("QEMU cannot take the path %s: use letters, digits and ./_+@- only", dir)
+		}
+	}
+	if path := filepath.Join(consoles, "console.sock"); len(path) > qemu.MaxSocketPath {
+		return fmt.Errorf("the socket path %s is longer than %d bytes; set %s to a shorter directory", path, qemu.MaxSocketPath, config.EnvConsoles)
+	}
+	for _, name := range []string{qemu.QMPSocket, qemu.SerialSocket, qemu.TPMSocket} {
+		if path := filepath.Join(r.dir, vmdir.TmpDir, name); len(path) > qemu.MaxSocketPath {
+			return fmt.Errorf("the socket path %s is longer than %d bytes; use a VM directory with a shorter path", path, qemu.MaxSocketPath)
+		}
+	}
+	return nil
+}
+
+// machine is what a run of the VM needs.
+type machine struct {
+	vm        *vmdir.VM
+	model     model.Model
+	spec      model.Spec
+	qemu      assets.QEMU
+	bios      string
+	cert      *x509.Certificate
+	tools     disk.Tools
+	cpus, mem int
+	rundir    string
+	disk      string
+	broker    *console.Broker
+	lock      *os.File
+	// plan is what first-boot provisioning sets, while it is pending.
+	plan provision.Plan
+	// held is a provisioning session that may have left a root shell on
+	// the console; the boot's cleanup releases it once the guest is gone.
+	held *console.Session
+}
+
+func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
+	m := &machine{vm: vm, lock: lock}
+	var err error
+	if m.model, err = model.Lookup(vm.Model); err != nil {
+		return err
+	}
+	m.spec = m.model.Spec()
+	if string(m.model.Platform) != vm.Platform {
+		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
+	}
+	if m.cpus, m.mem, err = r.resources(m.spec); err != nil {
+		return err
+	}
+	if err := r.planProvisioning(m); err != nil {
+		return err
+	}
+	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
+		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+	}
+	if m.bios, err = r.store.BIOS(vm.Assets.BIOSSHA256); err != nil {
+		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+	}
+	if m.cert, err = bundle.ParseCertificate([]byte(vm.Firmware.SignerCertificate)); err != nil {
+		return fmt.Errorf("vm.json signer certificate: %w", err)
+	}
+	if bundle.CertPin(m.cert) != vm.Firmware.SignerSHA256 {
+		return errors.New("vm.json's signer certificate does not match its pin")
+	}
+	m.tools = disk.Tools{QEMUImg: m.qemu.Bin("qemu-img"), QEMUIO: m.qemu.Bin("qemu-io")}
+	if err := tool.Require(append([]string{"swtpm"}, disk.HostTools...)...); err != nil {
+		return err
+	}
+	if m.spec.KVM() {
+		if err := syscall.Access("/dev/kvm", 6); err != nil {
+			hint := ""
+			if r.inContainer {
+				hint = " (docker run --device /dev/kvm)"
+				if info, statErr := os.Stat("/dev/kvm"); statErr == nil {
+					hint = fmt.Sprintf(" (with docker run --user, also --group-add %d)", info.Sys().(*syscall.Stat_t).Gid)
+				}
+			}
+			return fmt.Errorf("%s needs read/write access to /dev/kvm%s: %w", m.model.Name, hint, err)
+		}
+	}
+	m.rundir = filepath.Join(r.dir, vmdir.TmpDir)
+	m.disk = filepath.Join(r.dir, vmdir.DiskFile)
+	if err := os.MkdirAll(m.rundir, 0o700); err != nil {
+		return err
+	}
+	if consoles == filepath.Join(r.dir, vmdir.ConsolesDir) {
+		// ogvm's own console directory is created reachable by others,
+		// whatever the umask; an existing one keeps its mode.
+		if err := os.Mkdir(consoles, 0o755); err == nil {
+			if err := os.Chmod(consoles, 0o755); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	} else if err := os.MkdirAll(consoles, 0o755); err != nil {
+		return err
+	}
+	for _, name := range []string{vmdir.TPMDir, vmdir.LogsDir} {
+		if err := os.MkdirAll(filepath.Join(r.dir, name), 0o700); err != nil {
+			return err
+		}
+	}
+	if err := disk.Check(ctx, m.disk, m.spec, m.tools); err != nil {
+		return err
+	}
+	// Clean up after a runner that died: its disk work directories, and
+	// its unsettled boot attempt.
+	stale, _ := filepath.Glob(filepath.Join(m.rundir, "boot-*"))
+	for _, dir := range stale {
+		if err := os.RemoveAll(dir); err != nil {
+			return err
+		}
+	}
+	// A stop cuts recovery short, except a write to the disk; the record
+	// stays for the next start.
+	if recovered, err := disk.Recover(ctx, m.disk, m.rundir, m.tools); err != nil {
+		return fmt.Errorf("recovering the last boot attempt: %w", err)
+	} else if recovered {
+		r.logf("undid the unfinished boot attempt of the previous run")
+	}
+	// Also here: a runner that was killed did not prune after its boot.
+	pruneLogs(filepath.Join(r.dir, vmdir.LogsDir), 10)
+	consoleSocket := filepath.Join(consoles, "console.sock")
+	m.broker = console.New()
+	m.broker.LogError = func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }
+	if err := m.broker.Listen(consoleSocket, 0o660); err != nil {
+		return fmt.Errorf("console: %w", err)
+	}
+	defer m.broker.Close()
+	r.publish(func(s *vmdir.Status) {
+		s.Console, s.CPUs, s.MemoryMiB, s.State = consoleSocket, m.cpus, m.mem, vmdir.StateStarting
+	})
+	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket)
+	failures := 0
+	for boot := 1; ; boot++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		action, slot, err := r.boot(ctx, m, boot)
+		if err != nil {
+			return err
+		}
+		switch action {
+		case actionStop:
+			return nil
+		case actionPoweroff:
+			r.logf("the guest powered off")
+			return nil
+		}
+		good, err := disk.MarkedGood(ctx, m.disk, m.rundir, slot, m.tools)
+		if err != nil {
+			return err
+		}
+		if good {
+			failures = 0
+		} else if failures++; failures >= 3 {
+			return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+		}
+		r.logf("the guest rebooted; starting it again")
+		r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
+	}
+}
+
+// planProvisioning settles first-boot provisioning before the guest
+// starts: an opt-out is recorded at once; otherwise the password and
+// hostname to set are checked now, not after the guest has booted.
+func (r *runner) planProvisioning(m *machine) error {
+	p := m.vm.Provisioning
+	if p.Complete {
+		return nil
+	}
+	// Opting out is possible only before a password change has started.
+	if r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == "" {
+		r.logf("first boot: %s is empty: provisioning nothing", config.EnvRootPassword)
+		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		return m.vm.Save(r.dir)
+	}
+	// Only the steps still to do need their settings.
+	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname}
+	if plan.RootPassword == "" {
+		check := r.settings
+		check.Hostname = ""
+		if err := check.CheckProvisioning(); err != nil {
+			return err
+		}
+		plan.RootPassword = r.settings.RootPassword
+		if r.settings.OptOut {
+			// A change already started finishes with its password.
+			plan.RootPassword = p.PendingRootPassword
+		}
+	}
+	if plan.Hostname == "" {
+		hostname, err := r.settings.GuestHostname(r.node)
+		if err != nil {
+			return err
+		}
+		if !config.ValidHostname(hostname) {
+			return fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
+		}
+		plan.Hostname = hostname
+	}
+	m.plan = plan
+	return nil
+}
+
+// resources returns the effective CPUs and memory.
+func (r *runner) resources(spec model.Spec) (int, int, error) {
+	cpus, mem := spec.DefaultCPUs, spec.DefaultMemory
+	if n := r.settings.CPUs; n != 0 {
+		if n < spec.MinCPUs || n > spec.MaxCPUs {
+			return 0, 0, fmt.Errorf("%s=%d is out of range: use %d-%d", config.EnvCPUs, n, spec.MinCPUs, spec.MaxCPUs)
+		}
+		cpus = n
+	}
+	if n := r.settings.MemoryMiB; n != 0 {
+		if n < spec.MinMemory || n > spec.MaxMemory {
+			return 0, 0, fmt.Errorf("%s=%d is out of range: use %d-%d (MiB)", config.EnvMemory, n, spec.MinMemory, spec.MaxMemory)
+		}
+		mem = n
+	}
+	return cpus, mem, nil
+}
+
+type action int
+
+const (
+	actionStop action = iota
+	actionPoweroff
+	actionReboot
+)
+
+// boot runs one QEMU launch of the guest.
+func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
+	// A stop cuts the boot's preparation short, but not its write to the
+	// disk; a recorded attempt is undone at the next start.
+	sel, err := disk.Prepare(ctx, m.disk, m.rundir, m.cert, m.spec.Console, m.tools)
+	if err != nil {
+		return 0, "", err
+	}
+	stamp := time.Now().UTC().Format("20060102T150405.000000Z")
+	logs := filepath.Join(r.dir, vmdir.LogsDir)
+	defer pruneLogs(logs, 10)
+
+	// The cleanup runs in this order: stop QEMU and swtpm; let the broker
+	// read the console to its end; wait for provisioning; then, for a guest
+	// that never ran or that the host stopped before it marked its slot,
+	// undo the boot attempt (on a host stop, at the next start).
+	var (
+		children    []*qemu.Child
+		serialLog   *logFile
+		serial      net.Conn
+		attached    <-chan struct{}
+		provisioned <-chan provisioning
+		started     bool
+		stopped     bool
+	)
+	defer func() {
+		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		if serial != nil {
+			select {
+			case <-attached:
+			case <-time.After(2 * time.Second):
+			}
+			serial.Close()
+			<-attached
+		}
+		if provisioned != nil {
+			r.finishProvisioning(<-provisioned, m)
+		}
+		// The guest is gone, so a console held for a possible root shell
+		// can go back to clients, before the next boot takes it again.
+		if m.held != nil {
+			m.held.Release()
+			m.held = nil
+		}
+		var undo error
+		switch {
+		case ctx.Err() != nil:
+			// A host stop must finish within the container runtime's
+			// grace period: the attempt record stays, and the next start
+			// undoes the attempt (disk.Recover).
+		case !started:
+			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
+		case stopped:
+			undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools)
+		}
+		if undo == nil && ctx.Err() == nil {
+			undo = disk.Settled(m.rundir)
+		}
+		if undo != nil {
+			err = errors.Join(err, fmt.Errorf("undoing the boot attempt: %w", undo))
+		}
+		if serialLog != nil {
+			_ = serialLog.Close()
+		}
+	}()
+	stop := func() (action, string, error) {
+		stopped = true
+		r.logf("stopping: QEMU and the software TPM")
+		return actionStop, sel.Slot, nil
+	}
+	if ctx.Err() != nil {
+		return stop()
+	}
+	for _, name := range []string{qemu.QMPSocket, qemu.SerialSocket, qemu.TPMSocket} {
+		if err := os.Remove(filepath.Join(m.rundir, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return 0, "", err
+		}
+	}
+	vpd := filepath.Join(m.rundir, "vpd.bin")
+	if err := fsutil.WriteAtomic(vpd, qemu.VPD([]byte(m.vm.Firmware.SignerCertificate)), 0o600); err != nil {
+		return 0, "", err
+	}
+	processLog, err := os.OpenFile(filepath.Join(logs, stamp+"-qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return 0, "", err
+	}
+	defer processLog.Close()
+	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
+		return 0, "", err
+	}
+
+	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
+		cmd := exec.Command(name, args...)
+		cmd.Stdout, cmd.Stderr = processLog, processLog
+		cmd.Env = append(os.Environ(), "TMPDIR="+m.rundir)
+		c, err := qemu.Start(cmd, graceful, m.lock)
+		if err == nil {
+			children = append(children, c)
+		}
+		return c, err
+	}
+	tpm, err := launch(false, "swtpm", "socket", "--tpm2", "--tpmstate", "dir="+filepath.Join(r.dir, vmdir.TPMDir),
+		"--ctrl", "type=unixio,path="+filepath.Join(m.rundir, qemu.TPMSocket), "--flags", "not-need-init")
+	if err != nil {
+		return 0, "", err
+	}
+	if err := awaitSocket(ctx, filepath.Join(m.rundir, qemu.TPMSocket), tpm); err != nil {
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", fmt.Errorf("swtpm: %w", err)
+	}
+	name := "ogvm-" + m.vm.ID
+	macs := make([]string, len(m.model.Ports))
+	for i := range macs {
+		macs[i] = m.vm.MAC(i)
+	}
+	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
+		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs}.Args()
+	if err != nil {
+		return 0, "", err
+	}
+	vm, err := launch(true, m.qemu.Bin(m.spec.Emulator), args...)
+	if err != nil {
+		return 0, "", err
+	}
+	if err := awaitSocket(ctx, filepath.Join(m.rundir, qemu.QMPSocket), vm); err != nil {
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", fmt.Errorf("QEMU: %w (see %s)", err, processLog.Name())
+	}
+	q, err := openQMP(ctx, filepath.Join(m.rundir, qemu.QMPSocket), name)
+	if err != nil {
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", err
+	}
+	defer q.Close()
+	// QMP calls give way to a stop.
+	call := func(command string, arguments any) (json.RawMessage, error) {
+		type reply struct {
+			result json.RawMessage
+			err    error
+		}
+		replies := make(chan reply, 1)
+		go func() {
+			result, err := q.Call(command, arguments)
+			replies <- reply{result, err}
+		}()
+		select {
+		case r := <-replies:
+			return r.result, r.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	if m.spec.KVM() {
+		result, err := call("query-kvm", nil)
+		if ctx.Err() != nil {
+			return stop()
+		}
+		if err != nil {
+			return 0, "", err
+		}
+		var kvm struct {
+			Enabled bool `json:"enabled"`
+		}
+		if json.Unmarshal(result, &kvm) != nil || !kvm.Enabled {
+			return 0, "", errors.New("QEMU did not enable KVM")
+		}
+	}
+	// A guest reboot ends QEMU, so the next boot reselects the slot.
+	if _, err := call("set-action", map[string]string{"reboot": "shutdown", "shutdown": "poweroff", "panic": "exit-failure"}); err != nil {
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", err
+	}
+	// No port is cabled: every link is down.
+	for i := range m.model.Ports {
+		if _, err := call("set_link", map[string]any{"name": qemu.NIC(i), "up": false}); err != nil {
+			if ctx.Err() != nil {
+				return stop()
+			}
+			return 0, "", err
+		}
+	}
+	// The broker reads the console from before the guest starts.
+	if serial, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
+		return 0, "", fmt.Errorf("connecting to the console: %w", err)
+	}
+	// A pending provisioning takes the console as the guest is attached,
+	// before any client input can reach it.
+	if m.vm.Provisioning.Complete {
+		attached = m.broker.Attach(serial, serialLog)
+	} else {
+		var session *console.Session
+		attached, session = m.broker.AttachHeld(serial, serialLog)
+		provisioned = r.startProvisioning(m, session)
+	}
+	if ctx.Err() != nil {
+		return stop()
+	}
+	// From here on the guest may run: should the runner die, the next one
+	// unwinds the attempt rather than restoring the environment over
+	// whatever the guest did.
+	if err := sel.Started(m.rundir); err != nil {
+		return 0, "", err
+	}
+	if _, err := call("cont", nil); err != nil {
+		var refused *qemu.Error
+		if !errors.As(err, &refused) {
+			// Without a reply, the guest may have run.
+			started, stopped = true, true
+		}
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", err
+	}
+	started = true
+	r.publish(func(s *vmdir.Status) {
+		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
+	})
+	r.logf("booting %s (firmware %s); serial log %s", sel.Slot, sel.Version, serialLog.path)
+
+	reason := ""
+	tpmDone := tpm.Done()
+	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
+	// down, does not report a shutdown in time.
+	var tpmGone <-chan time.Time
+	for {
+		select {
+		case <-ctx.Done():
+			return stop()
+		case e := <-q.Events:
+			if e.Event == "SHUTDOWN" {
+				reason, _ = e.Data["reason"].(string)
+			}
+		case res := <-provisioned:
+			provisioned = nil
+			r.finishProvisioning(res, m)
+		case <-tpmDone:
+			tpmDone = nil
+			if reason == "" && !vm.Exited() {
+				tpmGone = time.After(2 * time.Second)
+			}
+		case <-tpmGone:
+			if reason == "" && !vm.Exited() {
+				// QEMU is stopped by the cleanup: the attempt is undone.
+				stopped = true
+				return 0, "", errors.New("the software TPM exited while the guest was running")
+			}
+		case <-q.Done():
+			for len(q.Events) > 0 {
+				if e := <-q.Events; e.Event == "SHUTDOWN" {
+					reason, _ = e.Data["reason"].(string)
+				}
+			}
+			select {
+			case <-vm.Done():
+			case <-ctx.Done():
+				return stop()
+			case <-time.After(10 * time.Second):
+				// QEMU is stopped by the cleanup: the attempt is undone.
+				stopped = true
+				return 0, "", errors.New("QMP closed while QEMU kept running")
+			}
+			switch {
+			case ctx.Err() != nil:
+				return stop()
+			case reason == "guest-shutdown" && vm.Err() == nil:
+				return actionPoweroff, sel.Slot, nil
+			case reason == "guest-reset" && vm.Err() == nil:
+				return actionReboot, sel.Slot, nil
+			}
+			// Not the guest's doing: the attempt is undone.
+			stopped = true
+			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
+		}
+	}
+}
+
+// provisioning is the outcome of a provisioning attempt.
+type provisioning struct {
+	err     error
+	session *console.Session
+}
+
+// startProvisioning starts the pending first-boot provisioning in session,
+// which holds the console from before the guest starts. The attempt's outcome
+// arrives on the returned channel.
+func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan provisioning {
+	p := m.vm.Provisioning
+	r.publish(func(s *vmdir.Status) { s.Provisioning = "in progress" })
+	var mu sync.Mutex
+	record := func(progress provision.Progress) error {
+		mu.Lock()
+		defer mu.Unlock()
+		next := *m.vm
+		next.Provisioning.PendingRootPassword = progress.PendingRootPassword
+		next.Provisioning.RootPassword = progress.RootPassword
+		next.Provisioning.Hostname = progress.Hostname
+		next.Provisioning.Complete = progress.Complete
+		if progress.Complete {
+			// The password is needed only to resume provisioning.
+			next.Provisioning.RootPassword, next.Provisioning.PendingRootPassword = "", ""
+		}
+		if err := next.Save(r.dir); err != nil {
+			return err
+		}
+		*m.vm = next
+		return nil
+	}
+	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname}
+	results := make(chan provisioning, 1)
+	go func() {
+		err := provision.Run(session, m.plan, progress, provision.DefaultTimeouts, record, r.logf)
+		results <- provisioning{err: err, session: session}
+	}()
+	return results
+}
+
+// finishProvisioning reports a provisioning attempt and returns the console
+// to clients, unless it may hold a root shell while the guest runs: then
+// the console stays closed to clients until this QEMU exits (the boot's
+// cleanup releases it after waiting for the attempt).
+func (r *runner) finishProvisioning(res provisioning, m *machine) {
+	var open *provision.ShellOpenError
+	switch {
+	case res.err == nil:
+		r.logf("first boot: provisioning complete: root password set, hostname %s; console logged out", m.vm.Provisioning.Hostname)
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
+	case errors.Is(res.err, console.ErrGuestGone):
+		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "interrupted" })
+	case errors.As(res.err, &open):
+		r.logf("warning: first-boot provisioning failed: %v; the console stays closed to clients until the guest reboots; provisioning resumes then", res.err)
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
+		// Released by the boot's cleanup, once the guest is gone.
+		m.held = res.session
+		return
+	default:
+		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
+		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
+	}
+	res.session.Release()
+}
+
+// awaitSocket waits for child to create the socket at path.
+func awaitSocket(ctx context.Context, path string, child *qemu.Child) error {
+	deadline := time.NewTimer(10 * time.Second)
+	defer deadline.Stop()
+	tick := time.NewTicker(50 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSocket != 0 {
+			return nil
+		}
+		select {
+		case <-child.Done():
+			return fmt.Errorf("exited before creating %s: %v", path, child.Err())
+		case <-ctx.Done():
+			return fmt.Errorf("stopped while starting: %w", ctx.Err())
+		case <-deadline.C:
+			return fmt.Errorf("%s did not appear", path)
+		case <-tick.C:
+		}
+	}
+}
+
+// openQMP connects to QEMU's QMP socket, retrying while it is not yet
+// listening: the socket file exists from bind(), before listen().
+func openQMP(ctx context.Context, path, name string) (*qemu.QMP, error) {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q, err := qemu.OpenQMP(ctx, path, name)
+		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
+			return q, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// pruneLogs keeps the logs of the newest keep boots. A boot's logs are
+// named after its start time: STAMP-qemu.log, STAMP-serial.log and
+// STAMP-serial.log.1.
+func pruneLogs(dir string, keep int) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	boots := map[string]bool{}
+	for _, e := range entries {
+		if stamp, _, ok := strings.Cut(e.Name(), "-"); ok {
+			boots[stamp] = true
+		}
+	}
+	stamps := make([]string, 0, len(boots))
+	for stamp := range boots {
+		stamps = append(stamps, stamp)
+	}
+	sort.Sort(sort.Reverse(sort.StringSlice(stamps)))
+	if len(stamps) <= keep {
+		return
+	}
+	old := map[string]bool{}
+	for _, stamp := range stamps[keep:] {
+		old[stamp] = true
+	}
+	for _, e := range entries {
+		stamp, _, ok := strings.Cut(e.Name(), "-")
+		if ok && old[stamp] && (strings.HasSuffix(e.Name(), ".log") || strings.HasSuffix(e.Name(), ".log.1")) {
+			os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+}
