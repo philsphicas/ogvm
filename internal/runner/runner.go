@@ -1337,9 +1337,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					}
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
-						// QMP is closing or stuck: closed, its end is
-						// handled below either way.
-						q.Close()
+						// QMP is closing or stuck: its end is handled
+						// below either way.
+						endQMP(q)
 						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
@@ -1360,9 +1360,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
 						// QMP is closing, as when the guest resets
-						// now, or stuck: closed, its end is handled
-						// below either way.
-						q.Close()
+						// now, or stuck: its end is handled below
+						// either way.
+						endQMP(q)
 						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
@@ -1431,6 +1431,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			stopped = true
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
 		}
+	}
+}
+
+// endQMP ends q after a call failed: one closing is read to its end, with
+// the SHUTDOWN event of a QEMU that has just exited; one stuck is closed.
+func endQMP(q *qemu.QMP) {
+	select {
+	case <-q.Done():
+	case <-time.After(5 * time.Second):
+		q.Close()
 	}
 }
 
