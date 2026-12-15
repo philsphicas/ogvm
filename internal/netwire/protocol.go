@@ -58,15 +58,24 @@ func Pair() (*net.UnixConn, *os.File, error) {
 // creates the requested ports' TAPs, owned by uid and gid, and wires them
 // to the container's interfaces as they come and go. Without the
 // privileges to create TAPs, it reports the interfaces only.
-func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(string, ...any)) {
+//
+// expected are the ports the VM is expected to have, if known: until the
+// runner asks, which can take its preparation, they are kept quiet already,
+// if they can be wired.
+func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, expected []string, logf func(string, ...any)) {
 	defer func() { _ = conn.Close() }()
-	// Until the runner says which ports the VM has, which can take its
-	// preparation, interfaces that may be ports are kept quiet already.
+	lock, lockErr := lockNamespace()
+	if lockErr == nil {
+		// Released after the TAPs are removed.
+		defer func() { _ = lock.Close() }()
+	}
 	quiet, stopQuiet := context.WithCancel(ctx)
 	quieted := make(chan struct{})
 	go func() {
 		defer close(quieted)
-		quiesce(quiet)
+		if lockErr == nil && CheckPorts(expected) == nil && !unprivileged() && tunUsable(uid, gid) {
+			quiesce(quiet, expected)
+		}
 	}()
 	buf := make([]byte, maxMessage)
 	n, err := conn.Read(buf)
@@ -82,13 +91,8 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 	}
 	var reply message
 	var taps TAPs
-	lock, err := lockNamespace()
-	if err == nil {
-		// Released after the TAPs are removed.
-		defer func() { _ = lock.Close() }()
-	}
-	if err != nil {
-		reply = message{Unwired: err.Error()}
+	if lockErr != nil {
+		reply = message{Unwired: lockErr.Error()}
 	} else if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
 		reply = message{Unwired: err.Error(), Unprivileged: unprivileged()}
 	} else {
@@ -140,6 +144,22 @@ func unprivileged() bool {
 		return true
 	}
 	return data[0].Effective&(1<<unix.CAP_NET_ADMIN) == 0
+}
+
+// tunUsable reports whether /dev/net/tun's mode lets uid, with group gid,
+// open it for reading and writing, as QEMU does.
+func tunUsable(uid, gid int) bool {
+	var st unix.Stat_t
+	if err := unix.Stat("/dev/net/tun", &st); err != nil {
+		return false
+	}
+	switch {
+	case int(st.Uid) == uid:
+		return st.Mode&0o600 == 0o600
+	case int(st.Gid) == gid:
+		return st.Mode&0o060 == 0o060
+	}
+	return st.Mode&0o006 == 0o006
 }
 
 // namespaceLock names the abstract socket that one supervisor in a network

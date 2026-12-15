@@ -435,7 +435,7 @@ func TestProtocol(t *testing.T) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		Serve(context.Background(), ours, 1000, 1000, t.Logf)
+		Serve(context.Background(), ours, 1000, 1000, nil, t.Logf)
 	}()
 	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"})
 	if err != nil {
@@ -480,7 +480,7 @@ func TestServeRejectsInvalidRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Serve(context.Background(), ours, 1000, 1000, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+		Serve(context.Background(), ours, 1000, 1000, nil, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
 	}()
 	if _, err := conn.Write([]byte(`{"ports":["eth0"]}`)); err != nil {
 		t.Fatal(err)
@@ -567,11 +567,12 @@ func TestQuiesce(t *testing.T) {
 	}
 	addVeth(t, "net3", "peer3", 1500)
 	addVeth(t, "eth5", "peer5", 1500)
+	addVeth(t, "net4", "peer4", 1500)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		quiesce(ctx)
+		quiesce(ctx, []string{"net1", "net2", "net3"})
 	}()
 	time.Sleep(time.Second)
 	cancel()
@@ -579,7 +580,9 @@ func TestQuiesce(t *testing.T) {
 	if addrs, _ := netlink.AddrList(mustLink(t, "net3"), netlink.FAMILY_ALL); len(addrs) != 0 {
 		t.Fatalf("net3 keeps %v", addrs)
 	}
-	if addrs, _ := netlink.AddrList(mustLink(t, "eth5"), netlink.FAMILY_V4); len(addrs) != 1 {
-		t.Fatalf("eth5, not a port, has %v", addrs)
+	for _, name := range []string{"eth5", "net4"} {
+		if addrs, _ := netlink.AddrList(mustLink(t, name), netlink.FAMILY_V4); len(addrs) != 1 {
+			t.Fatalf("%s, not a port, has %v", name, addrs)
+		}
 	}
 }

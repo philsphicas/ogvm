@@ -523,16 +523,16 @@ func (w *Wirer) unwire() {
 	w.unwireStale()
 }
 
-// quiesce keeps the container's own stack off every interface that may
-// be a port, net1 to net8, until ctx ends.
-func quiesce(ctx context.Context) {
+// quiesce keeps the container's own stack off the ports' interfaces until
+// ctx ends.
+func quiesce(ctx context.Context, ports []string) {
 	tick := time.NewTicker(250 * time.Millisecond)
 	defer tick.Stop()
 	for {
 		links, err := netlink.LinkList()
 		if err == nil {
 			for _, l := range links {
-				if portPattern.MatchString(l.Attrs().Name) {
+				if slices.Contains(ports, l.Attrs().Name) {
 					_ = keepOff(l)
 				}
 			}
