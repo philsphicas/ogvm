@@ -109,14 +109,17 @@ log "deploying $LAB in $work"
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 
 # Only net3's carrier waits for provisioning, which replaces its factory
-# address; net1 has carrier as the guest starts. One snapshot of ogvm show
-# settles it: the first with net1's carrier or provisioning done.
+# address; net1 has carrier as the guest starts. Its ports and "This run"
+# come from one status snapshot: the first with net1's carrier and this
+# run's provisioning under way, or done, settles it.
 snapshot() {
-	node og1 ogvm show >"$work/show" &&
-		grep -Eq "^net1 .*, carrier$|^Provisioning  *(complete|opted)" "$work/show"
+	node og1 ogvm show >"$work/show" && {
+		grep -q "^This run  *provisioning" "$work/show" && grep -q "^net1 .*, carrier$" "$work/show" ||
+			grep -q "^This run  *provisioning complete" "$work/show"
+	}
 }
 wait_for 300 "net1's carrier" snapshot
-grep -q "^Provisioning  *pending" "$work/show" || fail "net1 had no carrier before provisioning was done"
+grep -q "^This run  *provisioning in progress" "$work/show" || fail "net1 had no carrier before provisioning was done"
 grep -q "^net3 .*, no carrier$" "$work/show" || fail "net3 had carrier before provisioning was done"
 wait_for 1200 "first-boot provisioning" \
 	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
