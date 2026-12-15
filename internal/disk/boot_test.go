@@ -427,3 +427,34 @@ func TestSelectionBooted(t *testing.T) {
 		}
 	}
 }
+
+func TestUnwindAgain(t *testing.T) {
+	attempted := maps.Clone(initialEnvironment())
+	attempted["platypus_0_TRY"] = "1"
+	for name, c := range map[string]struct {
+		changes []string
+		want    bool
+	}{
+		"a new VM's first boot":      {nil, true},
+		"the firmware marked it bad": {[]string{"platypus_0_OK", "0"}, false},
+		"the firmware changed ORDER": {[]string{"ORDER", "platypus_1 platypus_0"}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := maps.Clone(attempted)
+			for i := 0; i < len(c.changes); i += 2 {
+				env[c.changes[i]] = c.changes[i+1]
+			}
+			dir := t.TempDir()
+			diskPath, tools := bootDisk(t, dir, env)
+			previous, err := encodeEnvironment(initialEnvironment())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := &Selection{Slot: "platypus_0", previous: previous}
+			got, err := s.Unwind(context.Background(), diskPath, dir, tools)
+			if err != nil || got != Undone || s.Again() != c.want {
+				t.Fatalf("Unwind = %v, %v; Again = %v, want %v", got, err, s.Again(), c.want)
+			}
+		})
+	}
+}

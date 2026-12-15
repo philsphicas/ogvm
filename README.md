@@ -402,7 +402,8 @@ falls back to the other slot, as on hardware.
 A new VM is the exception: until one of its slots has booted, a guest reboot before the
 firmware marks its slot booted (such as the firmware restarting a slow first boot after a
 timeout) is no sign against the firmware, whose signature ogvm checked when it prepared
-the VM. That slot keeps its trial, and the next boot tries it again.
+the VM. That slot keeps its trial, and the next boot tries it again, unless the firmware
+marked the slot bad or changed the boot order.
 
 `ogvm show` reports which slot and firmware the last boot used, and the other slot:
 

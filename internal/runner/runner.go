@@ -1017,7 +1017,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if recovery, undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools); recovery == disk.TrialEnded {
 				r.logTrialEnded("this run", sel.Slot)
 			}
-			m.retried = retry && recovery == disk.Undone
+			m.retried = retry && recovery == disk.Undone && sel.Again()
 		}
 		if undo == nil && ctx.Err() == nil {
 			undo = disk.Settled(m.rundir)

@@ -373,7 +373,14 @@ type Selection struct {
 	Other Slot
 	// previous is the GRUB environment before this boot attempt.
 	previous []byte
+	// again: Unwind left the boot order picking Slot again.
+	again bool
 }
+
+// Again reports whether Unwind undid the attempt and left the boot order
+// picking the same slot: not if, during the attempt, the firmware marked
+// the slot bad or changed the boot order.
+func (s *Selection) Again() bool { return s.again }
 
 // Booted reports whether, before this attempt, a slot was marked booted,
 // even one since marked bad.
@@ -710,7 +717,12 @@ func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools T
 	if err != nil {
 		return 0, err
 	}
-	return Undone, writeEnvironment(ctx, diskPath, v, block, tools)
+	if err := writeEnvironment(ctx, diskPath, v, block, tools); err != nil {
+		return Undone, err
+	}
+	next, err := selectSlot(env)
+	s.again = err == nil && next == s.Slot
+	return Undone, nil
 }
 
 // MarkedGood reports whether the firmware marked the slot as booted.
