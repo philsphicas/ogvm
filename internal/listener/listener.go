@@ -56,14 +56,9 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 	// Work in a private directory beside path, reached through its
 	// descriptor, so that the paths used there are short however long
 	// path is.
-	private, err := privateDir(dir)
+	private, fd, err := privateDir(dir)
 	if err != nil {
 		return nil, err
-	}
-	fd, err := unix.Open(private, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		_ = os.Remove(private)
-		return nil, &os.PathError{Op: "open", Path: private, Err: err}
 	}
 	defer func() {
 		// Through the descriptor: dir need not be readable.
@@ -143,8 +138,14 @@ func openLock(dir string, private int) (int, error) {
 		_ = unix.Close(fd)
 		return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
-	// Moved, not linked, so that it never has a second link.
+	// Moved, not linked, so that it never has a second link, on file
+	// systems that can.
 	err = unix.Renameat2(private, "l", unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
+	if errors.Is(err, unix.EINVAL) {
+		if err = unix.Linkat(private, "l", unix.AT_FDCWD, path, 0); err == nil {
+			_ = unix.Unlinkat(private, "l", 0)
+		}
+	}
 	if err == nil {
 		return fd, nil
 	}
@@ -170,29 +171,38 @@ func openLock(dir string, private int) (int, error) {
 }
 
 // privateDir creates a new directory, only for this user, in dir, with a
-// short name.
-func privateDir(dir string) (string, error) {
+// short name, and returns it with a descriptor for it (O_PATH), which it is
+// to be used through.
+func privateDir(dir string) (string, int, error) {
 	for range 100 {
 		path := filepath.Join(dir, fmt.Sprintf(".c%04x", rand.IntN(1<<16)))
 		err := os.Mkdir(path, 0o700)
+		if errors.Is(err, os.ErrExist) {
+			continue
+		} else if err != nil {
+			return "", -1, err
+		}
+		fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+		if err != nil {
+			_ = os.Remove(path)
+			return "", -1, &os.PathError{Op: "open", Path: path, Err: err}
+		}
+		// 0700 whatever the umask, keeping a setgid bit inherited from
+		// dir, so the socket gets dir's group as it would there. Through
+		// the descriptor, so a swapped path cannot redirect it.
+		pinned := fmt.Sprintf("/proc/self/fd/%d", fd)
+		info, err := os.Stat(pinned)
 		if err == nil {
-			// 0700 whatever the umask, keeping a setgid bit inherited from
-			// dir, so the socket gets dir's group as it would there.
-			info, err := os.Lstat(path)
-			if err == nil {
-				err = os.Chmod(path, 0o700|info.Mode()&os.ModeSetgid)
-			}
-			if err != nil {
-				_ = os.Remove(path)
-				return "", err
-			}
-			return path, nil
+			err = os.Chmod(pinned, 0o700|info.Mode()&os.ModeSetgid)
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
+		if err != nil {
+			_ = unix.Close(fd)
+			_ = os.Remove(path)
+			return "", -1, err
 		}
+		return path, fd, nil
 	}
-	return "", fmt.Errorf("cannot create a private directory in %s", dir)
+	return "", -1, fmt.Errorf("cannot create a private directory in %s", dir)
 }
 
 // Path is the socket's path.
