@@ -61,6 +61,11 @@ const MaxSize = 4 << 20
 // maxDepth bounds nesting, so that a hostile tree cannot exhaust the stack.
 const maxDepth = 64
 
+// maxName is the longest property name the Devicetree Specification
+// allows. Bounding names also bounds the work a name shared by many
+// properties can cause.
+const maxName = 31
+
 // Parse reads a flattened device tree that a version 16 or 17 reader can
 // read.
 func Parse(data []byte) (*Tree, error) {
@@ -95,12 +100,15 @@ func Parse(data []byte) (*Tree, error) {
 		return nil, errors.New("the device tree's blocks lie outside it")
 	}
 	t := &Tree{BootCPU: bootCPU}
-	for off := rsvOff; ; off += 16 {
-		if !in(off, 16) {
+	rsvEnd := rsvOff
+	for ; ; rsvEnd += 16 {
+		if !in(rsvEnd, 16) {
 			return nil, errors.New("unterminated memory reservation block")
 		}
-		r := Reservation{be.Uint64(data[off:]), be.Uint64(data[off+8:])}
-		if r == (Reservation{}) {
+		// Readers stop at a reservation of nothing.
+		r := Reservation{be.Uint64(data[rsvEnd:]), be.Uint64(data[rsvEnd+8:])}
+		if r.Size == 0 {
+			rsvEnd += 16
 			break
 		}
 		t.Reserved = append(t.Reserved, r)
@@ -124,6 +132,19 @@ func Parse(data []byte) (*Tree, error) {
 	}
 	if tok != tokenEnd {
 		return nil, errors.New("more than one root node")
+	}
+	// The header and blocks must not overlap; a version 16 structure
+	// block ends with its FDT_END.
+	if ver < version {
+		structSize = uint32(p.pos)
+	}
+	blocks := [][2]uint32{{0, size}, {rsvOff, rsvEnd}, {structOff, structOff + structSize}, {stringsOff, stringsOff + stringsSize}}
+	for i, a := range blocks {
+		for _, b := range blocks[i+1:] {
+			if a[0] < a[1] && b[0] < b[1] && a[0] < b[1] && b[0] < a[1] {
+				return nil, errors.New("the device tree's blocks overlap")
+			}
+		}
 	}
 	return t, nil
 }
@@ -152,7 +173,7 @@ func newParser(structure, strs []byte) *parser {
 // name returns the property name at offset off of the strings block.
 func (p *parser) name(off uint32) (string, error) {
 	i, _ := slices.BinarySearch(p.nuls, int(off))
-	if int(off) >= len(p.strings) || i == len(p.nuls) {
+	if int(off) >= len(p.strings) || i == len(p.nuls) || p.nuls[i]-int(off) > maxName || p.nuls[i] == int(off) {
 		return "", errors.New("invalid property name")
 	}
 	return p.strings[off:p.nuls[i]], nil
@@ -234,6 +255,16 @@ func (t *Tree) Encode() ([]byte, error) {
 	if t.Root == nil {
 		return nil, errors.New("no root node")
 	}
+	for _, r := range t.Reserved {
+		if r.Size == 0 {
+			return nil, errors.New("a memory reservation of nothing would end the list")
+		}
+	}
+	if size, err := t.size(); err != nil {
+		return nil, err
+	} else if size > MaxSize {
+		return nil, fmt.Errorf("the device tree would be more than %d bytes", MaxSize)
+	}
 	var structure, strs bytes.Buffer
 	offsets := map[string]uint32{}
 	put := func(v uint32) { _ = binary.Write(&structure, binary.BigEndian, v) }
@@ -255,7 +286,7 @@ func (t *Tree) Encode() ([]byte, error) {
 		structure.WriteByte(0)
 		pad()
 		for _, prop := range n.Properties {
-			if prop.Name == "" || strings.ContainsRune(prop.Name, 0) {
+			if prop.Name == "" || len(prop.Name) > maxName || strings.ContainsRune(prop.Name, 0) {
 				return fmt.Errorf("invalid property name %q", prop.Name)
 			}
 			off, ok := offsets[prop.Name]
@@ -303,6 +334,39 @@ func (t *Tree) Encode() ([]byte, error) {
 	copy(out[structOff:], structure.Bytes())
 	copy(out[stringsOff:], strs.Bytes())
 	return out, nil
+}
+
+// size returns what Encode would write, at least, before writing any of it;
+// it stops counting past MaxSize.
+func (t *Tree) size() (int, error) {
+	names := map[string]bool{}
+	size := headerSize + 16*(len(t.Reserved)+1) + 4
+	padded := func(n int) int { return (n + 3) &^ 3 }
+	var count func(n *Node, depth int) error
+	count = func(n *Node, depth int) error {
+		if depth > maxDepth {
+			return errors.New("device tree nested too deeply")
+		}
+		size += 4 + padded(len(n.Name)+1) + 4
+		for _, p := range n.Properties {
+			size += 12 + padded(len(p.Value))
+			if !names[p.Name] {
+				names[p.Name] = true
+				size += len(p.Name) + 1
+			}
+			if size > MaxSize {
+				return nil
+			}
+		}
+		for _, c := range n.Children {
+			if err := count(c, depth+1); err != nil || size > MaxSize {
+				return err
+			}
+		}
+		return nil
+	}
+	err := count(t.Root, 0)
+	return size, err
 }
 
 // split splits an absolute path into its node names.
