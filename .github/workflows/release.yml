@@ -148,7 +148,10 @@ jobs:
             echo "no release yet: candidate is left as it is"
             exit 0
           fi
-          digest=$(docker buildx imagetools inspect "$image:${newest#v}" --format '{{.Manifest.Digest}}')
+          # The digest the release recorded, not what the version's tag
+          # names now.
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$newest" --jq .body | tr -d '\r' |
+            sed -nE "s#^docker pull $image@(sha256:[0-9a-f]{64})\$#\1#p")
           printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'
           docker buildx imagetools create --prefer-index=false -t "$image:candidate" "$image@$digest"
           echo "candidate: $newest ($digest)" >>"$GITHUB_STEP_SUMMARY"

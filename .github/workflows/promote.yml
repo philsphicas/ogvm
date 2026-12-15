@@ -54,11 +54,15 @@ jobs:
             echo "::error::$image:$version is not $DIGEST"
             exit 1
           fi
-          # Its release must be published, not a draft, before any tag
-          # moves.
-          draft=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version" --jq .draft)
-          if [ "$draft" != false ]; then
+          # Its release must be published, not a draft, and must have
+          # recorded this digest, before any tag moves.
+          release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/v$version")
+          if [ "$(printf '%s' "$release" | jq -r .draft)" != false ]; then
             echo "::error::release v$version is not published"
+            exit 1
+          fi
+          if ! printf '%s' "$release" | jq -r .body | tr -d '\r' | grep -qx "docker pull $image@$DIGEST"; then
+            echo "::error::release v$version did not publish $DIGEST"
             exit 1
           fi
           minor=${version%.*}
