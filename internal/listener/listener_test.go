@@ -148,7 +148,7 @@ func TestLockFile(t *testing.T) {
 	if err := l.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Lstat(filepath.Join(dir, LockFile)); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Lstat(filepath.Join(dir, LockFile)); err != nil || info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
 		t.Fatalf("lock %v, %v", info, err)
 	}
 	// A lock others could open, and so hold, is refused, as is anything

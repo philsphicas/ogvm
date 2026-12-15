@@ -57,7 +57,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 1, err
 	}
-	if err := own(dir, true, 0); err != nil {
+	if err := own(dir, true, 0, nil); err != nil {
 		return 1, err
 	}
 	node, err := config.NodeName(env, true, dir)
@@ -83,10 +83,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 		if err := os.MkdirAll(consoles, 0o755); err != nil {
 			return 1, err
 		}
-		if err := own(consoles, false, 0o755); err != nil {
-			return 1, err
-		}
-		if err := ownLock(consoles); err != nil {
+		if err := own(consoles, false, 0o755, func(fd int) error { return ownLock(consoles, fd) }); err != nil {
 			return 1, err
 		}
 		if err := reachable(filepath.Dir(consoles), groups); err != nil {
@@ -192,17 +189,13 @@ func inside(dir, path string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
-// ownLock gives the listeners' lock in dir, if there is one, to the runner
-// user: a run as another user may have left it. It is reached through dir
-// opened without following symlinks, and only a regular file with no other
-// links is given away. Its mode stays 0600.
-func ownLock(dir string) error {
+// ownLock gives the listeners' lock in dir, open at dirFD, if there is
+// one, to the runner user: a run as another user may have left it. Only an
+// empty regular file with no other links is given away, as a lock always
+// is: anything else may be someone's file, moved there. Its mode stays
+// 0600.
+func ownLock(dir string, dirFD int) error {
 	path := filepath.Join(dir, listener.LockFile)
-	dirFD, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return &os.PathError{Op: "open", Path: dir, Err: err}
-	}
-	defer func() { _ = unix.Close(dirFD) }()
 	fd, err := unix.Openat(dirFD, listener.LockFile, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
@@ -217,8 +210,8 @@ func ownLock(dir string) error {
 	if st.Uid == RunnerUID && st.Gid == RunnerGID {
 		return nil
 	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
-		return fmt.Errorf("%s must be a regular file with no other links; remove it", path)
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 || st.Size != 0 {
+		return fmt.Errorf("%s is not a lock that ogvm made (an empty file with no other links); remove it", path)
 	}
 	if err := unix.Fchownat(fd, "", RunnerUID, RunnerGID, unix.AT_EMPTY_PATH); err != nil {
 		return &os.PathError{Op: "chown", Path: path, Err: err}
@@ -228,8 +221,9 @@ func ownLock(dir string) error {
 
 // own gives dir, which must not be a symlink, to the runner user and, with
 // a mode, sets its mode. With vmDir, an empty dir is given to them at mode
-// 0755, and any other must already be theirs: it is left as it is.
-func own(dir string, vmDir bool, mode os.FileMode) error {
+// 0755, and any other must already be theirs: it is left as it is. Then,
+// if set, it calls then with the directory, open.
+func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) error {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
 		return fmt.Errorf("%s must be a directory, not a symlink: %w", dir, err)
@@ -275,6 +269,9 @@ func own(dir string, vmDir bool, mode os.FileMode) error {
 		if err := unix.Fchmod(fd, uint32(mode)); err != nil {
 			return fmt.Errorf("%s: %w", dir, err)
 		}
+	}
+	if then != nil {
+		return then(fd)
 	}
 	return nil
 }

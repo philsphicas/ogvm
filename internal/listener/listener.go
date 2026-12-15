@@ -143,13 +143,14 @@ func openLock(dir string, private int) (int, error) {
 		_ = unix.Close(fd)
 		return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
 	}
-	err = unix.Linkat(private, "l", unix.AT_FDCWD, path, 0)
+	// Moved, not linked, so that it never has a second link.
+	err = unix.Renameat2(private, "l", unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
 	if err == nil {
 		return fd, nil
 	}
 	_ = unix.Close(fd)
 	if !errors.Is(err, unix.EEXIST) {
-		return -1, &os.PathError{Op: "link", Path: path, Err: err}
+		return -1, &os.PathError{Op: "rename", Path: path, Err: err}
 	}
 	uid := os.Geteuid()
 	fd, err = unix.Open(path, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
