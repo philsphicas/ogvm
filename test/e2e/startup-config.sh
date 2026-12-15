@@ -205,7 +205,10 @@ logged "provisioning complete: root password set, net3 10.0.1.2/30 via 10.0.1.1,
 log "the startup config's settings"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true
 wait_for 300 "net3 to settle, with OGVM_NET3_ADDR and its gateway" net3_settled
-if as root Opengear1 true 2>/dev/null; then fail "root's password is still Opengear1"; fi
+# sshpass exits 5 for a refused password, not for a failed connection.
+refused=0
+as root Opengear1 true 2>/dev/null || refused=$?
+[ "$refused" = 5 ] || fail "root's password Opengear1 was not refused (sshpass exited $refused)"
 wait_for 120 "the startup config's user to log in" operator_logs_in
 wait_for 600 "LLDP on" lldp_on
 wait_for 600 "net1's static address, once" net1_address_once
