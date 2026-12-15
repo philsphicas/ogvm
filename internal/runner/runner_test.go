@@ -457,6 +457,13 @@ func TestMakeReachable(t *testing.T) {
 	if info, _ := os.Stat(filepath.Join(dir, "a")); info.Mode().Perm() != 0o700 {
 		t.Fatalf("an existing directory became %v", info.Mode())
 	}
+	// A file is no directory.
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeReachable(dir, filepath.Join(dir, "file")); err == nil {
+		t.Fatal("took a file for a directory")
+	}
 }
 
 func TestPublisher(t *testing.T) {

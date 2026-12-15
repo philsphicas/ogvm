@@ -1802,6 +1802,11 @@ func makeReachable(dir, path string) error {
 		}
 		dir = filepath.Join(dir, part)
 		if err := os.Mkdir(dir, 0o755); errors.Is(err, os.ErrExist) {
+			if info, err := os.Stat(dir); err != nil {
+				return err
+			} else if !info.IsDir() {
+				return fmt.Errorf("%s is not a directory", dir)
+			}
 			continue
 		} else if err != nil {
 			return err
