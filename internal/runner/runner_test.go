@@ -298,3 +298,49 @@ func TestLastRun(t *testing.T) {
 		t.Fatalf("got %d, %d, %v", cpus, mem, err)
 	}
 }
+
+func TestBootOutput(t *testing.T) {
+	for output, want := range map[string]bool{
+		"": false,
+		"[    2.345678] \r\nreboot: Restarting system\r\n":          false,
+		"reboot: Restarting system\r\n":                             false,
+		"[    2.345678] dm: error\r\nreboot: Restarting system\r\n": false,
+		"\r\r\r\nom2248-10g login: ":                                true,
+		"Welcome\r\n":                                               true,
+		strings.Repeat("x", 300):                                    true,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nreboot: Restarting system\r\n": false,
+		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nlogin: ":                       true,
+	} {
+		o := &bootOutput{}
+		// Output arrives in pieces.
+		for i := 0; i < len(output); i += 3 {
+			_, _ = o.Write([]byte(output[i:min(i+3, len(output))]))
+		}
+		if got := o.spoke(); got != want {
+			t.Errorf("%q: got %v", output, got)
+		}
+	}
+}
+
+// failingWriter fails every write.
+type failingWriter struct{ writes int }
+
+func (f *failingWriter) Write([]byte) (int, error) {
+	f.writes++
+	return 0, errors.New("disk full")
+}
+
+func TestWatchedLogSurvivesLogFailures(t *testing.T) {
+	o := &bootOutput{}
+	log := &failingWriter{}
+	var reported []error
+	w := &watchedLog{watch: o, log: log, failed: func(err error) { reported = append(reported, err) }}
+	for _, s := range []string{"[ 1.0] early\r\n", "login: "} {
+		if n, err := w.Write([]byte(s)); err != nil || n != len(s) {
+			t.Fatalf("got %d, %v", n, err)
+		}
+	}
+	if !o.spoke() || log.writes != 1 || len(reported) != 1 {
+		t.Fatalf("spoke %v, %d log writes, reported %v", o.spoke(), log.writes, reported)
+	}
+}

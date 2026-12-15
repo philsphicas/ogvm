@@ -335,6 +335,8 @@ type machine struct {
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
+	// output watches the last boot's console output.
+	output *bootOutput
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
@@ -474,6 +476,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		good, err := disk.MarkedGood(ctx, m.disk, m.rundir, slot, m.tools)
 		if err != nil {
 			return err
+		}
+		if !good && m.output != nil && !m.output.spoke() {
+			// Booting on would use up the other slot's trial the same way.
+			return fmt.Errorf("the guest restarted without marking %s good, before printing anything but kernel messages (see the serial log in %s). "+
+				"The firmware does this when it cannot unseal its disk keys from the TPM, as after a change to the VM's virtual hardware or TPM state. "+
+				"Stopped so as not to use up the other slot's trial too; the next start boots the other slot if it is still good",
+				slot, filepath.Join(r.dir, vmdir.LogsDir))
 		}
 		if good {
 			failures = 0
@@ -682,6 +691,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
 		return 0, "", err
 	}
+	m.output = &bootOutput{}
+	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
@@ -788,10 +800,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// A pending provisioning takes the console as the guest is attached,
 	// before any client input can reach it.
 	if m.vm.Provisioning.Complete {
-		attached = m.broker.Attach(serial, serialLog)
+		attached = m.broker.Attach(serial, consoleLog)
 	} else {
 		var session *console.Session
-		attached, session = m.broker.AttachHeld(serial, serialLog)
+		attached, session = m.broker.AttachHeld(serial, consoleLog)
 		provisioned = r.startProvisioning(m, session)
 	}
 	if ctx.Err() != nil {
@@ -896,6 +908,89 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
 		}
 	}
+}
+
+// watchedLog passes console output to a watcher and to the serial log. The
+// watcher sees all of it: a failed log write is reported once, and the log
+// is then left alone, but the writer never fails.
+type watchedLog struct {
+	watch  io.Writer
+	log    io.Writer
+	failed func(error)
+	broken bool
+}
+
+func (w *watchedLog) Write(p []byte) (int, error) {
+	_, _ = w.watch.Write(p)
+	if !w.broken {
+		n, err := w.log.Write(p)
+		if err == nil && n < len(p) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			w.broken = true
+			w.failed(fmt.Errorf("writing the serial log: %w", err))
+		}
+	}
+	return len(p), nil
+}
+
+// bootOutput watches a boot's console output for anything but kernel
+// messages and the kernel's restart notice: the guest userspace speaking.
+// The firmware prints nothing else before its login prompt, and nothing at
+// all when it restarts because it cannot unseal its disk keys.
+type bootOutput struct {
+	mu     sync.Mutex
+	line   []byte
+	spoken bool
+	// skipping: the rest of an overlong kernel message is ignored.
+	skipping bool
+}
+
+// kernelLine matches a kernel message, or the kernel's notice as it
+// restarts or halts.
+var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\]( |$)|reboot: |ACPI: PM: )`)
+
+func (o *bootOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, b := range p {
+		if o.spoken {
+			break
+		}
+		if b != '\n' && b != '\r' {
+			switch {
+			case o.skipping:
+			case len(o.line) < 256:
+				o.line = append(o.line, b)
+			default:
+				// Judge an overlong line by its start.
+				o.endLine()
+				o.skipping = !o.spoken
+			}
+			continue
+		}
+		o.skipping = false
+		o.endLine()
+	}
+	return len(p), nil
+}
+
+// endLine classifies the line read so far. o.mu is held.
+func (o *bootOutput) endLine() {
+	line := strings.TrimSpace(string(o.line))
+	o.line = o.line[:0]
+	if line != "" && !kernelLine.MatchString(line) {
+		o.spoken = true
+	}
+}
+
+// spoke reports whether the guest printed anything but kernel messages.
+func (o *bootOutput) spoke() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.endLine()
+	return o.spoken
 }
 
 // provisioning is the outcome of a provisioning attempt.
