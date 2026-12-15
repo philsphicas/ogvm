@@ -31,6 +31,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 	"golang.org/x/sys/unix"
@@ -111,7 +112,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	if r.node, err = config.NodeName(o.Env, o.InContainer, o.Dir); err != nil {
 		return err
 	}
-	consoles, err := r.consoleDir()
+	consoles, ports, err := r.consoleDir()
 	if err != nil {
 		return err
 	}
@@ -147,7 +148,7 @@ func Run(ctx context.Context, o Options) (err error) {
 			err = nil
 		}
 		r.publish(func(s *vmdir.Status) {
-			s.State = vmdir.StateStopped
+			s.State, s.ConnectedPorts = vmdir.StateStopped, nil
 			if err != nil {
 				s.State, s.Error = vmdir.StateFailed, err.Error()
 			}
@@ -157,7 +158,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
-	return r.run(ctx, vm, lock, consoles)
+	return r.run(ctx, vm, lock, consoles, ports)
 }
 
 // onlyCancellation reports whether err consists only of context
@@ -268,17 +269,20 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 
 // consoleDir is where the console socket goes, as an absolute path:
 // OGVM_CONSOLES, else /consoles/NODE when /consoles is mounted in a
-// container, else DIR/consoles.
-func (r *runner) consoleDir() (string, error) {
+// container, else DIR/consoles. ports reports whether the serial ports
+// listen there too: everywhere but a container's DIR/consoles, which
+// nothing outside the container reaches; there they are empty jacks.
+func (r *runner) consoleDir() (dir string, ports bool, err error) {
 	if dir := r.env[config.EnvConsoles]; dir != "" {
-		return filepath.Abs(dir)
+		dir, err := filepath.Abs(dir)
+		return dir, true, err
 	}
 	if r.inContainer {
 		if info, err := os.Stat("/consoles"); err == nil && info.IsDir() {
-			return filepath.Join("/consoles", r.node), nil
+			return filepath.Join("/consoles", r.node), true, nil
 		}
 	}
-	return filepath.Join(r.dir, vmdir.ConsolesDir), nil
+	return filepath.Join(r.dir, vmdir.ConsolesDir), !r.inContainer, nil
 }
 
 // checkPaths checks, before anything is prepared, that QEMU can take the
@@ -290,10 +294,13 @@ func (r *runner) checkPaths(consoles string) error {
 			return fmt.Errorf("QEMU cannot take the path %s: use letters, digits and ./_+@- only", dir)
 		}
 	}
-	if path := filepath.Join(consoles, "console.sock"); len(path) > qemu.MaxSocketPath {
-		return fmt.Errorf("the socket path %s is longer than %d bytes; set %s to a shorter directory", path, qemu.MaxSocketPath, config.EnvConsoles)
+	// Every port's socket name, portNN.sock, has the same length.
+	for _, name := range []string{"console.sock", serial.Socket(1)} {
+		if path := filepath.Join(consoles, name); len(path) > qemu.MaxSocketPath {
+			return fmt.Errorf("the socket path %s is longer than %d bytes; set %s to a shorter directory", path, qemu.MaxSocketPath, config.EnvConsoles)
+		}
 	}
-	for _, name := range []string{qemu.QMPSocket, qemu.SerialSocket, qemu.TPMSocket} {
+	for _, name := range []string{qemu.QMPSocket, qemu.SerialSocket, qemu.TPMSocket, serial.Socket(1)} {
 		if path := filepath.Join(r.dir, vmdir.TmpDir, name); len(path) > qemu.MaxSocketPath {
 			return fmt.Errorf("the socket path %s is longer than %d bytes; use a VM directory with a shorter path", path, qemu.MaxSocketPath)
 		}
@@ -314,7 +321,9 @@ type machine struct {
 	rundir    string
 	disk      string
 	broker    *console.Broker
-	lock      *os.File
+	// ports are the serial ports' sockets, or nil if they are empty jacks.
+	ports *serial.Ports
+	lock  *os.File
 	// plan is what first-boot provisioning sets, while it is pending.
 	plan provision.Plan
 	// held is a provisioning session that may have left a root shell on
@@ -322,7 +331,7 @@ type machine struct {
 	held *console.Session
 }
 
-func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
+func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string, ports bool) error {
 	m := &machine{vm: vm, lock: lock}
 	var err error
 	if m.model, err = model.Lookup(vm.Model); err != nil {
@@ -410,10 +419,26 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return fmt.Errorf("console: %w", err)
 	}
 	defer m.broker.Close()
+	portsDir, portsNote := "", "empty jacks"
+	if ports && m.model.SerialPorts > 0 {
+		m.ports = &serial.Ports{
+			Event: func(msg string) { r.logf("serial %s", msg) },
+			// Taken under the status lock, so the last change wins.
+			Change: func() { r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.ports.Connected() }) },
+		}
+		if err := m.ports.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {
+			return err
+		}
+		defer m.ports.Close()
+		portsDir = consoles
+		portsNote = fmt.Sprintf("%s-%s", serial.Socket(1), serial.Socket(m.model.SerialPorts))
+	} else if r.inContainer {
+		portsNote += " (mount /consoles to serve them)"
+	}
 	r.publish(func(s *vmdir.Status) {
-		s.Console, s.CPUs, s.MemoryMiB, s.State = consoleSocket, m.cpus, m.mem, vmdir.StateStarting
+		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting
 	})
-	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket)
+	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
 	failures := 0
 	for boot := 1; ; boot++ {
 		if ctx.Err() != nil {
@@ -529,22 +554,25 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// that never ran or that the host stopped before it marked its slot,
 	// undo the boot attempt (on a host stop, at the next start).
 	var (
-		children    []*qemu.Child
-		serialLog   *logFile
-		serial      net.Conn
-		attached    <-chan struct{}
-		provisioned <-chan provisioning
-		started     bool
-		stopped     bool
+		children     []*qemu.Child
+		serialLog    *logFile
+		guestConsole net.Conn
+		attached     <-chan struct{}
+		provisioned  <-chan provisioning
+		started      bool
+		stopped      bool
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
-		if serial != nil {
+		if m.ports != nil {
+			m.ports.Detach()
+		}
+		if guestConsole != nil {
 			select {
 			case <-attached:
 			case <-time.After(2 * time.Second):
 			}
-			serial.Close()
+			guestConsole.Close()
 			<-attached
 		}
 		if provisioned != nil {
@@ -630,7 +658,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		macs[i] = m.vm.MAC(i)
 	}
 	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
-		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs}.Args()
+		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs,
+		SerialSockets: m.ports != nil}.Args()
 	if err != nil {
 		return 0, "", err
 	}
@@ -702,16 +731,20 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 	}
 	// The broker reads the console from before the guest starts.
-	if serial, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
+	if guestConsole, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
 		return 0, "", fmt.Errorf("connecting to the console: %w", err)
+	}
+	// Cabled serial ports have carrier from the start.
+	if m.ports != nil {
+		m.ports.Attach(m.rundir)
 	}
 	// A pending provisioning takes the console as the guest is attached,
 	// before any client input can reach it.
 	if m.vm.Provisioning.Complete {
-		attached = m.broker.Attach(serial, serialLog)
+		attached = m.broker.Attach(guestConsole, serialLog)
 	} else {
 		var session *console.Session
-		attached, session = m.broker.AttachHeld(serial, serialLog)
+		attached, session = m.broker.AttachHeld(guestConsole, serialLog)
 		provisioned = r.startProvisioning(m, session)
 	}
 	if ctx.Err() != nil {

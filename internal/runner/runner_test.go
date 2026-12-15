@@ -80,16 +80,25 @@ func TestCheckIdentity(t *testing.T) {
 
 func TestConsoleDir(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
-	if got, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") {
-		t.Fatal(got)
+	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
+		t.Fatal(got, ports)
+	}
+	// In a container without /consoles, the serial ports are empty jacks:
+	// nothing outside could reach them.
+	r.inContainer = true
+	if _, err := os.Stat("/consoles"); err != nil {
+		if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || ports {
+			t.Fatal(got, ports)
+		}
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "/somewhere"})
-	if got, _ := r.consoleDir(); got != "/somewhere" {
-		t.Fatal(got)
+	r.inContainer = true
+	if got, ports, _ := r.consoleDir(); got != "/somewhere" || !ports {
+		t.Fatal(got, ports)
 	}
 	// A relative directory is made absolute, so clients elsewhere find it.
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "consoles"})
-	if got, _ := r.consoleDir(); !filepath.IsAbs(got) {
+	if got, _, _ := r.consoleDir(); !filepath.IsAbs(got) {
 		t.Fatal(got)
 	}
 }

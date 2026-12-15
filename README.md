@@ -10,8 +10,9 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 ## Status
 
 Work in progress. This version runs the **OM2248-10G** (x86, under KVM) with no network
-links: every network port exists but has no carrier, and the 48 serial ports are empty
-jacks. Network wiring, serial port cabling, CM8100 and the other models come later.
+links: every network port exists but has no carrier. Its 48 serial ports listen on Unix
+sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
+Network wiring, CM8100 and the other models come later.
 
 ## Quick start (container)
 
@@ -61,7 +62,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_CPUS` | vCPUs; default the model's (4). |
 | `OGVM_MEMORY` | Memory in MiB; default the model's (8192). |
 | `OGVM_DIR` | The VM directory. |
-| `OGVM_CONSOLES` | The directory for `console.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
+| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`
@@ -74,7 +75,7 @@ and `OGVM_HOSTNAME` values are ignored, with a note; the guest owns its configur
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
 | `logs/` | Each boot's serial console log and QEMU log. |
-| `consoles/console.sock` | The console, unless consoles live elsewhere. |
+| `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. |
 
@@ -93,6 +94,26 @@ the console, a client sees the output but its input is discarded.
 `ogvm console` is a plain socket client; `socat -,raw,echo=0 UNIX-CONNECT:console.sock`
 works too.
 
+## Serial ports
+
+Each serial port listens on its own socket beside the console: `port01.sock` to
+`port48.sock`. Connecting to one plugs a cable into that port, and the Opengear sees
+carrier (DCD, with DSR and CTS) on it exactly while the connection lasts; carrier means
+"cable connected", not "device healthy", as on hardware. The Opengear has no cabling
+configuration of its own: to cable a port to a device's console, connect the two sockets,
+with a patch panel such as [console-xconnect](https://github.com/philsphicas/console-xconnect)
+or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.sock`.
+
+- A port takes one client at a time; another is disconnected at once, without a message
+  (anything written would reach the device at the other end of the cable).
+- `ogvm run` owns the sockets, so a cable stays plugged in across guest reboots. While the
+  guest isn't running, input is discarded.
+- Natively, and in a container with `/consoles` mounted (or `OGVM_CONSOLES` set), the
+  ports listen. In a container without either, nothing outside could reach them, so they
+  are empty jacks.
+- `ogvm show` lists the ports that have a client. The console can be cabled too, for
+  example to another Opengear's port; `ogvm console` then reports it as in use.
+
 ## In the container
 
 The image runs `tini` as PID 1 and `ogvm run` under it. `ogvm run` starts as root only to
@@ -102,7 +123,8 @@ the group that owns `/dev/kvm`; it then runs the VM, QEMU and the software TPM a
 owned by another user is given to 1000 at mode 0755; a non-empty one must already belong
 to 1000 and is left as it is. A console directory outside `/data` (`/consoles/NODE`, or
 `OGVM_CONSOLES`) is given to 1000:1000 at mode 0755 on every start, so point it at a
-directory used only for that.
+directory used only for that. The sockets in it have mode 0660: root and members of group
+1000 can connect.
 
 Started with `docker run --user` and a user other than root, `ogvm run` runs as that user
 from the start, so nothing is done as root: that user needs a `/data` it can write (the

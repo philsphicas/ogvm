@@ -21,6 +21,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/runner"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -50,7 +51,8 @@ Environment:
   OGVM_CPUS           vCPUs, instead of the model's.
   OGVM_MEMORY         Memory in MiB, instead of the model's.
   OGVM_DIR            The VM directory.
-  OGVM_CONSOLES       The directory for console.sock.
+  OGVM_CONSOLES       The directory for console.sock and the serial ports'
+                      sockets, port01.sock to portNN.sock.
   OGVM_ASSETS         The asset store (QEMU, BIOS).
 
 Not affiliated with Opengear.
@@ -201,12 +203,13 @@ func show(out io.Writer, dir string) error {
 	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
 	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
 	row("Assets", "QEMU %s, BIOS %s", vm.Assets.QEMU, short(vm.Assets.BIOSSHA256))
+	status, statusErr := vmdir.ReadStatus(dir)
 	m, modelErr := model.Lookup(vm.Model)
 	if modelErr == nil {
 		for i, port := range m.Ports {
 			row(port.Name, "%s, MAC %s, not cabled", port.Description, vm.MAC(i))
 		}
-		row("Serial ports", "%d, not cabled", m.SerialPorts)
+		row("Serial ports", "%s", serialPorts(m.SerialPorts, status))
 	}
 	p := vm.Provisioning
 	switch {
@@ -227,13 +230,12 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
-	status, err := vmdir.ReadStatus(dir)
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(statusErr, os.ErrNotExist) {
 		row("State", "never run")
 		return nil
 	}
-	if err != nil {
-		return err
+	if statusErr != nil {
+		return statusErr
 	}
 	label := "last observed "
 	if status.Alive() {
@@ -276,6 +278,27 @@ func show(out io.Writer, dir string) error {
 		row("Console", "%s", status.Console)
 	}
 	return nil
+}
+
+// serialPorts describes the serial ports as the last run served them.
+func serialPorts(count int, status *vmdir.Status) string {
+	switch {
+	case count == 0:
+		return "none"
+	case status == nil || status.Console == "":
+		return fmt.Sprint(count)
+	case status.SerialPorts == "":
+		return fmt.Sprintf("%d, empty jacks (served only with /consoles mounted)", count)
+	}
+	connected := "none connected"
+	if len(status.ConnectedPorts) > 0 {
+		names := make([]string, len(status.ConnectedPorts))
+		for i, n := range status.ConnectedPorts {
+			names[i] = serial.Name(n)
+		}
+		connected = "connected: " + strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%d, %s/port01.sock-%s; %s", count, status.SerialPorts, serial.Socket(count), connected)
 }
 
 func short(sum string) string {

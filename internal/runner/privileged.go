@@ -28,8 +28,9 @@ import (
 //   - A console directory under a mounted /consoles (/consoles/NODE), or
 //     OGVM_CONSOLES outside the VM directory, is created with mode 0755 and
 //     given to them, as is the lock the socket listeners share there
-//     (.lock). Its console.sock has mode 0660: anyone in RunnerGID, or
-//     root, can attach. A console directory inside the VM directory is the
+//     (.lock). Its sockets, console.sock and the serial ports'
+//     portNN.sock, have mode 0660: anyone in RunnerGID, or root, can
+//     connect. A console directory inside the VM directory is the
 //     runner's to create.
 //   - Ownership and modes are changed through a directory opened without
 //     following symlinks, so a symlink planted by the runner user cannot
@@ -66,7 +67,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	}
 	// The same console directory the runner chooses; one inside the VM
 	// directory is the runner's to create.
-	consoles, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
+	consoles, _, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
 	if err != nil {
 		return 1, err
 	}
