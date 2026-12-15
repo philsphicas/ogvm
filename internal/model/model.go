@@ -10,8 +10,16 @@ import (
 // Platform is a family of models that share a machine and firmware.
 type Platform string
 
-// OM2200 is the x86 family, run under KVM.
-const OM2200 Platform = "om2200"
+// The platforms.
+const (
+	// OM2200 is the x86 family, run under KVM.
+	OM2200 Platform = "om2200"
+	// CM8100 is the 32-bit ARM family, emulated (TCG). It boots the ogvm
+	// kernel for the firmware kernel's release, with the firmware's
+	// initramfs and a device tree that presents QEMU's virt machine as
+	// the hardware.
+	CM8100 Platform = "cm8100"
+)
 
 // Spec is a platform's emulated hardware.
 type Spec struct {
@@ -25,6 +33,8 @@ type Spec struct {
 	TPMDevice string
 	// Console is the kernel's console= argument.
 	Console string
+	// KernelOptions are appended to the firmware's kernel command line.
+	KernelOptions string
 	// DefaultCPUs and DefaultMemory (MiB) match the hardware; the
 	// minimum and maximum bound OGVM_CPUS and OGVM_MEMORY.
 	DefaultCPUs, MinCPUs, MaxCPUs       int
@@ -35,7 +45,8 @@ type Spec struct {
 	Partitions []Partition
 }
 
-// KVM reports whether the platform needs /dev/kvm.
+// KVM reports whether the platform runs under KVM and needs /dev/kvm;
+// otherwise it is emulated.
 func (s Spec) KVM() bool { return s.Accel == "kvm" }
 
 // Partition is one GPT partition, in 512-byte sectors.
@@ -76,6 +87,29 @@ var specs = map[Platform]Spec{
 		DiskBytes:  64 * gib,
 		Partitions: layout(64*gib, 12505088, 3125248),
 	},
+	// The hardware's 1.5 GiB rootfs and 381 MiB config partitions are kept,
+	// but not its 29 GiB eMMC: first boot erases nvram, and QEMU writes
+	// every block the guest erases. Without highmem, a 32-bit guest has at
+	// most 3 GiB.
+	CM8100: {
+		Compatible: "opengear-ogarmada",
+		Machine:    "virt-8.2,highmem=off", CPU: "cortex-a15", Accel: "tcg,thread=multi",
+		Emulator: "qemu-system-arm", TPMDevice: "tpm-tis-device", Console: "ttyAMA0,115200",
+		// The ogvm kernel has every firmware module built in, and the
+		// firmware's modules, built for its own kernel, must never load
+		// into it. Emulation is slow: units get ten minutes to start, not
+		// 90 seconds. CPU vulnerability mitigations and mmap
+		// randomization, which only guard the guest against itself, cost
+		// emulated boots about 40% of their time. Kernel messages carry
+		// their time, as on OM2200, so that ogvm tells them apart from the
+		// firmware's output.
+		KernelOptions: "sysctl.kernel.modules_disabled=1 systemd.mask=systemd-modules-load.service " +
+			"systemd.default_timeout_start_sec=600 mitigations=off norandmaps printk.time=1",
+		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
+		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
+		DiskBytes:  8 * gib,
+		Partitions: layout(8*gib, 3145728, 780288),
+	},
 }
 
 // SpecFor returns platform's spec.
@@ -96,12 +130,16 @@ func PlatformForCompatible(compatible string) (Platform, bool) {
 	return "", false
 }
 
-// Port is one network port, netN.
+// Port is one network port, netN, and where its NIC is placed so that the
+// firmware names it as on hardware.
 type Port struct {
 	// Name is the firmware's name for the port, net1 to netN.
 	Name string
 	// Description says what the hardware port is.
 	Description string
+
+	// OM2200: an igb NIC.
+	//
 	// PCI is the guest PCI address of the port's NIC, which the firmware's
 	// udev rules name it by.
 	PCI string
@@ -110,6 +148,14 @@ type Port struct {
 	// Vendor and Device are the hardware NIC's PCI IDs, which the root
 	// port presents.
 	Vendor, Device uint16
+
+	// CM8100: a virtio NIC on the virt machine's virtio-mmio transport
+	// MMIO (virtio-mmio-bus.MMIO), which the ogvm kernel presents either
+	// as an Armada Ethernet controller, named BusID on the SoC's
+	// internal bus as on hardware, or as the switch port SwitchPort.
+	MMIO       int
+	BusID      string
+	SwitchPort string
 }
 
 // Model is one Opengear SKU.
@@ -123,6 +169,10 @@ type Model struct {
 	// FactoryStatic is the port with the factory static address
 	// 192.168.0.1/24.
 	FactoryStatic string
+	// Uplink is the CM8100's internal port from the SoC to its switch,
+	// which has no link of its own. The firmware names net3 and net4 only
+	// when it exists.
+	Uplink *Port
 }
 
 // Spec returns the model's platform spec.
@@ -135,13 +185,26 @@ func (m Model) Spec() Spec { return specs[m.Platform] }
 // in slot order: 00:02.0 gets bus 1, the serial switch at 00:02.1 buses 2-6,
 // 00:02.2 bus 7 and 00:02.3 bus 8.
 var om2200TenGigPorts = []Port{
-	{"net1", "10G SFP+ (Aquantia AQC100S)", "08:00.0", "0x2.3", 0x1d6a, 0xd100},
-	{"net2", "10G SFP+ (Aquantia AQC100S)", "01:00.0", "0x2.0", 0x1d6a, 0xd100},
-	{"net3", "1G copper (Intel I211)", "07:00.0", "0x2.2", 0x8086, 0x1539},
+	{Name: "net1", Description: "10G SFP+ (Aquantia AQC100S)", PCI: "08:00.0", Slot: "0x2.3", Vendor: 0x1d6a, Device: 0xd100},
+	{Name: "net2", Description: "10G SFP+ (Aquantia AQC100S)", PCI: "01:00.0", Slot: "0x2.0", Vendor: 0x1d6a, Device: 0xd100},
+	{Name: "net3", Description: "1G copper (Intel I211)", PCI: "07:00.0", Slot: "0x2.2", Vendor: 0x8086, Device: 0x1539},
 }
+
+// cm8100Ports are the CM8100-10G models' ports: net1 and net2 are 10G SFP+
+// ports on the switch (its ports p10 and p9), and net3 and net4 1G copper
+// ports on the SoC's Armada Ethernet controllers. Transport 5 is the disk.
+var cm8100Ports = []Port{
+	{Name: "net1", Description: "10G SFP+ (switch port p10)", MMIO: 3, SwitchPort: "p10"},
+	{Name: "net2", Description: "10G SFP+ (switch port p9)", MMIO: 4, SwitchPort: "p9"},
+	{Name: "net3", Description: "1G copper (Armada Ethernet)", MMIO: 1, BusID: "f1070000.ethernet"},
+	{Name: "net4", Description: "1G copper (Armada Ethernet)", MMIO: 2, BusID: "f1030000.ethernet"},
+}
+
+var cm8100Uplink = &Port{Name: "sw0", Description: "switch uplink", MMIO: 0, BusID: "f1034000.ethernet"}
 
 var models = []Model{
 	{Name: "OM2248-10G", Platform: OM2200, SerialPorts: 48, Ports: om2200TenGigPorts, FactoryStatic: "net3"},
+	{Name: "CM8148-10G", Platform: CM8100, SerialPorts: 48, Ports: cm8100Ports, FactoryStatic: "net3", Uplink: cm8100Uplink},
 }
 
 // Lookup returns the named model.

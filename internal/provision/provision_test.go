@@ -209,7 +209,7 @@ func (g *fakeGuest) handle(line string) {
 		}
 		if g.kernelMessages {
 			// The prompt and a kernel message arrive together.
-			g.emit("root\r\nPassword: [   12.345678] igb 0000:01:00.0 net2: link down\r\n")
+			g.emit("root\r\nPassword: [   12.345678] igb 0000:01:00.0 net2: link down\r\n** replaying previous printk message **\r\n")
 		} else {
 			g.emit("root\r\nPassword: ")
 		}

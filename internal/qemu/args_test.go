@@ -184,3 +184,63 @@ func TestArgsBackends(t *testing.T) {
 		}
 	}
 }
+
+func testCM8100(t *testing.T) Machine {
+	t.Helper()
+	m, err := model.Lookup("CM8148-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return Machine{Name: "ogvm-x", Model: m, CPUs: 2, MemoryMiB: 2048, Disk: "/data/disk.qcow2", RunDir: "/data/tmp",
+		DeviceTree: "/data/tmp/machine.dtb", Initrd: "/data/tmp/initrd.cpio", Kernel: "/usr/share/ogvm/kernels/x.zImage",
+		Append: "root=x console=ttyAMA0,115200", Serial: "VM-LAB-x", SerialSockets: true,
+		MACs:      []string{"52:54:00:00:00:00", "52:54:00:00:00:01", "52:54:00:00:00:02", "52:54:00:00:00:03"},
+		UplinkMAC: "52:54:00:00:00:0f"}
+}
+
+func TestArgsCM8100(t *testing.T) {
+	args, err := testCM8100(t).Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, want := range []string{
+		"-machine virt-8.2,highmem=off", "-accel tcg,thread=multi", "-cpu cortex-a15", "-smp 2", "-m 2048",
+		"-device virtio-blk-device,drive=osdisk,bus=virtio-mmio-bus.5",
+		"-dtb /data/tmp/machine.dtb -kernel /usr/share/ogvm/kernels/x.zImage -initrd /data/tmp/initrd.cpio -append root=x console=ttyAMA0,115200",
+		"-device tpm-tis-device,tpmdev=tpm0",
+		// net1 and net2 on the switch, net3 and net4 on the SoC.
+		"-device virtio-net-device,netdev=net1,id=nic0,bus=virtio-mmio-bus.3,mac=52:54:00:00:00:00",
+		"-device virtio-net-device,netdev=net2,id=nic1,bus=virtio-mmio-bus.4,mac=52:54:00:00:00:01",
+		"-device virtio-net-device,netdev=net3,id=nic2,bus=virtio-mmio-bus.1,mac=52:54:00:00:00:02",
+		"-device virtio-net-device,netdev=net4,id=nic3,bus=virtio-mmio-bus.2,mac=52:54:00:00:00:03",
+		"-netdev user,id=sw0,net=10.0.15.0/24,restrict=on,ipv6=off -device virtio-net-device,netdev=sw0,id=ogvm-sw0,bus=virtio-mmio-bus.0,mac=52:54:00:00:00:0f",
+		// Ports 1-16 on 05:00.0, the third downstream port's card.
+		"-device pcie-root-port,id=ogvm-serial-rp,bus=pcie.0,addr=0x1.0,chassis=33",
+		"-device xr17v8358,id=ogvm-serial0,bus=ogvm-serial-dp3,chardev1=ogvm-port01,",
+		"-device xr17v8358,id=ogvm-serial2,bus=ogvm-serial-dp1,chardev1=ogvm-port33,",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	for _, unwanted := range []string{"-bios", "-smbios", "-fw_cfg", "igb", "kvm"} {
+		if strings.Contains(joined, unwanted) {
+			t.Errorf("x86 option %q", unwanted)
+		}
+	}
+	m := testCM8100(t)
+	m.UplinkMAC = ""
+	if _, err := m.Args(); err == nil {
+		t.Error("no uplink MAC was accepted")
+	}
+	m = testCM8100(t)
+	m.Initrd = ""
+	if _, err := m.Args(); err == nil {
+		t.Error("no initramfs was accepted")
+	}
+	if got := strings.Join(testCM8100(t).DumpArgs("/data/tmp/virt.dtb"), " "); got !=
+		"-machine virt-8.2,highmem=off,dumpdtb=/data/tmp/virt.dtb -accel tcg,thread=multi -cpu cortex-a15 -smp 2 -m 2048 -display none -nodefaults" {
+		t.Error(got)
+	}
+}

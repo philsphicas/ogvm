@@ -2,7 +2,9 @@ package runner
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,10 +14,13 @@ import (
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/disk"
+	"github.com/philsphicas/ogvm/internal/fdt"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
+	"github.com/philsphicas/ogvm/internal/zimage"
 )
 
 // prepare turns the empty directory dir into a complete VM, from the
@@ -52,13 +57,17 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	pins := assets.Pinned()
-	qemuPin, biosPin := pins.CurrentQEMU(), pins.CurrentBIOS()
+	qemuPin := pins.CurrentQEMU()
 	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := r.store.BIOS(biosPin.SHA256); err != nil {
-		return nil, err
+	pinned := vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256}
+	if m.Platform == model.OM2200 {
+		pinned.BIOSSHA256 = pins.CurrentBIOS().SHA256
+		if _, err := r.store.BIOS(pinned.BIOSSHA256); err != nil {
+			return nil, err
+		}
 	}
 	if err := tool.Require(disk.HostTools...); err != nil {
 		return nil, err
@@ -88,6 +97,19 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if manifest.Platform != m.Platform {
 		return nil, fmt.Errorf("the bundle is %s firmware, but %s is a %s model", manifest.Platform, m.Name, m.Platform)
 	}
+	if m.Platform == model.CM8100 {
+		// The firmware's kernel needs its ogvm kernel, checked before the
+		// disk is built.
+		k, err := readFirmwareKernel(filepath.Join(extracted, bundle.KernelFile))
+		if err != nil {
+			return nil, err
+		}
+		sum, _, err := r.ogvmKernel(k.Release, nil)
+		if err != nil {
+			return nil, err
+		}
+		pinned.Kernels = map[string]string{k.Release: sum}
+	}
 	r.logf("firmware %s verified (signer %s); building the disk", manifest.Version, bundle.CertPin(cert))
 	tools := disk.Tools{QEMUImg: q.Bin("qemu-img"), QEMUIO: q.Bin("qemu-io")}
 	if err := disk.Build(ctx, work, extracted, filepath.Join(work, vmdir.DiskFile), m.Spec(), tools); err != nil {
@@ -110,7 +132,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		Model: m.Name, Platform: string(m.Platform),
 		Firmware: vmdir.Firmware{Version: manifest.Version, BundleSHA256: sum,
 			SignerSHA256: bundle.CertPin(cert), SignerCertificate: string(bundle.EncodeCertificate(cert))},
-		Assets:    vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256, BIOSSHA256: biosPin.SHA256},
+		Assets:    pinned,
 		Resources: &vmdir.Resources{CPUs: cpus, MemoryMiB: mem},
 	}
 	if s.OptOut {
@@ -127,4 +149,98 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	r.logf("prepared %s in %s: instance %s", r.dir, time.Since(start).Round(time.Second), vm.ID)
 	return vm, nil
+}
+
+// readFirmwareKernel reads the CM8100 firmware kernel at path.
+func readFirmwareKernel(path string) (zimage.Kernel, error) {
+	data, err := fsutil.ReadRegular(path, maxFirmwareKernel)
+	if err != nil {
+		return zimage.Kernel{}, err
+	}
+	return zimage.Parse(data)
+}
+
+// maxFirmwareKernel bounds a firmware kernel: what fits on the boot
+// partition.
+const maxFirmwareKernel = model.BootSectors * 512
+
+// pinnedAssets are the assets this ogvm pins; tests replace them.
+var pinnedAssets = assets.Pinned
+
+// ogvmKernel returns the SHA256 and path of the ogvm kernel for the
+// firmware kernel release: the one pins has for it, else this ogvm's.
+func (r *runner) ogvmKernel(release string, pins map[string]string) (string, string, error) {
+	sum, ok := pins[release]
+	if !ok {
+		current, ok := pinnedAssets().CurrentKernel(release)
+		if !ok {
+			return "", "", fmt.Errorf("this ogvm has no ogvm kernel for the firmware's kernel %s (it has kernels for %s); use an ogvm that does",
+				release, strings.Join(pinnedAssets().KernelReleases(), ", "))
+		}
+		sum = current.SHA256
+	}
+	path, err := r.store.Kernel(sum)
+	if err != nil {
+		return "", "", fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+	}
+	return sum, path, nil
+}
+
+// uplinkMAC is the MAC address index of the CM8100's switch uplink.
+const uplinkMAC = 15
+
+// deviceTree builds the CM8100's device tree in the runtime directory, from
+// the one QEMU generates for its machine.
+func (r *runner) deviceTree(ctx context.Context, m *machine) (string, error) {
+	dumped := filepath.Join(m.rundir, "virt.dtb")
+	if err := os.Remove(dumped); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", err
+	}
+	machine := qemu.Machine{Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem}
+	if _, err := tool.Run(ctx, nil, 0, m.qemu.Bin(m.spec.Emulator), machine.DumpArgs(dumped)...); err != nil {
+		return "", err
+	}
+	data, err := fsutil.ReadRegular(dumped, fdt.MaxSize)
+	if err != nil {
+		return "", err
+	}
+	tree, err := qemu.DeviceTree(data, qemu.Identity{Model: m.model, Serial: m.vm.Serial(), SignerPEM: []byte(m.vm.Firmware.SignerCertificate)})
+	if err != nil {
+		return "", err
+	}
+	path := filepath.Join(m.rundir, "machine.dtb")
+	if err := fsutil.WriteAtomic(path, tree, 0o600); err != nil {
+		return "", err
+	}
+	return path, os.Remove(dumped)
+}
+
+// stageKernel stages the boot of the CM8100 firmware kernel at firmware,
+// checked: it returns the ogvm kernel for its release, which it pins if
+// the VM has not booted that release before, and the firmware's initramfs,
+// written to the runtime directory.
+func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd, release string, err error) {
+	k, err := readFirmwareKernel(firmware)
+	if err != nil {
+		return "", "", "", err
+	}
+	sum, kernel, err := r.ogvmKernel(k.Release, m.vm.Assets.Kernels)
+	if err != nil {
+		return "", "", "", err
+	}
+	initrd = filepath.Join(m.rundir, "initrd.cpio")
+	if err := fsutil.WriteAtomic(initrd, k.Initramfs, 0o600); err != nil {
+		return "", "", "", err
+	}
+	if _, ok := m.vm.Assets.Kernels[k.Release]; !ok {
+		next := *m.vm
+		next.Assets.Kernels = maps.Clone(next.Assets.Kernels)
+		next.Assets.Kernels[k.Release] = sum
+		if err := next.Save(r.dir); err != nil {
+			return "", "", "", err
+		}
+		*m.vm = next
+		r.logf("the firmware's kernel is now %s: pinned the ogvm kernel %s for it", k.Release, sum)
+	}
+	return kernel, initrd, k.Release, nil
 }

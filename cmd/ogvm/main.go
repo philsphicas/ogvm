@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -58,7 +60,8 @@ Environment:
   OGVM_DIR            The VM directory.
   OGVM_CONSOLES       The directory for console.sock and the serial ports'
                       sockets, port01.sock to portNN.sock.
-  OGVM_ASSETS         The asset store (QEMU, BIOS).
+  OGVM_ASSETS         The asset store (QEMU, the OM2200 BIOS and the CM8100
+                      kernels).
 
 Not affiliated with Opengear.
 `
@@ -207,7 +210,14 @@ func show(out io.Writer, dir string) error {
 	row("Instance", "%s (serial number %s)", vm.ID, vm.Serial())
 	row("Firmware", "%s, bundle SHA256 %s", vm.Firmware.Version, vm.Firmware.BundleSHA256)
 	row("Created", "%s by %s", vm.Created.Format(time.RFC3339), vm.CreatedBy)
-	row("Assets", "QEMU %s, BIOS %s", vm.Assets.QEMU, short(vm.Assets.BIOSSHA256))
+	pins := []string{"QEMU " + vm.Assets.QEMU}
+	if vm.Assets.BIOSSHA256 != "" {
+		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))
+	}
+	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
+		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
+	}
+	row("Assets", "%s", strings.Join(pins, ", "))
 	status, err := vmdir.ReadStatus(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

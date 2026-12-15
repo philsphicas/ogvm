@@ -2,12 +2,15 @@ package runner
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -17,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -457,6 +461,7 @@ func TestBootOutput(t *testing.T) {
 		strings.Repeat("x", 300):                                    true,
 		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nreboot: Restarting system\r\n": false,
 		"[    3.000001] " + strings.Repeat("k", 300) + "\r\nlogin: ":                       true,
+		"** replaying previous printk message **\r\n\r\nreboot: Restarting system\r\n":     false,
 	} {
 		o := &bootOutput{}
 		// Output arrives in pieces.
@@ -489,5 +494,190 @@ func TestWatchedLogSurvivesLogFailures(t *testing.T) {
 	}
 	if !o.spoke() || log.writes != 1 || len(reported) != 1 {
 		t.Fatalf("spoke %v, %d log writes, reported %v", o.spoke(), log.writes, reported)
+	}
+}
+
+// fakeZImage is a firmware kernel of release with the initramfs archive.
+func fakeZImage(t *testing.T, release string, archive []byte) []byte {
+	t.Helper()
+	var compressed bytes.Buffer
+	w := gzip.NewWriter(&compressed)
+	if _, err := w.Write(append([]byte("Linux version "+release+" (builder) #1\x00"), archive...)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return append([]byte("decompressor"), compressed.Bytes()...)
+}
+
+// newc is a newc cpio archive with a regular file init.
+func newc() []byte {
+	var b bytes.Buffer
+	for _, e := range []struct {
+		name string
+		mode int
+	}{{"init", 0o100755}, {"TRAILER!!!", 0}} {
+		fmt.Fprintf(&b, "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X", 1, e.mode, 0, 0, 1, 0, 0, 0, 0, 0, 0, len(e.name)+1, 0)
+		b.WriteString(e.name + "\x00")
+		for b.Len()%4 != 0 {
+			b.WriteByte(0)
+		}
+	}
+	return b.Bytes()
+}
+
+func TestStageKernel(t *testing.T) {
+	r, log := testRunner(t, map[string]string{})
+	r.store = assets.Store{Dir: t.TempDir()}
+	ogvmKernel := []byte("ogvm kernel")
+	sum := fmt.Sprintf("%x", sha256.Sum256(ogvmKernel))
+	if err := os.MkdirAll(filepath.Join(r.store.Dir, "kernels"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.store.Dir, "kernels", sum+".zImage"), ogvmKernel, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	cm, err := model.Lookup("CM8148-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := &vmdir.VM{Assets: vmdir.Assets{Kernels: map[string]string{"6.18.33-og": sum}}}
+	m := &machine{vm: vm, model: cm, rundir: t.TempDir()}
+	firmware := filepath.Join(t.TempDir(), "kernel.bin")
+	if err := os.WriteFile(firmware, fakeZImage(t, "6.18.33-og", newc()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	kernel, initrd, release, err := r.stageKernel(m, firmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kernel != filepath.Join(r.store.Dir, "kernels", sum+".zImage") || release != "6.18.33-og" {
+		t.Fatal(kernel, release)
+	}
+	if got, err := os.ReadFile(initrd); err != nil || !bytes.Equal(got, newc()) {
+		t.Fatalf("initramfs %q %v", got, err)
+	}
+	if log.Len() != 0 {
+		t.Fatalf("a pinned kernel was pinned again: %s", log)
+	}
+	// A release this ogvm has no kernel for is an error, which pins nothing.
+	if err := os.WriteFile(firmware, fakeZImage(t, "5.10.0-og", newc()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := r.stageKernel(m, firmware); err == nil || !strings.Contains(err.Error(), "no ogvm kernel for the firmware's kernel 5.10.0-og") {
+		t.Fatalf("an unknown release: %v", err)
+	}
+	if len(vm.Assets.Kernels) != 1 {
+		t.Fatalf("pins %v", vm.Assets.Kernels)
+	}
+	// A pinned kernel missing from the store is an error.
+	vm.Assets.Kernels = map[string]string{"6.18.33-og": strings.Repeat("0", 64)}
+	if err := os.WriteFile(firmware, fakeZImage(t, "6.18.33-og", newc()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := r.stageKernel(m, firmware); err == nil || !strings.Contains(err.Error(), "does not have the ogvm kernel") {
+		t.Fatalf("a missing kernel: %v", err)
+	}
+}
+
+// TestStageKernelPinsANewRelease checks that the first boot of another
+// firmware kernel release, as after an upgrade, pins this ogvm's kernel for
+// it in vm.json, and that later boots keep that pin.
+func TestStageKernelPinsANewRelease(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.store = assets.Store{Dir: t.TempDir()}
+	sums := map[string]string{}
+	for _, name := range []string{"old", "new", "newer"} {
+		data := []byte("ogvm kernel " + name)
+		sums[name] = fmt.Sprintf("%x", sha256.Sum256(data))
+		if err := os.MkdirAll(filepath.Join(r.store.Dir, "kernels"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(r.store.Dir, "kernels", sums[name]+".zImage"), data, 0o444); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pins := func(sum string) func() assets.Pins {
+		return func() assets.Pins {
+			return assets.Pins{Kernels: []assets.Kernel{{Release: "6.6.84-og", URL: "https://k", SHA256: sum}}}
+		}
+	}
+	saved := pinnedAssets
+	t.Cleanup(func() { pinnedAssets = saved })
+	pinnedAssets = pins(sums["new"])
+
+	cm, err := model.Lookup("CM8148-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Model, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", cm.Name, string(cm.Platform)
+	vm.Resources = &vmdir.Resources{CPUs: 2, MemoryMiB: 2048}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	original := map[string]string{"6.18.33-og": sums["old"]}
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), Kernels: original}
+	firmware := filepath.Join(t.TempDir(), "kernel.bin")
+	if err := os.WriteFile(firmware, fakeZImage(t, "6.6.84-og", newc()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// A save that fails leaves the VM as it was.
+	m := &machine{vm: vm, model: cm, rundir: t.TempDir()}
+	dir := r.dir
+	r.dir = filepath.Join(dir, "missing")
+	if _, _, _, err := r.stageKernel(m, firmware); err == nil {
+		t.Fatal("a failed save was not reported")
+	}
+	if len(m.vm.Assets.Kernels) != 1 {
+		t.Fatalf("pins after a failed save: %v", m.vm.Assets.Kernels)
+	}
+	r.dir = dir
+
+	kernel, _, _, err := r.stageKernel(m, firmware)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kernel != filepath.Join(r.store.Dir, "kernels", sums["new"]+".zImage") {
+		t.Fatal(kernel)
+	}
+	loaded, err := vmdir.Load(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{"6.18.33-og": sums["old"], "6.6.84-og": sums["new"]}
+	if !maps.Equal(loaded.Assets.Kernels, want) || !maps.Equal(m.vm.Assets.Kernels, want) {
+		t.Fatalf("pins %v, in vm.json %v", m.vm.Assets.Kernels, loaded.Assets.Kernels)
+	}
+	if len(original) != 1 {
+		t.Fatalf("the original pins changed: %v", original)
+	}
+	// A newer ogvm's kernel for the release does not replace the pin.
+	pinnedAssets = pins(sums["newer"])
+	if kernel, _, _, err := r.stageKernel(m, firmware); err != nil || kernel != filepath.Join(r.store.Dir, "kernels", sums["new"]+".zImage") {
+		t.Fatal(kernel, err)
+	}
+}
+
+func TestRemoveRuntimeTemps(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{".initrd.cpio.123", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeRuntimeTemps(dir); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	if strings.Join(left, " ") != ".initrd.cpio.x .other.6 initrd.cpio" {
+		t.Fatal(left)
 	}
 }
