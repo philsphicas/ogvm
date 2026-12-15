@@ -250,6 +250,30 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
+	resources := func(cpus, mem int, fixed bool) {
+		if cpus == 0 || modelErr != nil {
+			return
+		}
+		spec := m.Spec()
+		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
+		var overrides []string
+		if cpus != spec.DefaultCPUs {
+			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
+		}
+		if mem != spec.DefaultMemory {
+			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
+		}
+		if len(overrides) > 0 {
+			text += " (" + strings.Join(overrides, "; ") + ")"
+		}
+		if fixed {
+			text += ", fixed at creation"
+		}
+		row("Resources", "%s", text)
+	}
+	if vm.Resources != nil {
+		resources(vm.Resources.CPUs, vm.Resources.MemoryMiB, true)
+	}
 	if status == nil {
 		row("State", "never run")
 		return nil
@@ -270,29 +294,10 @@ func show(out io.Writer, dir string) error {
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
 	}
-	// The recorded resources, else (a VM not run since an ogvm that did
-	// not record them) those of the last run.
-	cpus, mem := status.CPUs, status.MemoryMiB
-	if vm.Resources != nil {
-		cpus, mem = vm.Resources.CPUs, vm.Resources.MemoryMiB
-	}
-	if cpus != 0 && modelErr == nil {
-		spec := m.Spec()
-		resources := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
-		var overrides []string
-		if cpus != spec.DefaultCPUs {
-			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
-		}
-		if mem != spec.DefaultMemory {
-			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
-		}
-		if len(overrides) > 0 {
-			resources += " (" + strings.Join(overrides, "; ") + ")"
-		}
-		if vm.Resources != nil {
-			resources += ", fixed at creation"
-		}
-		row("Resources", "%s", resources)
+	// A VM not run since an ogvm that did not record its resources: those
+	// of its last run.
+	if vm.Resources == nil {
+		resources(status.CPUs, status.MemoryMiB, false)
 	}
 	if status.Slot != "" {
 		row("Boot", "%s, firmware %s (boot %d of this run)", status.Slot, status.FirmwareVersion, status.Boots)

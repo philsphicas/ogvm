@@ -15,8 +15,13 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 )
 
-// Schema is the version of vm.json this ogvm reads and writes.
-const Schema = 1
+// Schema is the version of vm.json this ogvm writes. It also reads
+// LegacySchema, which has no resources: an ogvm that predates them must
+// not run a VM whose hardware it would not keep.
+const (
+	Schema       = 2
+	LegacySchema = 1
+)
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
 // VM's permanent identity, hardware and pins, and its first-boot
@@ -32,8 +37,8 @@ type VM struct {
 	Platform  string    `json:"platform"`
 	Firmware  Firmware  `json:"firmware"`
 	Assets    Assets    `json:"assets"`
-	// Resources is nil only in a vm.json from an ogvm that did not record
-	// them; the next run records them.
+	// Resources is nil only in a LegacySchema vm.json, from an ogvm that
+	// did not record them; the next run records them.
 	Resources *Resources `json:"resources,omitempty"`
 	// Provisioning records first-boot provisioning.
 	Provisioning Provisioning `json:"provisioning"`
@@ -118,8 +123,8 @@ func Load(dir string) (*VM, error) {
 	if err := json.Unmarshal(data, &vm); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if vm.Schema != Schema {
-		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d)", path, vm.Schema, Schema)
+	if vm.Schema != Schema && vm.Schema != LegacySchema {
+		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d and %d)", path, vm.Schema, LegacySchema, Schema)
 	}
 	if err := vm.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -129,8 +134,10 @@ func Load(dir string) (*VM, error) {
 
 func (vm *VM) validate() error {
 	switch {
-	case vm.Schema != Schema:
-		return fmt.Errorf("schema %d is not %d", vm.Schema, Schema)
+	case vm.Schema != Schema && vm.Schema != LegacySchema:
+		return fmt.Errorf("schema %d is neither %d nor %d", vm.Schema, LegacySchema, Schema)
+	case (vm.Schema == Schema) != (vm.Resources != nil):
+		return fmt.Errorf("schema %d with resources %v", vm.Schema, vm.Resources != nil)
 	case !idPattern.MatchString(vm.ID):
 		return errors.New("invalid instance ID")
 	case vm.Model == "" || vm.Platform == "":

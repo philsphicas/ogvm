@@ -187,6 +187,7 @@ func TestProvisioningIsCheckedBeforeBoot(t *testing.T) {
 	r.node = "my_vm"
 	vm := testVM()
 	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
 	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
 	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
 	vm.Provisioning = vmdir.Provisioning{}
@@ -266,5 +267,29 @@ func TestMakeReachable(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
 		t.Fatal("created a directory through a symlink")
+	}
+}
+
+func TestLastRun(t *testing.T) {
+	spec, _ := model.SpecFor(model.OM2200)
+	// Neither set nor shown by the last run: no guess.
+	r, _ := testRunner(t, map[string]string{config.EnvMemory: "3072"})
+	if _, _, err := r.lastRun(spec, 4, 3072); err == nil || !strings.Contains(err.Error(), "did not record") {
+		t.Fatalf("got %v", err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvCPUs: "4", config.EnvMemory: "3072"})
+	if cpus, mem, err := r.lastRun(spec, 4, 3072); err != nil || cpus != 4 || mem != 3072 {
+		t.Fatalf("both set: %d, %d, %v", cpus, mem, err)
+	}
+	// The last run's, unless set now.
+	r, _ = testRunner(t, map[string]string{})
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072}
+	if cpus, mem, err := r.lastRun(spec, 4, 8192); err != nil || cpus != 2 || mem != 3072 {
+		t.Fatalf("got %d, %d, %v", cpus, mem, err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvMemory: "4096"})
+	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072}
+	if cpus, mem, err := r.lastRun(spec, 4, 4096); err != nil || cpus != 2 || mem != 4096 {
+		t.Fatalf("got %d, %d, %v", cpus, mem, err)
 	}
 }

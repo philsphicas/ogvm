@@ -58,8 +58,10 @@ type runner struct {
 	version     string
 	log         io.Writer
 	settings    config.Settings
-	store       assets.Store
-	node        string
+	// previous is the last run's status, if it was ogvm's.
+	previous *vmdir.Status
+	store    assets.Store
+	node     string
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -139,7 +141,16 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
+	// Before this run replaces it.
+	if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Program == "ogvm" {
+		r.previous = s
+	}
 	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
+	if r.previous != nil {
+		// The resources the VM last ran with, until this run sets them, so
+		// a run that fails before then does not lose them.
+		r.status.CPUs, r.status.MemoryMiB = r.previous.CPUs, r.previous.MemoryMiB
+	}
 	defer func() {
 		if err != nil && ctx.Err() != nil && onlyCancellation(err) {
 			// A stop requested while preparing or starting is a clean
@@ -342,9 +353,11 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return err
 	}
 	if vm.Resources == nil {
-		// Created by an ogvm that did not record them.
+		if m.cpus, m.mem, err = r.lastRun(m.spec, m.cpus, m.mem); err != nil {
+			return err
+		}
 		next := *vm
-		next.Resources = &vmdir.Resources{CPUs: m.cpus, MemoryMiB: m.mem}
+		next.Schema, next.Resources = vmdir.Schema, &vmdir.Resources{CPUs: m.cpus, MemoryMiB: m.mem}
 		if err := next.Save(r.dir); err != nil {
 			return err
 		}
@@ -514,6 +527,27 @@ func (r *runner) planProvisioning(m *machine) error {
 	}
 	m.plan = plan
 	return nil
+}
+
+// lastRun returns, for a VM created by an ogvm that did not record its
+// resources, those set now (cpus and mem, from resources), else those it
+// last ran with, the guest's. It does not guess: if they are not set and
+// its last run does not show them, it fails.
+func (r *runner) lastRun(spec model.Spec, cpus, mem int) (int, int, error) {
+	p := r.previous
+	known := p != nil && p.CPUs > 0 && p.MemoryMiB > 0
+	if (r.settings.CPUs == 0 || r.settings.MemoryMiB == 0) && !known {
+		return 0, 0, fmt.Errorf("this VM was created by an earlier ogvm, which did not record its CPUs and memory, and its last run does not show them: "+
+			"set %s and %s to the values it was created with (the model's defaults are %d and %d MiB); they are recorded then",
+			config.EnvCPUs, config.EnvMemory, spec.DefaultCPUs, spec.DefaultMemory)
+	}
+	if r.settings.CPUs == 0 {
+		cpus = p.CPUs
+	}
+	if r.settings.MemoryMiB == 0 {
+		mem = p.MemoryMiB
+	}
+	return cpus, mem, nil
 }
 
 // resources returns the effective CPUs and memory: those recorded, which
