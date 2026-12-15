@@ -19,12 +19,14 @@ COPY cmd cmd
 COPY internal internal
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION}" -o /out/ogvm ./cmd/ogvm
-# The licenses of the Go modules built into ogvm.
+# The license notices of Go and of the Go modules built into ogvm.
 RUN set -eu; \
-    go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/ogvm | sort -u | \
+    { echo "go $(go env GOROOT)"; \
+      go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/ogvm | sort -u; } | \
     while read -r path dir; do \
       mkdir -p "/out/licenses/$path"; \
       cp "$dir"/LICENSE* "/out/licenses/$path/"; \
+      for f in "$dir"/NOTICE* "$dir"/PATENTS*; do if [ -e "$f" ]; then cp "$f" "/out/licenses/$path/"; fi; done; \
     done
 
 FROM --platform=linux/amd64 ${GO_IMAGE} AS assets

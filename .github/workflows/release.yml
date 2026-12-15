@@ -10,7 +10,8 @@ name: Release
 # or a draft of one, is never changed: a run stops if the tag has either.
 # An image without a release was never published (nor can it be promoted),
 # so a rerun after a failure builds and pushes it again; a draft that a
-# failed upload left must be deleted by hand first.
+# failed upload left must be deleted by hand first. Each run checks that
+# the tag still names the commit it built before pushing or publishing.
 
 on:
   push:
@@ -65,7 +66,7 @@ jobs:
           # A draft may be a maintainer's, or one a run that failed while
           # uploading left: it is never removed here.
           if printf '%s\n' "$drafts" | grep -qx true; then
-            echo "::error::$GITHUB_REF_NAME has a draft release: publish or delete it by hand, then run this again"
+            echo "::error::$GITHUB_REF_NAME has a draft release: keep what you need from it, delete it, then run this again"
             exit 1
           fi
           docker build -f container/Dockerfile --build-arg VERSION="$VERSION" \
@@ -76,16 +77,27 @@ jobs:
           # The binary, exactly as in the image.
           container=$(docker create "$IMAGE:$VERSION")
           docker cp "$container:/usr/local/bin/ogvm" "ogvm-$VERSION-linux-amd64"
-          docker rm "$container" >/dev/null
           test "$("./ogvm-$VERSION-linux-amd64" version)" = "ogvm $VERSION"
+          # The license notices of ogvm and of what is built into it.
+          docker cp "$container:/usr/share/doc/ogvm" "ogvm-$VERSION-licenses"
+          docker rm "$container" >/dev/null
+          tar -czf "ogvm-$VERSION-licenses.tar.gz" "ogvm-$VERSION-licenses"
       - name: Push the image
         id: push
         env:
           VERSION: ${{ steps.version.outputs.version }}
           IMAGE: ${{ steps.version.outputs.image }}
         run: |
-          docker push "$IMAGE:$VERSION"
-          digest=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')
+          # The tag must still name the commit built here.
+          tag=refs/tags/$GITHUB_REF_NAME
+          commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA"
+            exit 1
+          fi
+          # The digest this push wrote, not what the tag names afterwards.
+          docker push "$IMAGE:$VERSION" | tee push.log
+          digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' push.log)
           printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'
           echo "digest=$digest" >>"$GITHUB_OUTPUT"
       - name: Publish the release
@@ -96,7 +108,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           binary=ogvm-$VERSION-linux-amd64
-          sha256sum "$binary" >SHA256SUMS
+          licenses=ogvm-$VERSION-licenses.tar.gz
+          sha256sum "$binary" "$licenses" >SHA256SUMS
           {
             case $VERSION in
             *-*) echo "A pre-release: its image is never promoted to \`latest\`." ;;
@@ -109,7 +122,7 @@ jobs:
             echo "docker pull $IMAGE@$DIGEST"
             echo '```'
             echo
-            echo "**Binary:** \`$binary\`, the image's ogvm, for x86-64 Linux with glibc and OpenSSL 3 (\`libcrypto.so.3\`), under the MIT license in \`LICENSE\`. It runs VMs with an asset store, such as one made with \`make assets\`."
+            echo "**Binary:** \`$binary\`, the image's ogvm, for x86-64 Linux with glibc and OpenSSL 3 (\`libcrypto.so.3\`), under the MIT license in \`LICENSE\`; \`$licenses\` holds the license notices of ogvm, Go and the Go modules built into it. It runs VMs with an asset store, such as one made with \`make assets\`."
             echo
             echo "**Corresponding source** of what the image holds besides ogvm (also pinned in \`internal/assets/assets.txt\`):"
             echo
@@ -118,9 +131,16 @@ jobs:
               sed -E 's#/releases/download/([^/]+)/.*#/releases/tag/\1#' | sort -u | sed 's/^/- /'
             echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
           } >notes.md
-          # The binary's license notice goes with it.
+          # The tag must still name the commit built here.
+          tag=refs/tags/$GITHUB_REF_NAME
+          commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA"
+            exit 1
+          fi
+          # The binary's license notices go with it.
           gh release create "$GITHUB_REF_NAME" --verify-tag --title "ogvm $VERSION" --notes-file notes.md \
-            --prerelease --latest=false "$binary" SHA256SUMS LICENSE
+            --prerelease --latest=false "$binary" "$licenses" SHA256SUMS LICENSE
 
   candidate:
     needs: publish
