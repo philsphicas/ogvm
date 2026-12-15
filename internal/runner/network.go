@@ -14,6 +14,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 	"golang.org/x/sys/unix"
@@ -25,7 +26,7 @@ type port struct {
 	backend qemu.Backend
 	// link describes what the port is linked to; empty for nothing.
 	link string
-	// linked: the port has carrier, once first-boot provisioning is done.
+	// linked: the port has carrier, unless it is held (see carrierHold).
 	linked bool
 	// carrier is the carrier last set.
 	carrier bool
@@ -196,7 +197,7 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 			continue
 		}
 		pending := ""
-		if !m.provisioned {
+		if m.carrierHeld(p.name) {
 			pending = "; carrier once first-boot provisioning is done"
 		}
 		switch {
@@ -264,12 +265,41 @@ func (m *machine) portStatus() []vmdir.PortStatus {
 	return ports
 }
 
+// carrierHold returns the port whose carrier waits for first-boot
+// provisioning p, given its plan: the factory-static port, if provisioning
+// is to replace its factory address (192.168.0.1), so that the address never
+// appears on a link; otherwise none.
+func carrierHold(p vmdir.Provisioning, plan provision.Plan, factory string) string {
+	if p.Complete || p.AddressesDone {
+		return ""
+	}
+	if p.Addresses != nil {
+		for _, a := range p.Addresses {
+			if a.Port == factory {
+				return factory
+			}
+		}
+		return ""
+	}
+	for _, a := range plan.Addresses {
+		if a.Port == factory {
+			return factory
+		}
+	}
+	return ""
+}
+
+// carrierHeld reports whether port's carrier is being held for first-boot
+// provisioning.
+func (m *machine) carrierHeld(port string) bool {
+	return port == m.hold && !m.provisioned
+}
+
 // setCarrier sets each port's carrier with QMP set_link: on for a linked
-// port, but only once first-boot provisioning is done, so that the factory
-// address (192.168.0.1) never appears on a link; off otherwise.
+// port, unless it is held for first-boot provisioning; off otherwise.
 func (r *runner) setCarrier(m *machine, call func(string, any) (json.RawMessage, error)) error {
 	for i, p := range m.ports {
-		up := p.linked && m.provisioned
+		up := p.linked && !m.carrierHeld(p.name)
 		if _, err := call("set_link", map[string]any{"name": qemu.NIC(i), "up": up}); err != nil {
 			return err
 		}

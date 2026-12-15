@@ -575,6 +575,9 @@ type machine struct {
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
+	// hold is the port whose carrier waits for first-boot provisioning,
+	// if any: see carrierHold.
+	hold string
 	// output watches the last boot's console output.
 	output *bootOutput
 	// links follows the container's links.
@@ -617,6 +620,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.planProvisioning(m); err != nil {
 		return err
 	}
+	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	if err := r.wire(m); err != nil {
 		return err
 	}
@@ -743,15 +747,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
-	held := false
 	for _, p := range m.ports {
 		if p.linked {
 			r.logf("%s: %s", p.name, p.link)
-			held = held || !vm.Provisioning.Complete
+			if m.carrierHeld(p.name) {
+				r.logf("%s: no carrier until first-boot provisioning has replaced its factory address", p.name)
+			}
 		}
-	}
-	if held {
-		r.logf("the links have no carrier until first-boot provisioning is done")
 	}
 	failures := 0
 	for boot := 1; ; boot++ {
@@ -1153,6 +1155,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
+	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
 		if ctx.Err() != nil {
@@ -1263,7 +1266,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			r.finishProvisioning(res, m)
 			// The provisioning goroutine is done with vm.
 			m.provisioned = m.vm.Provisioning.Complete
-			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
+			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
 				if err := r.setCarrier(m, call); err != nil {
 					if ctx.Err() != nil {
 						return stop()
@@ -1280,7 +1283,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					stopped = true
 					return 0, "", err
 				}
-				r.logf("the links have carrier")
+				r.logf("%s: the link has carrier", m.hold)
 			}
 		case <-tpmDone:
 			tpmDone = nil

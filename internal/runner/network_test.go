@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -103,12 +105,18 @@ func TestSetCarrier(t *testing.T) {
 			}
 		}
 	}
-	// Until provisioning is done, no port has carrier.
+	// Without a hold, linked ports have carrier from the start.
 	mach.provisioned = false
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}
-	check(map[string]bool{"nic0": false, "nic1": false, "nic2": false})
+	check(map[string]bool{"nic0": true, "nic1": false, "nic2": true})
+	// The held port has none until provisioning is done.
+	mach.hold = "net3"
+	if err := r.setCarrier(mach, call); err != nil {
+		t.Fatal(err)
+	}
+	check(map[string]bool{"nic0": true, "nic1": false, "nic2": false})
 	mach.provisioned = true
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
@@ -156,11 +164,15 @@ func TestApplyLinks(t *testing.T) {
 		}
 	}
 	step(true, "")
-	step(true, "ogvm: net2: linked to the container's net2 (MTU 9500); carrier once first-boot provisioning is done",
-		netwire.State{Port: "net2", Present: true, Wired: true, Carrier: true, MTU: 9500})
+	mach.hold = "net3"
+	step(true, "ogvm: net2: linked to the container's net2 (MTU 9500)\nogvm: net3: linked to the container's net3 (MTU 1500); carrier once first-boot provisioning is done",
+		netwire.State{Port: "net2", Present: true, Wired: true, Carrier: true, MTU: 9500},
+		netwire.State{Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500})
 	if !mach.ports[1].linked || mach.ports[0].linked || mach.ports[1].link != "the container's net2, MTU 9500" {
 		t.Fatalf("%+v", mach.ports)
 	}
+	step(true, "ogvm: net3: the container's net3 is gone",
+		netwire.State{Port: "net2", Present: true, Wired: true, Carrier: true, MTU: 9500})
 	mach.provisioned = true
 	step(true, "ogvm: net2: the link's peer is down", netwire.State{Port: "net2", Present: true, Wired: true, MTU: 9500})
 	if mach.ports[1].linked {
@@ -371,5 +383,30 @@ func TestPendingAddressingNotes(t *testing.T) {
 	mach := &machine{model: m, vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true}}}
 	if err := r.planProvisioning(mach); err != nil || !strings.Contains(log.String(), "already gives no static addresses") {
 		t.Fatal(err, log.String())
+	}
+}
+
+func TestCarrierHold(t *testing.T) {
+	addr := func(port string) provision.Address {
+		return provision.Address{Port: port, Prefix: netip.MustParsePrefix("10.0.1.2/30")}
+	}
+	recorded := func(port string) []vmdir.Address { return []vmdir.Address{{Port: port, Address: "10.0.1.2/30"}} }
+	for _, tc := range []struct {
+		name string
+		p    vmdir.Provisioning
+		plan provision.Plan
+		want string
+	}{
+		{"no addresses", vmdir.Provisioning{}, provision.Plan{}, ""},
+		{"another port's", vmdir.Provisioning{}, provision.Plan{Addresses: []provision.Address{addr("net1")}}, ""},
+		{"the factory port's", vmdir.Provisioning{}, provision.Plan{Addresses: []provision.Address{addr("net1"), addr("net3")}}, "net3"},
+		{"recorded, over the plan", vmdir.Provisioning{Addresses: recorded("net1")}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
+		{"recorded for it", vmdir.Provisioning{Addresses: recorded("net3")}, provision.Plan{}, "net3"},
+		{"addresses done", vmdir.Provisioning{Addresses: recorded("net3"), AddressesDone: true}, provision.Plan{}, ""},
+		{"complete", vmdir.Provisioning{Complete: true}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
+	} {
+		if got := carrierHold(tc.p, tc.plan, "net3"); got != tc.want {
+			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
+		}
 	}
 }
