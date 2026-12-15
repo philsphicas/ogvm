@@ -199,11 +199,16 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 	return changed
 }
 
-// backends returns the ports' backends, for QEMU.
+// backends returns the ports' backends, for QEMU. A container's TAP is
+// opened by its name now: renamed, it is still the port's; gone, the port
+// has no backend.
 func (m *machine) backends() []qemu.Backend {
 	backends := make([]qemu.Backend, len(m.ports))
 	for i, p := range m.ports {
 		backends[i] = p.backend
+		if p.backend.TAP != "" && m.links != nil && p.state.Port != "" {
+			backends[i].TAP = p.state.TAP
+		}
 	}
 	return backends
 }

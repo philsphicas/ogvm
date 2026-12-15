@@ -56,6 +56,9 @@ type State struct {
 	MTU int `json:"mtu,omitempty"`
 	// Error is why a present interface is not wired.
 	Error string `json:"error,omitempty"`
+	// TAP is the TAP's name now, which QEMU opens it by; empty if it is
+	// gone. The TAP keeps its index, which the wiring knows it by.
+	TAP string `json:"tap,omitempty"`
 }
 
 // Up reports whether the port should have carrier.
@@ -241,6 +244,9 @@ func (w *Wirer) Reconcile() ([]State, error) {
 
 func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 	s := State{Port: p}
+	if tap != nil {
+		s.TAP = tap.Attrs().Name
+	}
 	if link == nil {
 		delete(w.failed, p)
 		return s

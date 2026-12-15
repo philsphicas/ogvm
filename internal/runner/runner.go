@@ -946,6 +946,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	for i := range macs {
 		macs[i] = m.vm.MAC(i)
 	}
+	// The TAPs as they are now.
+	r.updateLinks(m)
 	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
 		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs,
 		Backends: m.backends(), SerialSockets: m.serialPorts != nil}.Args()

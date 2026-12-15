@@ -10,6 +10,7 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
+	"github.com/philsphicas/ogvm/internal/qemu"
 )
 
 func TestWire(t *testing.T) {
@@ -171,5 +172,19 @@ func TestApplyLinks(t *testing.T) {
 		netwire.State{Port: "net1", Present: true, Carrier: true}, netwire.State{Port: "net3", Present: true, Error: "boom"})
 	if mach.ports[0].linked {
 		t.Fatal("an unwired link has carrier")
+	}
+}
+
+func TestContainerBackendsFollowTheTAP(t *testing.T) {
+	mach := &machine{links: &netwire.Client{}, ports: []port{
+		{name: "net1", backend: qemu.Backend{TAP: "ogvm-net1"}},
+		{name: "net2", backend: qemu.Backend{TAP: "ogvm-net2"}, state: netwire.State{Port: "net2", TAP: "renamed"}},
+		{name: "net3", backend: qemu.Backend{TAP: "ogvm-net3"}, state: netwire.State{Port: "net3"}},
+	}}
+	got := mach.backends()
+	// No state yet: the name it was made with; renamed: the new name; gone:
+	// no backend.
+	if got[0].TAP != "ogvm-net1" || got[1].TAP != "renamed" || got[2].TAP != "" {
+		t.Fatalf("%+v", got)
 	}
 }
