@@ -36,11 +36,16 @@ const netnsMarker = "OGVM_NETWIRE_TEST_NETNS"
 // it needs root, and skips without it.
 func TestWiring(t *testing.T) {
 	if os.Getenv(netnsMarker) == "" {
+		// CI requires it to run.
+		skip := t.Skipf
+		if os.Getenv("OGVM_TEST_PRIVILEGED") == "1" {
+			skip = t.Fatalf
+		}
 		if os.Geteuid() != 0 {
-			t.Skip("needs root, for a network namespace of its own")
+			skip("needs root, for a network namespace of its own")
 		}
 		if out, err := exec.Command("unshare", "--net", "--", "true").CombinedOutput(); err != nil {
-			t.Skipf("cannot make a network namespace: %v: %s", err, out)
+			skip("cannot make a network namespace: %v: %s", err, out)
 		}
 		cmd := exec.Command("unshare", "--net", "--", os.Args[0], "-test.run=^TestWiring$", "-test.v")
 		cmd.Env = append(os.Environ(), netnsMarker+"=1")
@@ -165,6 +170,23 @@ func TestWiring(t *testing.T) {
 	if err := netlink.LinkDel(mustLink(t, TAPName("net1"))); err != nil {
 		t.Fatal(err)
 	}
+
+	// A repair leaves an interface taken down as it is.
+	if err := netlink.LinkSetDown(mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1 down", func(s []State) bool { return s[0].Present && !s[0].Carrier })
+	if err := unredirect(mustLink(t, "renamedtap")); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(resync + time.Second)
+	if mustLink(t, "net1").Attrs().Flags&net.FlagUp != 0 || !redirects(mustLink(t, "renamedtap"), mustLink(t, "net1")) {
+		t.Fatal("the repair brought net1 up, or did not restore its redirect")
+	}
+	if err := netlink.LinkSetUp(mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1 up again", func(s []State) bool { return s[0].Up() })
 
 	// Renamed: it no longer reaches the VM.
 	if err := netlink.LinkSetDown(mustLink(t, "net1")); err != nil {

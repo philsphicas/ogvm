@@ -274,7 +274,9 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 			s.Error = f.err
 			return s
 		}
-		if err := wire(link, tap); err != nil {
+		// Only an interface new to the wiring is brought up: one that is
+		// being repaired was down by someone's choice.
+		if err := wire(link, tap, w.wired[p] != current); err != nil {
 			// Nothing half-wired stays.
 			if unredirect(link) != nil {
 				w.stale[current.link] = p
@@ -341,12 +343,13 @@ func (w *Wirer) noteOthers(byName map[string]netlink.Link) {
 }
 
 // wire joins link and tap with mirred redirects both ways, keeping the
-// container's own stack off link.
-func wire(link, tap netlink.Link) error {
+// container's own stack off link. With up, as when link is new to the
+// wiring, it brings link up; a repair leaves it as it is.
+func wire(link, tap netlink.Link, up bool) error {
 	if err := keepOff(link); err != nil {
 		return err
 	}
-	if link.Attrs().Flags&net.FlagUp == 0 {
+	if up && link.Attrs().Flags&net.FlagUp == 0 {
 		if err := netlink.LinkSetUp(link); err != nil {
 			return fmt.Errorf("bringing %s up: %w", link.Attrs().Name, err)
 		}
