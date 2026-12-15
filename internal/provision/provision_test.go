@@ -3,6 +3,7 @@ package provision
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -83,18 +84,25 @@ type fakeGuest struct {
 	// importKilled: ogcli import dies, after applying the config, without
 	// refusing it.
 	importKilled bool
-	// corruptUpload: the base64 copy loses a character.
-	corruptUpload bool
+	// corruptUpload: the base64 copy loses a character; chunkFails: writing
+	// it fails, as on a full /tmp.
+	corruptUpload, chunkFails bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
 // the startup config: those that copy and remove files run in bash, on
 // g.tmp and g.etc.
 func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) {
-	config := filepath.Join(g.tmp, filepath.Base(guestStartupConfig))
+	dir := filepath.Join(g.tmp, filepath.Base(guestDir))
+	config := filepath.Join(dir, filepath.Base(guestStartupConfig))
 	snapshot := filepath.Join(g.etc, filepath.Base(guestSnapshot))
 	switch {
-	case command == fmt.Sprintf("(set -o pipefail; ogcli --no-color import %s 2>&1 | cat)", guestStartupConfig):
+	case !strings.Contains(command, guestDir) && !strings.Contains(command, guestSnapshot):
+		return "", "", false
+	case g.tmp == "":
+		// A guest that knows nothing of startup configs has none to remove.
+		return "", "0", true
+	case command == bounded("ogcli --no-color import "+guestStartupConfig):
 		if g.importRefuses {
 			return "VERSION check passed\r\nSKU check passed\r\nrunning import\r\nimport failed with the following error(s):\r\n" +
 				"Error(s) detected during MERGE operation on users\r\n* Error: Field 'password' cannot be deobfuscated\r\n" +
@@ -123,10 +131,13 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 			return err.Error(), "1", true
 		}
 		return "", "0", true
-	case strings.Contains(command, "ogcli --no-color restore "+guestSnapshot):
+	case strings.Contains(command, bounded("ogcli --no-color restore "+guestSnapshot)):
 		data, err := os.ReadFile(snapshot)
 		if err != nil {
 			return "the configuration from before it was not saved\r\n", "1", true
+		}
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err.Error(), "1", true
 		}
 		if g.restoreHangs {
 			return "", "", true
@@ -137,8 +148,11 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		n, _ := strconv.Atoi(string(data))
 		g.imported = g.imported[:n]
 		return "SKU check passed\r\nrunning restore\r\nrestore successful\r\n", "0", true
-	case strings.Contains(command, guestStartupConfig) || strings.Contains(command, guestSnapshot):
-		command = strings.ReplaceAll(strings.ReplaceAll(command, guestStartupConfig, config), guestSnapshot, snapshot)
+	default:
+		command = strings.ReplaceAll(strings.ReplaceAll(command, guestDir, dir), guestSnapshot, snapshot)
+		if g.chunkFails && strings.HasPrefix(command, "printf") {
+			return "bash: write error: No space left on device\r\n", "1", true
+		}
 		if g.corruptUpload && strings.HasPrefix(command, "printf") {
 			// Another base64 character in place of the first.
 			i := strings.Index(command, "' ") + 2
@@ -155,7 +169,6 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		}
 		return strings.ReplaceAll(string(out), "\n", "\r\n"), rc, true
 	}
-	return "", "", false
 }
 
 // factoryConns are the factory's network connections on an OM2248-10G.
@@ -1388,5 +1401,40 @@ func TestImportRefused(t *testing.T) {
 		if got := importRefused(output); got != want {
 			t.Errorf("%q: got %v", output, got)
 		}
+	}
+}
+
+func TestStartupConfigCopyErrorsHoldNoConfig(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.chunkFails = true
+	_, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	chunk := base64.StdEncoding.EncodeToString(startupConfig)[:64]
+	if err == nil || !strings.Contains(err.Error(), "No space left") || strings.Contains(err.Error(), chunk) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestLeftCopiesAreRemovedWithoutAStartupConfig(t *testing.T) {
+	// A run stopped before recording the import left the saved
+	// configuration.
+	g := startupGuest(t, "Opengear1")
+	if err := os.WriteFile(filepath.Join(g.etc, filepath.Base(guestSnapshot)), []byte("0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runGuest(t, g, plan, beforeStartupConfig); err != nil || len(leftovers(g)) != 0 {
+		t.Fatalf("got %v, left %v", err, leftovers(g))
+	}
+}
+
+func TestBoundedOutputKeepsItsEnds(t *testing.T) {
+	needPipeline(t)
+	dir := t.TempDir()
+	command := strings.ReplaceAll(bounded(`printf 'Error detected during IMPORT operation\n'; head -c 20000 /dev/zero | tr '\0' x; printf '\nrollback successful\n'; false`),
+		guestOutput, filepath.Join(dir, "output"))
+	out, err := exec.Command("bash", "-c", command).Output()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 8300 ||
+		!strings.HasPrefix(string(out), "Error detected during IMPORT operation") || !strings.HasSuffix(string(out), "rollback successful\n") {
+		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
 	}
 }

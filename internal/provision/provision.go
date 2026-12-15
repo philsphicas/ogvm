@@ -399,7 +399,8 @@ var errRootPasswordChanged = errors.New("the root password provisioning set no l
 // of it, at least.
 func (s *session) rootPasswordChanged() error {
 	if s.progress.StartupConfigApplied {
-		s.logf("first boot: the root password provisioning set no longer works: the startup config changed it")
+		s.logf("first boot: the root password provisioning set no longer works: the startup config changed it; "+
+			"if the last run stopped before removing it, %s, the configuration from before the startup config, is left: remove it as root", guestSnapshot)
 	} else {
 		s.logf("warning: first boot: the root password provisioning set no longer works, presumably changed by the interrupted import of the startup config, "+
 			"so ogvm cannot log in to undo it and apply it again; the guest keeps whatever that import applied "+
@@ -558,9 +559,18 @@ func (s *session) hostname(hostname string) error {
 	return s.save()
 }
 
-// guestStartupConfig is where the startup config is copied in the guest,
-// on a tmpfs.
-const guestStartupConfig = "/tmp/ogvm-startup-config"
+// guestDir is the directory, root's alone and made afresh, on the guest's
+// tmpfs, for the startup config's copy (guestStartupConfig) and ogcli's
+// output (guestOutput).
+const (
+	guestDir           = "/tmp/ogvm-startup"
+	guestStartupConfig = guestDir + "/config"
+	guestOutput        = guestDir + "/output"
+)
+
+// freshGuestDir makes guestDir afresh; mkdir fails rather than use one
+// someone else made meanwhile.
+const freshGuestDir = "rm -rf " + guestDir + " && mkdir -m 0700 " + guestDir
 
 // uploadChunk is how many base64 characters each command line copies.
 const uploadChunk = 1024
@@ -604,7 +614,9 @@ func (s *session) startupConfig(config []byte) error {
 		}
 	}
 	if len(config) == 0 {
-		return nil
+		// Copies may be left from a run that stopped before recording the
+		// import, or after recording it refused.
+		return s.removeStartupCopies(true)
 	}
 	digest := sha256.Sum256(config)
 	sum := hex.EncodeToString(digest[:])
@@ -619,7 +631,7 @@ func (s *session) startupConfig(config []byte) error {
 	if err := s.save(); err != nil {
 		return err
 	}
-	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`(set -o pipefail; ogcli --no-color import %s 2>&1 | cat)`, guestStartupConfig))
+	out, err := s.commandWithin(s.t.Import, bounded("ogcli --no-color import "+guestStartupConfig))
 	var exit *exitError
 	switch {
 	case err == nil:
@@ -669,8 +681,8 @@ func importRefused(output string) bool {
 // it cannot, the guest keeps what that import applied, and the step ends.
 func (s *session) undoInterruptedImport() (bool, error) {
 	s.logf("first boot: the import of the startup config (sha256 %s) was interrupted; restoring the configuration from before it", s.progress.StartupConfig)
-	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then (set -o pipefail; ogcli --no-color restore %[1]s 2>&1 | cat); `+
-		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot))
+	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then %[2]s && %[3]s; `+
+		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot, freshGuestDir, bounded("ogcli --no-color restore "+guestSnapshot)))
 	var exit *exitError
 	if err != nil && !errors.As(err, &exit) {
 		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: %w", err)
@@ -689,10 +701,19 @@ func (s *session) undoInterruptedImport() (bool, error) {
 	return true, s.save()
 }
 
+// bounded is a shell command that runs command, with its output in
+// guestOutput, and prints that output, but only its first 6 KiB and its
+// last 2 KiB if it is longer, where ogcli import and restore put what
+// importRefused looks for. Its status is command's.
+func bounded(command string) string {
+	return fmt.Sprintf(`{ { %[1]s; } > %[2]s 2>&1; rc=$?; if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
+		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); }`, command, guestOutput)
+}
+
 // removeStartupCopies removes the startup config's copy from the guest,
 // and with saved, the configuration saved before it.
 func (s *session) removeStartupCopies(saved bool) error {
-	command := fmt.Sprintf(`rm -f %[1]s %[1]s.b64`, guestStartupConfig)
+	command := "rm -rf " + guestDir
 	if saved {
 		command = fmt.Sprintf(`%s %[2]s %[2]s.new && sync`, command, guestSnapshot)
 	}
@@ -706,18 +727,24 @@ func (s *session) removeStartupCopies(saved bool) error {
 // base64 lines short enough to type, and checks the copy's SHA256.
 func (s *session) upload(data []byte, sum string) error {
 	path := guestStartupConfig
-	if _, err := s.command(fmt.Sprintf(`rm -f %[1]s %[1]s.b64 && (umask 077 && : > %[1]s.b64)`, path)); err != nil {
+	// The shell's history, which it saves as it exits, keeps no copy.
+	if _, err := s.command(fmt.Sprintf(`unset HISTFILE; %s && : > %s.b64`, freshGuestDir, path)); err != nil {
 		return err
 	}
 	encoded := base64.StdEncoding.EncodeToString(data)
-	for len(encoded) > 0 {
+	for line := 1; len(encoded) > 0; line++ {
 		n := min(len(encoded), uploadChunk)
 		if _, err := s.command(fmt.Sprintf(`printf '%%s\n' %s >> %s.b64`, encoded[:n], path)); err != nil {
+			var exit *exitError
+			if errors.As(err, &exit) {
+				// Not the command, which holds part of the config.
+				return fmt.Errorf("writing line %d of the copy exited with status %s: %s", line, exit.status, exit.output)
+			}
 			return err
 		}
 		encoded = encoded[n:]
 	}
-	out, err := s.command(fmt.Sprintf(`(umask 077 && base64 -d %[1]s.b64 > %[1]s) && rm %[1]s.b64 && sha256sum %[1]s`, path))
+	out, err := s.command(fmt.Sprintf(`base64 -d %[1]s.b64 > %[1]s && rm %[1]s.b64 && sha256sum %[1]s`, path))
 	if err != nil {
 		return err
 	}
