@@ -402,6 +402,7 @@ func TestCarrierHold(t *testing.T) {
 		{"the factory port's", vmdir.Provisioning{}, provision.Plan{Addresses: []provision.Address{addr("net1"), addr("net3")}}, "net3"},
 		{"recorded, over the plan", vmdir.Provisioning{Addresses: recorded("net1")}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
 		{"recorded for it", vmdir.Provisioning{Addresses: recorded("net3")}, provision.Plan{}, "net3"},
+		{"applied to it", vmdir.Provisioning{Addresses: []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Applied: true}, {Port: "net1", Address: "10.0.1.6/30"}}}, provision.Plan{}, ""},
 		{"addresses done", vmdir.Provisioning{Addresses: recorded("net3"), AddressesDone: true}, provision.Plan{}, ""},
 		{"complete", vmdir.Provisioning{Complete: true}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
 	} {

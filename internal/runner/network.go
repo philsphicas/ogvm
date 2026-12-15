@@ -267,15 +267,15 @@ func (m *machine) portStatus() []vmdir.PortStatus {
 
 // carrierHold returns the port whose carrier waits for first-boot
 // provisioning p, given its plan: the factory-static port, if provisioning
-// is to replace its factory address (192.168.0.1), so that the address never
-// appears on a link; otherwise none.
+// is still to give it an address, replacing the factory's (192.168.0.1),
+// so that the factory address never appears on a link; otherwise none.
 func carrierHold(p vmdir.Provisioning, plan provision.Plan, factory string) string {
 	if p.Complete || p.AddressesDone {
 		return ""
 	}
 	if p.Addresses != nil {
 		for _, a := range p.Addresses {
-			if a.Port == factory {
+			if a.Port == factory && !a.Applied {
 				return factory
 			}
 		}

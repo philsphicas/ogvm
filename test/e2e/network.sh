@@ -109,16 +109,23 @@ log "deploying $LAB in $work"
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 
 # Only net3's carrier waits for provisioning, which replaces its factory
-# address; net1 has carrier as the guest starts.
-shows() { node og1 ogvm show | grep -q "$1"; }
-wait_for 300 "net1's carrier" shows "^net1 .*, carrier$"
-logged "provisioning complete" && fail "net1 got carrier only after provisioning"
-shows "^net3 .*, carrier$" && fail "net3 has carrier before provisioning"
+# address; net1 has carrier as the guest starts. One snapshot of ogvm show
+# settles it: the first with net1's carrier or provisioning no longer
+# pending.
+snapshot() {
+	node og1 ogvm show >"$work/show" &&
+		{ grep -q "^net1 .*, carrier$" "$work/show" || ! grep -q "^Provisioning  *pending" "$work/show"; }
+}
+wait_for 300 "net1's carrier" snapshot
+grep -q "^Provisioning  *pending" "$work/show" || fail "net1 had no carrier before provisioning was done"
+grep -q "^net3 .*, no carrier$" "$work/show" || fail "net3 had carrier before provisioning was done"
 wait_for 1200 "first-boot provisioning" \
 	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
 logged "net1: linked to the container's net1 (MTU 9500)" || fail "net1 was not linked"
 logged "net1: linked to the container's net1 (MTU 9500); carrier once" && fail "net1's carrier was held"
-logged "net3: linked to the container's net3 (MTU 9500); carrier once first-boot provisioning is done" || fail "net3 was not linked, held"
+docker logs "clab-$LAB-og1" 2>&1 |
+	grep -qE "net3: linked to the container's net3 \(MTU 9500\)(; its peer is down)?; carrier once first-boot provisioning is done" ||
+	fail "net3 was not linked, held"
 
 wait_for 120 "ping to net3's static address" node peer3 ping -c1 -W2 10.0.1.2
 wait_for 60 "ping to net1's static address" node peer1 ping -c1 -W2 10.1.1.2
