@@ -266,13 +266,12 @@ func NewID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// NeedsTPMState reports whether the VM cannot run without its TPM state:
-// its TPM was initialized or, for a VM from an ogvm that did not record
-// that, the guest has run: it has booted, or provisioning got past the
-// login.
+// NeedsTPMState reports whether vm.json shows that the VM cannot run
+// without its TPM state: its TPM was initialized or, for a VM from an ogvm
+// that did not record that, provisioning got past the guest's login.
 func (vm *VM) NeedsTPMState() bool {
 	p := vm.Provisioning
-	return vm.TPMInitialized || !vm.NeverBooted || p.PendingRootPassword != "" || p.RootPassword != "" || p.Complete && !p.OptedOut
+	return vm.TPMInitialized || p.PendingRootPassword != "" || p.RootPassword != "" || p.Complete && !p.OptedOut
 }
 
 // Serial is the serial number. An OM2200 clone has its golden image's: its

@@ -344,16 +344,22 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 // checkTPM refuses to run vm, in dir, without the TPM state it needs: the
 // guest's disk keys are sealed to it, and a new TPM cannot unseal them.
 func checkTPM(dir string, vm *vmdir.VM) error {
-	if !vm.NeedsTPMState() {
+	tpm := filepath.Join(dir, vmdir.TPMDir)
+	// For a VM from an ogvm that did not record its TPM's initialization,
+	// a boot's console output shows that the guest ran.
+	needed := vm.NeedsTPMState() || guestSpoke(filepath.Join(dir, vmdir.LogsDir))
+	if !needed && !vm.NeverBooted {
+		// From an ogvm that did not record whether it booted either: it
+		// did unless swtpm, which leaves its lock and state wherever it
+		// runs, never ran here.
+		entries, err := os.ReadDir(tpm)
+		needed = err != nil || len(entries) > 0
+	}
+	if !needed {
 		return nil
 	}
-	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	path := filepath.Join(tpm, vmdir.TPMStateFile)
 	info, err := os.Lstat(path)
-	if entries, dirErr := os.ReadDir(filepath.Dir(path)); !vm.TPMInitialized && dirErr == nil && len(entries) == 0 {
-		// Inferred, from an ogvm that did not record it, but swtpm, which
-		// leaves its lock and state wherever it runs, never ran here.
-		return nil
-	}
 	switch {
 	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
 		return nil
@@ -364,10 +370,21 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 	case errors.Is(err, os.ErrNotExist):
 		err = errors.New("it is missing")
 	}
-	return fmt.Errorf("this VM's software TPM was initialized, but its state %s cannot be used: %v. "+
+	return fmt.Errorf("this VM's guest has run with its software TPM, but the TPM's state %s cannot be used: %v. "+
 		"The guest's disk keys are sealed to that TPM state, so the VM cannot boot without it; its disk and boot slots are untouched. "+
 		"Restore the TPM state that matches the disk (stop the VM and back up or restore its whole directory together), or recreate the VM",
 		path, err)
+}
+
+// guestSpoke reports whether a serial log in logs has any output.
+func guestSpoke(logs string) bool {
+	entries, _ := os.ReadDir(logs)
+	for _, e := range entries {
+		if info, err := e.Info(); err == nil && bootLog.MatchString(e.Name()) && strings.Contains(e.Name(), "-serial.log") && info.Mode().IsRegular() && info.Size() > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // checkIdentity refuses settings that contradict the VM's identity, and
@@ -1081,6 +1098,10 @@ const (
 func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
 	// A stop cuts the boot's preparation short, but not its write to the
 	// disk; a recorded attempt is undone at the next start.
+	// The TPM state may have gone since the last boot.
+	if err := checkTPM(r.dir, m.vm); err != nil {
+		return 0, "", err
+	}
 	sel, err := disk.Prepare(ctx, m.disk, m.rundir, m.cert, m.spec.Console, m.tools)
 	if err != nil {
 		return 0, "", err

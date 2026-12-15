@@ -1034,8 +1034,18 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		}, nil, false},
 		// swtpm, which leaves its files wherever it runs, never ran here:
 		// a VM prepared but never started.
-		{"booted, an empty tpm/", func(vm *vmdir.VM) {}, map[string]string{vmdir.TPMDir + "/": ""}, true},
+		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
+			map[string]string{vmdir.TPMDir + "/": ""}, true},
 		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) {}, map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
+		{"provisioned, an empty tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},
+		// An opt-out VM that ran but never got to record its boot: its
+		// console output shows it ran; an empty log does not.
+		{"opted out, its guest spoke, an empty tpm/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.TPMDir + "/": "", vmdir.LogsDir + "/20261215T231606.441115Z-serial.log": "SeaBIOS"}, false},
+		{"opted out, a silent boot, an empty tpm/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.TPMDir + "/": "", vmdir.LogsDir + "/20261215T231606.441115Z-serial.log": ""}, true},
 	} {
 		r, _ := testRunner(t, map[string]string{})
 		savedVM(t, r, c.vm)
