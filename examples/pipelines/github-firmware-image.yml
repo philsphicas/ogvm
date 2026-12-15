@@ -1,0 +1,80 @@
+# An example GitHub Actions workflow that builds a firmware image and pushes
+# it to a private Azure Container Registry. It is an example: it does not run
+# in this repository. To use it, copy it to .github/workflows/ in a PRIVATE
+# repository, replace every <placeholder>, and pin the actions by commit SHA.
+#
+# The bundle comes from an Azure Storage container (by its blob name) or, if
+# the BUNDLE_URL secret is set, from that URL. Azure access uses OpenID
+# Connect: the AZURE_CLIENT_ID, AZURE_TENANT_ID and AZURE_SUBSCRIPTION_ID
+# secrets name an identity that may read the blob and push to the registry.
+# The image holds proprietary firmware: push it only to a private registry.
+name: Firmware image
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle:
+        description: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+        required: true
+      ogvm:
+        description: "The ogvm release to build on, such as 0.1.0"
+        required: true
+
+permissions:
+  contents: read
+  id-token: write # OpenID Connect to Azure
+
+env:
+  REGISTRY: <registry>.azurecr.io
+  STORAGE_ACCOUNT: <storage-account>
+  STORAGE_CONTAINER: <container>
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      # The firmware Dockerfile of the same ogvm release as the base image.
+      - uses: actions/checkout@v4
+        with:
+          repository: philsphicas/ogvm
+          ref: v${{ inputs.ogvm }}
+          path: ogvm
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Fetch the bundle
+        env:
+          BUNDLE: ${{ inputs.bundle }}
+          BUNDLE_URL: ${{ secrets.BUNDLE_URL }}
+        run: |
+          mkdir bundle
+          if [ -n "$BUNDLE_URL" ]; then
+            curl -fsSL --proto '=https' -o bundle/firmware.raucb "$BUNDLE_URL"
+          else
+            az storage blob download --auth-mode login --account-name "$STORAGE_ACCOUNT" \
+              --container-name "$STORAGE_CONTAINER" --name "$BUNDLE" --file bundle/firmware.raucb --only-show-errors
+          fi
+      - name: Build the firmware image
+        id: build
+        env:
+          BASE: ghcr.io/philsphicas/ogvm:${{ inputs.ogvm }}
+        run: |
+          # What the bundle is; the build verifies it again.
+          info=$(docker run --rm --network none -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" firmware-info /firmware.raucb)
+          get() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
+          tag=$REGISTRY/$(get tag)
+          docker build -f ogvm/container/firmware.Dockerfile \
+            --build-arg BASE="$BASE" --build-arg BUNDLE=firmware.raucb \
+            --build-arg PLATFORM="$(get platform)" --build-arg FIRMWARE="$(get firmware)" \
+            --build-arg OGVM="$(get ogvm)" --build-arg SHA256="$(get sha256)" \
+            -t "$tag" bundle
+          echo "tag=$tag" >>"$GITHUB_OUTPUT"
+      - name: Push it
+        env:
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          az acr login --name "${REGISTRY%%.*}"
+          docker push "$TAG"
+          echo "Pushed $TAG" >>"$GITHUB_STEP_SUMMARY"

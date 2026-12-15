@@ -48,8 +48,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 			return nil, err
 		}
 	}
-	if s.Firmware == "" {
-		return nil, fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
+	firmware, err := r.firmware()
+	if err != nil {
+		return nil, err
 	}
 	// The VM's CPUs and memory are fixed now.
 	cpus, mem, err := r.resources(m.Spec(), nil)
@@ -72,7 +73,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		return nil, err
 	}
-	r.logf("preparing %s: %s from %s", r.dir, m.Name, s.Firmware)
+	r.logf("preparing %s: %s from %s", r.dir, m.Name, firmware)
 	r.publish(func(st *vmdir.Status) { st.State = vmdir.StatePreparing })
 	start := time.Now()
 	work, err := vmdir.BeginStaging(r.dir)
@@ -81,7 +82,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	// Work on a private copy, so the bundle checked is the bundle used.
 	snapshot := filepath.Join(work, "bundle.raucb")
-	sum, err := fsutil.CopyRegular(s.Firmware, snapshot, bundle.MaxBytes, 0o400)
+	sum, err := fsutil.CopyRegular(firmware, snapshot, bundle.MaxBytes, 0o400)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", config.EnvFirmware, err)
 	}
@@ -243,4 +244,99 @@ func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd, relea
 		r.logf("the firmware's kernel is now %s: pinned the ogvm kernel %s for it", k.Release, sum)
 	}
 	return kernel, initrd, k.Release, nil
+}
+
+// BakedFirmware is where a firmware image (container/firmware.Dockerfile)
+// holds its bundle.
+const BakedFirmware = "/usr/share/ogvm-firmware/firmware.raucb"
+
+// bakedFirmware is BakedFirmware; tests replace it.
+var bakedFirmware = BakedFirmware
+
+// firmware returns the bundle to prepare a VM from: OGVM_FIRMWARE, else the
+// image's own. In a firmware image, OGVM_FIRMWARE may only name the same
+// bundle.
+func (r *runner) firmware() (string, error) {
+	set := r.settings.Firmware
+	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
+		if set == "" {
+			return "", fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
+		}
+		return set, nil
+	} else if err != nil {
+		return "", err
+	}
+	if set == "" {
+		return bakedFirmware, nil
+	}
+	baked, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
+	if err != nil {
+		return "", err
+	}
+	other, _, err := fsutil.HashRegular(set, bundle.MaxBytes)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", config.EnvFirmware, err)
+	}
+	if other != baked {
+		return "", fmt.Errorf("%s names another bundle than this image's own (%s): unset it, or use an image without firmware", config.EnvFirmware, bakedFirmware)
+	}
+	return set, nil
+}
+
+// Firmware is what a bundle holds, checked as preparing a VM checks it.
+type Firmware struct {
+	Platform model.Platform
+	// Version is the firmware's version, and SHA256 the bundle's.
+	Version, SHA256 string
+	// Kernel is the CM8100 firmware kernel's release.
+	Kernel string
+}
+
+// CheckFirmware verifies the bundle at path, as preparing a VM does, and
+// checks that the asset store has what a VM of its platform needs: the
+// BIOS, or the ogvm kernel for the firmware's kernel. It works in a
+// temporary directory.
+func CheckFirmware(ctx context.Context, path string, env map[string]string) (Firmware, error) {
+	var f Firmware
+	store, err := assets.Locate(env[config.EnvAssets])
+	if err != nil {
+		return f, err
+	}
+	if err := tool.Require("unsquashfs"); err != nil {
+		return f, err
+	}
+	if f.SHA256, _, err = fsutil.HashRegular(path, bundle.MaxBytes); err != nil {
+		return f, err
+	}
+	cert, err := bundle.Verify(path, time.Now())
+	if err != nil {
+		return f, err
+	}
+	work, err := os.MkdirTemp("", "ogvm-firmware-")
+	if err != nil {
+		return f, err
+	}
+	defer os.RemoveAll(work)
+	extracted := filepath.Join(work, "bundle")
+	manifest, err := bundle.Extract(ctx, path, extracted, cert)
+	if err != nil {
+		return f, err
+	}
+	f.Platform, f.Version = manifest.Platform, manifest.Version
+	switch f.Platform {
+	case model.OM2200:
+		if _, err := store.BIOS(assets.Pinned().CurrentBIOS().SHA256); err != nil {
+			return f, err
+		}
+	case model.CM8100:
+		k, err := readFirmwareKernel(filepath.Join(extracted, bundle.KernelFile))
+		if err != nil {
+			return f, err
+		}
+		if _, _, err := (&runner{store: store}).ogvmKernel(k.Release, nil); err != nil {
+			return f, err
+		}
+		f.Kernel = k.Release
+	}
+	return f, nil
 }

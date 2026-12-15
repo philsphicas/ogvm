@@ -3,12 +3,16 @@ GO ?= go
 VERSION ?= dev
 IMAGE ?= ogvm:$(VERSION)
 
-.PHONY: help build test lint image assets clean
+BASE ?= $(IMAGE)
+
+.PHONY: help build test lint image firmware-image assets clean
 help:
 	@echo 'make build    Build ogvm into build/ogvm.'
 	@echo 'make test     Run go vet and the tests with the race detector.'
 	@echo 'make lint     Run golangci-lint.'
 	@echo 'make image    Build the container image (IMAGE=$(IMAGE)).'
+	@echo 'make firmware-image BUNDLE=x.raucb [BASE=$(BASE)]'
+	@echo '              Build a local firmware image from a bundle, on BASE; it is not pushed.'
 	@echo 'make assets   Install the pinned assets into ~/.cache/ogvm, to run ogvm natively.'
 	@echo 'make clean    Remove build/.'
 
@@ -24,6 +28,10 @@ lint:
 
 image:
 	docker build -f container/Dockerfile --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+
+firmware-image:
+	@test -n "$(BUNDLE)" || { echo 'set BUNDLE to a firmware bundle (.raucb)' >&2; exit 2; }
+	sh container/firmware-image.sh "$(BUNDLE)" "$(BASE)"
 
 assets:
 	sh container/fetch-assets.sh "$${XDG_CACHE_HOME:-$$HOME/.cache}/ogvm"

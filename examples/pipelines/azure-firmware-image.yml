@@ -1,0 +1,59 @@
+# An example Azure Pipelines pipeline that builds a firmware image and pushes
+# it to a private Azure Container Registry. It is an example: it does not run
+# in this repository. To use it, add it to a pipeline in your Azure DevOps
+# project and replace every <placeholder>.
+#
+# The bundle comes from an Azure Storage container, by its blob name. The
+# Azure Resource Manager service connection names an identity that may read
+# the blob and push to the registry. The image holds proprietary firmware:
+# push it only to a private registry.
+
+trigger: none
+
+parameters:
+  - name: bundle
+    displayName: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+    type: string
+  - name: ogvm
+    displayName: "The ogvm release to build on, such as 0.1.0"
+    type: string
+
+variables:
+  registry: <registry>.azurecr.io
+  storageAccount: <storage-account>
+  storageContainer: <container>
+  serviceConnection: <azure-service-connection>
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: none
+  - task: AzureCLI@2
+    displayName: Build and push the firmware image
+    inputs:
+      azureSubscription: $(serviceConnection)
+      scriptType: bash
+      scriptLocation: inlineScript
+      inlineScript: |
+        set -euo pipefail
+        base=ghcr.io/philsphicas/ogvm:${{ parameters.ogvm }}
+        # The firmware Dockerfile of the same ogvm release as the base image.
+        git clone --quiet --depth 1 --branch "v${{ parameters.ogvm }}" https://github.com/philsphicas/ogvm.git ogvm
+        mkdir bundle
+        az storage blob download --auth-mode login --account-name "$(storageAccount)" \
+          --container-name "$(storageContainer)" --name "${{ parameters.bundle }}" \
+          --file bundle/firmware.raucb --only-show-errors
+        # What the bundle is; the build verifies it again.
+        info=$(docker run --rm --network none -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$base" firmware-info /firmware.raucb)
+        get() { printf '%s\n' "$info" | sed -n "s/^$1=//p"; }
+        tag=$(registry)/$(get tag)
+        docker build -f ogvm/container/firmware.Dockerfile \
+          --build-arg BASE="$base" --build-arg BUNDLE=firmware.raucb \
+          --build-arg PLATFORM="$(get platform)" --build-arg FIRMWARE="$(get firmware)" \
+          --build-arg OGVM="$(get ogvm)" --build-arg SHA256="$(get sha256)" \
+          -t "$tag" bundle
+        registry=$(registry)
+        az acr login --name "${registry%%.*}"
+        docker push "$tag"
+        echo "Pushed $tag"

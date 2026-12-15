@@ -681,3 +681,41 @@ func TestRemoveRuntimeTemps(t *testing.T) {
 		t.Fatal(left)
 	}
 }
+
+func TestFirmware(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, data string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	saved := bakedFirmware
+	t.Cleanup(func() { bakedFirmware = saved })
+	bakedFirmware = filepath.Join(dir, "missing")
+	given := write("given.raucb", "bundle")
+	// Without a bundle in the image, OGVM_FIRMWARE is needed.
+	r, _ := testRunner(t, map[string]string{})
+	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), config.EnvFirmware) {
+		t.Fatalf("no bundle: %v", err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
+	if got, err := r.firmware(); err != nil || got != given {
+		t.Fatal(got, err)
+	}
+	// With one, it is the default, and OGVM_FIRMWARE may name only it.
+	bakedFirmware = write("baked.raucb", "bundle")
+	r, _ = testRunner(t, map[string]string{})
+	if got, err := r.firmware(); err != nil || got != bakedFirmware {
+		t.Fatal(got, err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
+	if got, err := r.firmware(); err != nil || got != given {
+		t.Fatalf("the same bundle: %v %v", got, err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: write("other.raucb", "other")})
+	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "another bundle") {
+		t.Fatalf("another bundle: %v", err)
+	}
+}
