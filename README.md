@@ -9,12 +9,36 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 
 ## Status
 
-Work in progress. This version runs the **OM2248-10G** (x86, under KVM) and the
-**CM8148-10G** (32-bit ARM, emulated; see [CM8100](#cm8100)). Their network ports are
-linked to the container's interfaces `net1`-`netN` (such as containerlab links), or
-natively to host TAPs or QEMU's user-mode NAT. Their 48 serial ports listen on Unix
+Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
+models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models). Their
+network ports are linked to the container's interfaces `net1`-`netN` (such as containerlab
+links), or natively to host TAPs or QEMU's user-mode NAT. Their serial ports listen on Unix
 sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
-The other models come later.
+Their firmware upgrades itself as on hardware (see [Firmware upgrades](#firmware-upgrades)).
+
+## Models
+
+| Models | Serial ports | Network ports | Factory static address on |
+|---|---|---|---|
+| OM2216, OM2232, OM2248 | 16, 32, 48 | `net1`, `net2`: 1G copper/SFP | `net1` |
+| OM2248-10G | 48 | `net1`, `net2`: 10G SFP+; `net3`: 1G copper | `net3` |
+| CM8116-10G, CM8132-10G, CM8148-10G | 16, 32, 48 | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper | `net3` |
+
+Each also comes with the hardware's ordering suffixes: the OM2200 models with `-US`, `-L`,
+`-LSP`, `-DDC`, `-DDC-L` or `-DDC-LSP` (as in `OM2248-10G-DDC-L`), the CM8100 models with
+`-US`, `-C`, `-LSP`, `-DDC` or `-DDC-LSP`, and the CM8116-10G and CM8148-10G also with
+`-USB` or `-USB-LSP`: 50 SKUs in all. The firmware gets the SKU in full, as on hardware, so
+configuration exports name it as a real unit's do.
+
+- `-L` (OM2200) and `-C` (CM8100): a cellular modem, which isn't emulated. The firmware
+  waits five minutes for it on first boot.
+- `-USB`: eight more USB console ports, which the firmware lists but which aren't emulated,
+  like the two front ones that every model lists.
+- `-US`, `-DDC` and `-LSP` (power cords, power supplies and an ordering code): as the model
+  without them.
+
+Not supported: the OM2224-24E (its 24-port switch isn't emulated), the CM8196-10G (96 serial
+ports), and the CM8116, CM8132 and CM8148 without `-10G` (another board).
 
 ## Quick start (container)
 
@@ -61,7 +85,7 @@ with a suggestion when one is a likely typo.
 
 | Variable | |
 |---|---|
-| `OGVM_MODEL` | The model, needed to prepare a VM: `OM2248-10G` or `CM8148-10G`. |
+| `OGVM_MODEL` | The model, needed to prepare a VM, such as `OM2248-10G` or `CM8148-10G`; see [Models](#models). |
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
@@ -92,10 +116,11 @@ static addresses refuses one whose `vm.json` this version has written.
 Every port of the model always exists in the VM, as on the hardware. A port without a
 link has no carrier. Port numbers are checked against the model.
 
-| Model | Ports |
+| Models | Ports |
 |---|---|
+| OM2216, OM2232, OM2248 | `net1`, `net2`: 1G copper/SFP |
 | OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
-| CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
+| CM8116-10G, CM8132-10G, CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
 Linked ports get carrier only once first-boot provisioning is done, so the factory static
 address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
@@ -264,8 +289,8 @@ belongs to 1000 as it is.
 
 ## CM8100
 
-The CM8148-10G runs on QEMU's `virt` machine under emulation (TCG), so it needs no
-`/dev/kvm`, but it is slow: with 4 vCPUs, a first boot reaches the end of provisioning in
+The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
+`/dev/kvm`, but they are slow: with 4 vCPUs, a first boot reaches the end of provisioning in
 about ten minutes and later boots reach the login prompt in about three. More vCPUs boot
 faster (`OGVM_CPUS=4` takes about half the time of the default 2); give the container at
 least as many CPUs as the guest.
@@ -298,6 +323,56 @@ Differences from the hardware:
   address space randomization of its processes' memory maps (`mitigations=off
   norandmaps`). These protect the guest's processes from each other and from exploits
   over the network, not the host; keep CM8100 VMs off untrusted networks.
+
+## Firmware upgrades
+
+Upgrade the Opengear as you would the hardware: from its web UI or REST API, or with
+`puginstall URL` in its shell. The VM reaches only what its ports are linked to, so the
+bundle's URL must be reachable through one of them. In an isolated lab, serve it from a
+Linux node on one of the Opengear's ports, as in
+[`examples/containerlab/upgrade.clab.yml`](examples/containerlab/upgrade.clab.yml).
+
+ogvm takes no part in the upgrade itself. The firmware installs the bundle into its
+other boot slot (`platypus_0` or `platypus_1`) and puts that slot first in its boot
+order. When the guest reboots, ogvm starts QEMU again and, as the firmware's boot
+loader does, boots the first slot in the boot order that can boot, after checking its
+signed kernel and command line against the pinned signer. The firmware marks the new
+slot booted once it is up. If the slot's first boot ends before that, the next boot
+falls back to the other slot, as on hardware.
+
+`ogvm show` reports which slot and firmware the last boot used, and the other slot:
+
+```
+Boot          platypus_1, firmware 25.11.9 (boot 2 of this run): a trial: the slot had not been marked booted since it was installed
+Other slot    platypus_0, firmware 22.11.0; as boot 2 found it, it has booted
+```
+
+A boot that falls back says so in `ogvm show` and the log, for example
+`falling back: platypus_1 (firmware 25.11.9), first in the boot order, did not finish
+its last boot`. So an Opengear back at its login prompt after an upgrade hasn't
+necessarily upgraded: check the slot and firmware. `Created` still names the bundle the
+VM was created from, and `OGVM_FIRMWARE`, if set, must still name that bundle.
+
+On a CM8100, the new slot's kernel release needs an ogvm kernel in this ogvm (see
+[CM8100](#cm8100)). The firmware refuses to install the version it runs again, unless told
+to ignore the version (`puginstall -I URL`). Reinstalling 26.11.0 that way on a CM8148-10G
+switched slots as an upgrade does, and the new slot booted and stayed.
+
+**Stopping the container during an upgrade.** This was tested from 22.11.0 to 25.11.9
+on an OM2248-10G, starting the container again with the same `/data` each time:
+
+| Stopped | When the container starts again |
+|---|---|
+| while the bundle downloads | The old slot boots. Start the upgrade again. |
+| while the bundle installs, with `docker stop` or `docker kill` | The old slot boots: the firmware marks the slot it installs into bad until the install completes. Start the upgrade again. |
+| during the new slot's first boot, before the firmware marks it booted | The old slot boots, as after a power cut on hardware: the firmware falls back. Upgrade again. |
+| once the new slot is up | The new slot boots. |
+
+Stopping the container during an ordinary boot doesn't make the next boot fall back:
+ogvm undoes the boot attempt, and the same slot boots next time. The new slot's first boot is
+the exception: it migrates the configuration from the old slot, and the firmware can't
+resume a migration that was cut short. Booting that slot again lost configuration in
+testing, including the firewall's services, which made SSH unreachable.
 
 ## In the container
 
@@ -427,6 +502,18 @@ identity:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
+```
+
+[`test/e2e/upgrade.sh`](test/e2e/upgrade.sh) creates an OM2248-10G from an older bundle
+and upgrades it with `puginstall` from a Linux node on `net3`. It checks the firmware
+and slot the guest runs, and what `ogvm show` reports, after the upgrade, after another
+reboot, and after the container restarts. It also stops the container during the
+download, the install and the new slot's first boot, kills it during the install, and
+checks that the VM boots again each time. Without both bundles it skips:
+
+```sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/operations_manager-22.11.0-production-signed.raucb \
+  OGVM_UPGRADE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/upgrade.sh [SCENARIO...]
 ```
 
 ## Releases
