@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -57,8 +58,10 @@ type runner struct {
 	version     string
 	log         io.Writer
 	settings    config.Settings
-	store       assets.Store
-	node        string
+	// previous is the last run's status, if it was ogvm's.
+	previous *vmdir.Status
+	store    assets.Store
+	node     string
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -98,7 +101,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	defer runtime.UnlockOSThread()
 	r := &runner{dir: o.Dir, env: o.Env, inContainer: o.InContainer, version: o.Version, log: o.Log}
 	var warnings []string
-	r.settings, warnings, err = config.Parse(o.Env)
+	r.settings, warnings, err = config.Parse(o.Env, o.InContainer)
 	for _, w := range warnings {
 		r.logf("warning: %s", w)
 	}
@@ -137,6 +140,13 @@ func Run(ctx context.Context, o Options) (err error) {
 	start, err := vmdir.ProcessStart(pid)
 	if err != nil {
 		return err
+	}
+	// Before this run replaces it: for a VM that predates recorded
+	// resources, it may be all that shows them.
+	if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Program == "ogvm" {
+		r.previous = s
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("reading the last run's status: %w", err)
 	}
 	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
 	defer func() {
@@ -320,6 +330,13 @@ type machine struct {
 	// held is a provisioning session that may have left a root shell on
 	// the console; the boot's cleanup releases it once the guest is gone.
 	held *console.Session
+	// ports are the network ports' wiring.
+	ports []port
+	// provisioned is whether first-boot provisioning is done, as the boot
+	// loop knows it: the provisioning goroutine updates vm.
+	provisioned bool
+	// output watches the last boot's console output.
+	output *bootOutput
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string) error {
@@ -332,10 +349,25 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
-	if m.cpus, m.mem, err = r.resources(m.spec); err != nil {
+	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
 	}
+	if vm.Resources == nil {
+		if m.cpus, m.mem, err = r.lastRun(m.spec, m.cpus, m.mem); err != nil {
+			return err
+		}
+		next := *vm
+		next.Schema, next.Resources = vmdir.Schema, &vmdir.Resources{CPUs: m.cpus, MemoryMiB: m.mem}
+		if err := next.Save(r.dir); err != nil {
+			return err
+		}
+		*vm = next
+		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
+	}
 	if err := r.planProvisioning(m); err != nil {
+		return err
+	}
+	if err := r.wire(m); err != nil {
 		return err
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
@@ -410,10 +442,21 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return fmt.Errorf("console: %w", err)
 	}
 	defer m.broker.Close()
+	ports := m.portStatus()
 	r.publish(func(s *vmdir.Status) {
-		s.Console, s.CPUs, s.MemoryMiB, s.State = consoleSocket, m.cpus, m.mem, vmdir.StateStarting
+		s.Console, s.CPUs, s.MemoryMiB, s.State, s.Ports = consoleSocket, m.cpus, m.mem, vmdir.StateStarting, ports
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket)
+	held := false
+	for _, p := range m.ports {
+		if p.linked {
+			r.logf("%s: %s", p.name, p.link)
+			held = held || !vm.Provisioning.Complete
+		}
+	}
+	if held {
+		r.logf("the links have no carrier until first-boot provisioning is done")
+	}
 	failures := 0
 	for boot := 1; ; boot++ {
 		if ctx.Err() != nil {
@@ -433,6 +476,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		good, err := disk.MarkedGood(ctx, m.disk, m.rundir, slot, m.tools)
 		if err != nil {
 			return err
+		}
+		if !good && m.output != nil && !m.output.spoke() {
+			// Booting on would use up the other slot's trial the same way.
+			return fmt.Errorf("the guest restarted without marking %s good, before printing anything but kernel messages (see the serial log in %s). "+
+				"The firmware does this when it cannot unseal its disk keys from the TPM, as after a change to the VM's virtual hardware or TPM state. "+
+				"Stopped so as not to use up the other slot's trial too; the next start boots the other slot if it is still good",
+				slot, filepath.Join(r.dir, vmdir.LogsDir))
 		}
 		if good {
 			failures = 0
@@ -486,8 +536,46 @@ func (r *runner) planProvisioning(m *machine) error {
 	return nil
 }
 
-// resources returns the effective CPUs and memory.
-func (r *runner) resources(spec model.Spec) (int, int, error) {
+// lastRun returns, for a VM created by an ogvm that did not record its
+// resources, those set now (cpus and mem, from resources), else those its
+// last run launched the guest with. It does not guess: if they are not set
+// and the last run did not launch the guest, it fails.
+func (r *runner) lastRun(spec model.Spec, cpus, mem int) (int, int, error) {
+	p := r.previous
+	known := p != nil && p.Boots > 0 && p.CPUs > 0 && p.MemoryMiB > 0
+	if (r.settings.CPUs == 0 || r.settings.MemoryMiB == 0) && !known {
+		return 0, 0, fmt.Errorf("this VM was created by an earlier ogvm, which did not record its CPUs and memory, and its last run did not launch it: "+
+			"set %s and %s to the values it was created with (the model's defaults are %d and %d MiB); they are recorded then",
+			config.EnvCPUs, config.EnvMemory, spec.DefaultCPUs, spec.DefaultMemory)
+	}
+	if r.settings.CPUs == 0 {
+		cpus = p.CPUs
+	}
+	if r.settings.MemoryMiB == 0 {
+		mem = p.MemoryMiB
+	}
+	return cpus, mem, nil
+}
+
+// resources returns the effective CPUs and memory: those recorded, which
+// the settings may only repeat, else the settings' or the model's.
+func (r *runner) resources(spec model.Spec, recorded *vmdir.Resources) (int, int, error) {
+	if recorded != nil {
+		for _, c := range []struct {
+			name      string
+			set, have int
+			unit      string
+		}{
+			{config.EnvCPUs, r.settings.CPUs, recorded.CPUs, " CPUs"},
+			{config.EnvMemory, r.settings.MemoryMiB, recorded.MemoryMiB, " MiB"},
+		} {
+			if c.set != 0 && c.set != c.have {
+				return 0, 0, fmt.Errorf("%s=%d, but this VM has %d%s, set when it was created: its disk keys are sealed to its virtual hardware, so it cannot change. Unset %s",
+					c.name, c.set, c.have, c.unit, c.name)
+			}
+		}
+		return recorded.CPUs, recorded.MemoryMiB, nil
+	}
 	cpus, mem := spec.DefaultCPUs, spec.DefaultMemory
 	if n := r.settings.CPUs; n != 0 {
 		if n < spec.MinCPUs || n > spec.MaxCPUs {
@@ -539,6 +627,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		r.clearCarrier(m)
 		if serial != nil {
 			select {
 			case <-attached:
@@ -602,6 +691,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
 		return 0, "", err
 	}
+	m.output = &bootOutput{}
+	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
@@ -630,7 +722,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		macs[i] = m.vm.MAC(i)
 	}
 	args, err := qemu.Machine{Name: name, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
-		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs}.Args()
+		BIOS: m.bios, VPD: vpd, Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), MACs: macs,
+		Backends: m.backends()}.Args()
 	if err != nil {
 		return 0, "", err
 	}
@@ -692,14 +785,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 		return 0, "", err
 	}
-	// No port is cabled: every link is down.
-	for i := range m.model.Ports {
-		if _, err := call("set_link", map[string]any{"name": qemu.NIC(i), "up": false}); err != nil {
-			if ctx.Err() != nil {
-				return stop()
-			}
-			return 0, "", err
+	// No provisioning runs yet.
+	m.provisioned = m.vm.Provisioning.Complete
+	if err := r.setCarrier(m, call); err != nil {
+		if ctx.Err() != nil {
+			return stop()
 		}
+		return 0, "", err
 	}
 	// The broker reads the console from before the guest starts.
 	if serial, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
@@ -708,10 +800,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// A pending provisioning takes the console as the guest is attached,
 	// before any client input can reach it.
 	if m.vm.Provisioning.Complete {
-		attached = m.broker.Attach(serial, serialLog)
+		attached = m.broker.Attach(serial, consoleLog)
 	} else {
 		var session *console.Session
-		attached, session = m.broker.AttachHeld(serial, serialLog)
+		attached, session = m.broker.AttachHeld(serial, consoleLog)
 		provisioned = r.startProvisioning(m, session)
 	}
 	if ctx.Err() != nil {
@@ -756,6 +848,27 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case res := <-provisioned:
 			provisioned = nil
 			r.finishProvisioning(res, m)
+			// The provisioning goroutine is done with vm.
+			m.provisioned = m.vm.Provisioning.Complete
+			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked }) {
+				if err := r.setCarrier(m, call); err != nil {
+					if ctx.Err() != nil {
+						return stop()
+					}
+					var refused *qemu.Error
+					if !errors.As(err, &refused) {
+						// QMP is closing, as when the guest resets
+						// now, or stuck: closed, its end is handled
+						// below either way.
+						q.Close()
+						continue
+					}
+					// QEMU is stopped by the cleanup: the attempt is undone.
+					stopped = true
+					return 0, "", err
+				}
+				r.logf("the links have carrier")
+			}
 		case <-tpmDone:
 			tpmDone = nil
 			if reason == "" && !vm.Exited() {
@@ -795,6 +908,89 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
 		}
 	}
+}
+
+// watchedLog passes console output to a watcher and to the serial log. The
+// watcher sees all of it: a failed log write is reported once, and the log
+// is then left alone, but the writer never fails.
+type watchedLog struct {
+	watch  io.Writer
+	log    io.Writer
+	failed func(error)
+	broken bool
+}
+
+func (w *watchedLog) Write(p []byte) (int, error) {
+	_, _ = w.watch.Write(p)
+	if !w.broken {
+		n, err := w.log.Write(p)
+		if err == nil && n < len(p) {
+			err = io.ErrShortWrite
+		}
+		if err != nil {
+			w.broken = true
+			w.failed(fmt.Errorf("writing the serial log: %w", err))
+		}
+	}
+	return len(p), nil
+}
+
+// bootOutput watches a boot's console output for anything but kernel
+// messages and the kernel's restart notice: the guest userspace speaking.
+// The firmware prints nothing else before its login prompt, and nothing at
+// all when it restarts because it cannot unseal its disk keys.
+type bootOutput struct {
+	mu     sync.Mutex
+	line   []byte
+	spoken bool
+	// skipping: the rest of an overlong kernel message is ignored.
+	skipping bool
+}
+
+// kernelLine matches a kernel message, or the kernel's notice as it
+// restarts or halts.
+var kernelLine = regexp.MustCompile(`^(\[ *[0-9]+\.[0-9]+\]( |$)|reboot: |ACPI: PM: )`)
+
+func (o *bootOutput) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, b := range p {
+		if o.spoken {
+			break
+		}
+		if b != '\n' && b != '\r' {
+			switch {
+			case o.skipping:
+			case len(o.line) < 256:
+				o.line = append(o.line, b)
+			default:
+				// Judge an overlong line by its start.
+				o.endLine()
+				o.skipping = !o.spoken
+			}
+			continue
+		}
+		o.skipping = false
+		o.endLine()
+	}
+	return len(p), nil
+}
+
+// endLine classifies the line read so far. o.mu is held.
+func (o *bootOutput) endLine() {
+	line := strings.TrimSpace(string(o.line))
+	o.line = o.line[:0]
+	if line != "" && !kernelLine.MatchString(line) {
+		o.spoken = true
+	}
+}
+
+// spoke reports whether the guest printed anything but kernel messages.
+func (o *bootOutput) spoke() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.endLine()
+	return o.spoken
 }
 
 // provisioning is the outcome of a provisioning attempt.

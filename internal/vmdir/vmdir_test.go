@@ -172,14 +172,16 @@ func testVM(t *testing.T) *VM {
 	pem, pin := testCert(t)
 	return &VM{Schema: Schema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
 		Model: "OM2248-10G", Platform: "om2200",
-		Firmware: Firmware{Version: "25.11.9", BundleSHA256: sum, SignerSHA256: pin, SignerCertificate: pem},
-		Assets:   Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum}}
+		Firmware:  Firmware{Version: "25.11.9", BundleSHA256: sum, SignerSHA256: pin, SignerCertificate: pem},
+		Assets:    Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum},
+		Resources: &Resources{CPUs: 4, MemoryMiB: 8192}}
 }
 
 func TestVMRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
 	vm.Provisioning = Provisioning{RootPassword: "Opengear1"}
+	vm.Resources.MemoryMiB = 3072
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +189,7 @@ func TestVMRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets {
+	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
 	}
 	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
@@ -197,16 +199,19 @@ func TestVMRoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":     func(vm *VM) { vm.Schema = 2 },
-		"ID":         func(vm *VM) { vm.ID = "../x" },
-		"bundle pin": func(vm *VM) { vm.Firmware.BundleSHA256 = "x" },
-		"QEMU pin":   func(vm *VM) { vm.Assets.QEMUManifestSHA256 = "" },
-		"QEMU build": func(vm *VM) { vm.Assets.QEMU = "x" },
-		"model":      func(vm *VM) { vm.Model = "OM9999" },
-		"platform":   func(vm *VM) { vm.Platform = "cm8100" },
-		"BIOS pin":   func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
-		"signer pin": func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
-		"signer":     func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+		"schema":                  func(vm *VM) { vm.Schema = 3 },
+		"schema 1 with resources": func(vm *VM) { vm.Schema = LegacySchema },
+		"no resources":            func(vm *VM) { vm.Resources = nil },
+		"ID":                      func(vm *VM) { vm.ID = "../x" },
+		"bundle pin":              func(vm *VM) { vm.Firmware.BundleSHA256 = "x" },
+		"QEMU pin":                func(vm *VM) { vm.Assets.QEMUManifestSHA256 = "" },
+		"QEMU build":              func(vm *VM) { vm.Assets.QEMU = "x" },
+		"model":                   func(vm *VM) { vm.Model = "OM9999" },
+		"platform":                func(vm *VM) { vm.Platform = "cm8100" },
+		"BIOS pin":                func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
+		"signer pin":              func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
+		"signer":                  func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+		"resources":               func(vm *VM) { vm.Resources = &Resources{CPUs: 4} },
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)
@@ -346,5 +351,18 @@ func TestInspectUnreadableLostAndFound(t *testing.T) {
 	defer func() { _ = os.Chmod(lost, 0o700) }()
 	if got, unexpected, err := Inspect(dir); err != nil || got != Empty {
 		t.Fatalf("got %v %v %v", got, unexpected, err)
+	}
+}
+
+func TestLoadLegacySchema(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Schema, vm.Resources = LegacySchema, nil
+	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Resources != nil {
+		t.Fatalf("got %+v, %v", got, err)
 	}
 }

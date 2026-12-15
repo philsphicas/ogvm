@@ -9,9 +9,10 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 
 ## Status
 
-Work in progress. This version runs the **OM2248-10G** (x86, under KVM) with no network
-links: every network port exists but has no carrier, and the 48 serial ports are empty
-jacks. Network wiring, serial port cabling, CM8100 and the other models come later.
+Work in progress. This version runs the **OM2248-10G** (x86, under KVM). Natively, its
+network ports can be linked to host TAPs or to QEMU's user-mode NAT; in the container they
+have no links yet, and the 48 serial ports are empty jacks. Container network wiring,
+serial port cabling, CM8100 and the other models come later.
 
 ## Quick start (container)
 
@@ -58,8 +59,9 @@ with a suggestion when one is a likely typo.
 | `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM. Later runs check that it is the same bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
-| `OGVM_CPUS` | vCPUs; default the model's (4). |
-| `OGVM_MEMORY` | Memory in MiB; default the model's (8192). |
+| `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's (4). |
+| `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's (8192). |
+| `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Network ports](#network-ports). Ignored, with a warning, in the container. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock`; default `/consoles/NODE` if `/consoles` is mounted in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -67,11 +69,42 @@ with a suggestion when one is a likely typo.
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`
 and `OGVM_HOSTNAME` values are ignored, with a note; the guest owns its configuration.
 
+`OGVM_CPUS` and `OGVM_MEMORY` apply only when the VM is created; `vm.json` records the
+values. The firmware seals its disk keys to the TPM against measurements that include
+the CPU count and memory size, so the VM cannot boot with others: on later runs, leave
+them unset (or set them to the recorded values); a different value is an error. A VM
+directory from an earlier ogvm records its values on its next run: those set then, else
+those its last run launched it with; if neither is known, it asks for them. An earlier
+ogvm refuses a VM directory whose `vm.json` records them.
+
+## Network ports
+
+Every port of the model always exists in the VM, as on the hardware (OM2248-10G: `net1`
+and `net2`, 10G SFP+; `net3`, 1G copper). A port without a link has no carrier. Port
+numbers are checked against the model.
+
+Natively, `OGVM_NETn_LINK` links port `netn` to:
+
+| Value | |
+|---|---|
+| unset | Nothing: no carrier. |
+| `tap:NAME` | An existing TAP that belongs to the user running ogvm, such as one made with `sudo ip tuntap add NAME mode tap user $USER && sudo ip link set NAME up`. Add it to a bridge, or route it, as you like. |
+| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest, whose factory configuration runs DHCP on every port, gets an address in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
+| `nat:ssh=PORT,https=PORT` | NAT, also forwarding `127.0.0.1:PORT` on the host to the guest's SSH (22) or HTTPS (443); either may be left out. A host port can be forwarded only once. |
+
+```sh
+OGVM_NET1_LINK=nat:ssh=2222,https=8443 ogvm run og1
+ssh -p 2222 root@127.0.0.1
+```
+
+Linked ports get carrier only once first-boot provisioning is done, so the factory static
+address (192.168.0.1/24 on `net3`) never appears on a link while provisioning runs.
+
 ## The VM directory
 
 | Entry | |
 |---|---|
-| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
+| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
 | `logs/` | Each boot's serial console log and QEMU log. |
 | `consoles/console.sock` | The console, unless consoles live elsewhere. |
