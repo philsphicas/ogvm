@@ -55,19 +55,30 @@ jobs:
         id: build
         env:
           BASE: ghcr.io/philsphicas/ogvm:${{ inputs.ogvm }}
-          OGVM: ${{ inputs.ogvm }}
         run: |
           # The tag, ogvm-PLATFORM:FIRMWARE-ogvmVERSION, from the bundle's
           # manifest, read with the base image's unsquashfs.
           manifest=$(docker run --rm --network none --entrypoint unsquashfs \
             -v "$PWD/bundle/firmware.raucb:/firmware.raucb:ro" "$BASE" -cat /firmware.raucb manifest.raucm)
-          field() { printf '%s\n' "$manifest" | sed -n "s/^$1=//p" | head -n 1; }
+          # field KEY: the value of KEY in the manifest's [update] section, trimmed.
+          field() {
+            printf '%s\n' "$manifest" | awk -v key="$1" '
+              /^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+              section == "[update]" && index($0, "=") {
+                k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
+                gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+                if (k == key) { print v; exit }
+              }'
+          }
+          # ogvm's version, from the base image's binary.
+          ogvm=$(docker run --rm "$BASE" version | sed -n 's/^ogvm //p')
+          printf '%s\n' "$ogvm" | grep -Eqx '[0-9A-Za-z._-]+'
           case " $(field compatible) " in
           *" opengear-ogpuma "*) platform=om2200 ;;
           *" opengear-ogarmada "*) platform=cm8100 ;;
           *) echo "::error::not OM2200 or CM8100 firmware"; exit 1 ;;
           esac
-          tag=$REGISTRY/ogvm-$platform:$(field version)-ogvm$OGVM
+          tag=$REGISTRY/ogvm-$platform:$(field version)-ogvm$ogvm
           # The image: the base, and the bundle where ogvm looks for it.
           # ogvm verifies the bundle when it prepares a VM.
           printf '%s\n' "FROM $BASE" 'COPY --chmod=0444 firmware.raucb /usr/share/ogvm-firmware/firmware.raucb' >bundle/Dockerfile

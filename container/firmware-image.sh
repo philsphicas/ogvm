@@ -17,9 +17,20 @@ bundle=$(realpath "$1")
 base=${2:-ogvm:dev}
 [ -f "$bundle" ] || { echo "$bundle is not a file" >&2; exit 1; }
 
-manifest=$(docker run --rm --network none --entrypoint unsquashfs -v "$bundle:/firmware.raucb:ro" \
-	"$base" -cat /firmware.raucb manifest.raucm)
-field() { printf '%s\n' "$manifest" | sed -n "s/^$1=//p" | head -n 1; }
+# The bundle goes to the container on its input, so that this works with a
+# remote Docker daemon too.
+manifest=$(docker run -i --rm --network none --entrypoint sh "$base" \
+	-c 'cat >/tmp/firmware.raucb && unsquashfs -cat /tmp/firmware.raucb manifest.raucm' <"$bundle")
+# field KEY: the value of KEY in the manifest's [update] section, trimmed.
+field() {
+	printf '%s\n' "$manifest" | awk -v key="$1" '
+		/^[ \t]*\[/ { section = $0; gsub(/[ \t]/, "", section); next }
+		section == "[update]" && index($0, "=") {
+			k = substr($0, 1, index($0, "=") - 1); v = substr($0, index($0, "=") + 1)
+			gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+			if (k == key) { print v; exit }
+		}'
+}
 case " $(field compatible) " in
 *" opengear-ogpuma "*) platform=om2200 ;;
 *" opengear-ogarmada "*) platform=cm8100 ;;
