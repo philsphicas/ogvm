@@ -79,15 +79,20 @@ guest() {
 guest_has() { guest "$1" | grep -q -- "$2"; }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
 # carrier PORT: whether the guest sees carrier (DCD) on serial port PORT.
-carrier() {
-	guest 'line=$(readlink -f /dev/serial/by-opengear-id/'"$1"'); grep "^${line#/dev/ttyS}:" /proc/tty/driver/serial' | grep -q '|CD'
+# serial_status PORT prints the guest's status line for serial port PORT;
+# it fails if it cannot read it.
+serial_status() {
+	guest 'line=$(readlink -f /dev/serial/by-opengear-id/'"$1"'); grep "^${line#/dev/ttyS}:" /proc/tty/driver/serial'
 }
+carrier() { serial_status "$1" | grep -q '|CD'; }
+no_carrier() { status=$(serial_status "$1") && ! printf '%s\n' "$status" | grep -q '|CD'; }
 sent() { node peer1 grep -q "$1" /tmp/serial-in; }
-# console_shows TEXT: whether the console shows TEXT after a return. The
-# input stays open meanwhile: the console takes a closed one as a client
-# leaving.
+# console_shows TEXT: whether the console shows TEXT after a return, read
+# with socat in the peer image. The input stays open meanwhile: the
+# console takes a closed one as a client leaving.
 console_shows() {
-	(printf '\r' && sleep 5) | sudo socat -t 1 - "UNIX-CONNECT:$work/clab-$LAB/consoles/og1/console.sock" | grep -q "$1"
+	(printf '\r' && sleep 5) | docker run --rm -i -v "$work/clab-$LAB/consoles/og1:/console" "$PEER_IMAGE" \
+		socat -t 1 - UNIX-CONNECT:/console/console.sock | grep -q "$1"
 }
 
 docker build -q -t "$PEER_IMAGE" "$here/peer" >/dev/null
@@ -184,11 +189,7 @@ guest 'p=/dev/serial/by-opengear-id/port01; stty -F $p 9600 raw -echo; timeout 5
 guest 'printf "from-og1-port01\n" >/dev/serial/by-opengear-id/port01'
 wait_for 30 "peer1's console to receive from port01" sent from-og1-port01
 docker stop "clab-$LAB-xc" >/dev/null
-end=$(($(date +%s) + 60))
-while carrier port01; do
-	[ "$(date +%s)" -lt "$end" ] || fail "port01 kept its carrier without its cable"
-	sleep 3
-done
+wait_for 60 "port01's carrier to go" no_carrier port01
 docker start "clab-$LAB-xc" >/dev/null
 wait_for 60 "port01's carrier to return" carrier port01
 
