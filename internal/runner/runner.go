@@ -153,6 +153,11 @@ func Run(ctx context.Context, o Options) (err error) {
 				s.State, s.Error = vmdir.StateFailed, err.Error()
 			}
 		})
+		// That is the last word: a late serial port callback must not
+		// overwrite the next runner's status once the lock is released.
+		r.mu.Lock()
+		r.publishing = false
+		r.mu.Unlock()
 	}()
 	vm, err := r.open(ctx)
 	if err != nil {
@@ -308,6 +313,24 @@ func (r *runner) checkPaths(consoles string) error {
 	return nil
 }
 
+// checkConsoleDir refuses a console directory that is the runtime
+// directory, under any name: QEMU's own sockets for the serial ports there
+// have the ports' names.
+func checkConsoleDir(consoles, rundir string) error {
+	a, err := os.Stat(consoles)
+	if err != nil {
+		return err
+	}
+	b, err := os.Stat(rundir)
+	if err != nil {
+		return err
+	}
+	if os.SameFile(a, b) {
+		return fmt.Errorf("%s=%s is the VM's runtime directory; use another directory", config.EnvConsoles, consoles)
+	}
+	return nil
+}
+
 // machine is what a run of the VM needs.
 type machine struct {
 	vm        *vmdir.VM
@@ -385,6 +408,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 	} else if err := os.MkdirAll(consoles, 0o755); err != nil {
+		return err
+	}
+	if err := checkConsoleDir(consoles, m.rundir); err != nil {
 		return err
 	}
 	for _, name := range []string{vmdir.TPMDir, vmdir.LogsDir} {
@@ -734,7 +760,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if guestConsole, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
 		return 0, "", fmt.Errorf("connecting to the console: %w", err)
 	}
-	// Cabled serial ports have carrier from the start.
+	// Cabled serial ports connect before the guest starts; QEMU asserts
+	// their carrier as it accepts the connections.
 	if m.ports != nil {
 		m.ports.Attach(m.rundir)
 	}

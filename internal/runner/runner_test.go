@@ -103,6 +103,29 @@ func TestConsoleDir(t *testing.T) {
 	}
 }
 
+func TestCheckConsoleDir(t *testing.T) {
+	dir := t.TempDir()
+	rundir := filepath.Join(dir, "tmp")
+	consoles := filepath.Join(dir, "consoles")
+	alias := filepath.Join(dir, "alias")
+	for _, d := range []string{rundir, consoles} {
+		if err := os.Mkdir(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(rundir, alias); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkConsoleDir(consoles, rundir); err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range []string{rundir, alias} {
+		if err := checkConsoleDir(d, rundir); err == nil || !strings.Contains(err.Error(), "runtime directory") {
+			t.Fatalf("%s: %v", d, err)
+		}
+	}
+}
+
 func TestCheckPaths(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
 	r.store.Dir = "/usr/share/ogvm"
