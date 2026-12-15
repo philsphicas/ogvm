@@ -128,6 +128,20 @@ func TestParse(t *testing.T) {
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("parsing an archive without a trailer took %v", d)
 	}
+	// Streams that are not the kernel count against one budget.
+	var decoys bytes.Buffer
+	for range 9 {
+		w := gzip.NewWriter(&decoys)
+		if _, err := w.Write(make([]byte, 64<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Parse(append(decoys.Bytes(), zImage(t, initramfs)...)); err == nil || !strings.Contains(err.Error(), "too much") {
+		t.Errorf("decoy streams: %v", err)
+	}
 	// The gzip stream must be complete.
 	z := zImage(t, initramfs)
 	if _, err := Parse(z[:len(z)-len("trailing data")-4]); err == nil {

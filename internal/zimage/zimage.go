@@ -55,27 +55,38 @@ func Parse(zimage []byte) (Kernel, error) {
 // decompress returns the kernel image inside a zImage, which embeds it as
 // one gzip stream after the decompressor. The decompressor may hold bytes
 // that look like a gzip header: the image is the stream that holds the
-// kernel's banner.
+// kernel's banner. Each candidate counts against one budget, so false ones
+// cannot multiply the work, and what a complete stream spans is not
+// searched again.
 func decompress(zimage []byte) ([]byte, error) {
+	budget := int64(2 * maxImage)
 	for offset := 0; ; offset++ {
 		i := bytes.Index(zimage[offset:], gzipMagic)
 		if i < 0 {
 			return nil, errors.New("the firmware kernel holds no compressed kernel image")
 		}
 		offset += i
-		reader, err := gzip.NewReader(bytes.NewReader(zimage[offset:]))
+		// A bytes.Reader is an io.ByteReader, so gzip reads no further
+		// than the stream's end.
+		input := bytes.NewReader(zimage[offset:])
+		reader, err := gzip.NewReader(input)
 		if err != nil {
 			continue
 		}
 		// The decompressor's own data follows the stream, which must be
 		// complete: its checksum and size are checked at its end.
 		reader.Multistream(false)
-		image, err := io.ReadAll(io.LimitReader(reader, maxImage+1))
-		if len(image) > maxImage {
+		image, err := io.ReadAll(io.LimitReader(reader, min(maxImage, budget)+1))
+		budget -= int64(len(image))
+		switch {
+		case len(image) > maxImage:
 			return nil, errors.New("the firmware kernel's image is too large")
-		}
-		if err == nil && banner.Match(image) {
+		case budget < 0:
+			return nil, errors.New("the firmware kernel holds too much that looks compressed")
+		case err == nil && banner.Match(image):
 			return image, nil
+		case err == nil:
+			offset += len(zimage[offset:]) - input.Len() - 1
 		}
 	}
 }
