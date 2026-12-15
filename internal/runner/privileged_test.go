@@ -347,13 +347,3 @@ func TestSeparateThroughABindMount(t *testing.T) {
 		t.Errorf("%s counted as separate", other)
 	}
 }
-
-func TestExpectedPorts(t *testing.T) {
-	dir := t.TempDir()
-	if got := expectedPorts(dir, map[string]string{"OGVM_MODEL": "OM2248-10G"}); strings.Join(got, ",") != "net1,net2,net3" {
-		t.Fatal(got)
-	}
-	if got := expectedPorts(dir, map[string]string{"OGVM_MODEL": "OM9999"}); got != nil {
-		t.Fatal(got)
-	}
-}

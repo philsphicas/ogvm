@@ -17,7 +17,6 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/listener"
-	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -140,7 +139,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		netwire.Serve(ctx, links, RunnerUID, RunnerGID, groups, expectedPorts(dir, env), logf)
+		netwire.Serve(ctx, links, RunnerUID, RunnerGID, logf)
 	}()
 	defer func() { cancel(); <-served }()
 	done := make(chan error, 1)
@@ -397,22 +396,4 @@ func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) erro
 		return then(fd)
 	}
 	return nil
-}
-
-// expectedPorts returns the ports of the VM in dir: its model's, from
-// vm.json, else from OGVM_MODEL; nil if unknown.
-func expectedPorts(dir string, env map[string]string) []string {
-	name := env[config.EnvModel]
-	if vm, err := vmdir.Load(dir); err == nil {
-		name = vm.Model
-	}
-	m, err := model.Lookup(name)
-	if err != nil {
-		return nil
-	}
-	ports := make([]string, len(m.Ports))
-	for i, p := range m.Ports {
-		ports[i] = p.Name
-	}
-	return ports
 }

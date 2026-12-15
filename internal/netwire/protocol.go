@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -22,6 +21,11 @@ const EnvFD = "_OGVM_LINKS_FD"
 // request is the runner's one request: the VM's ports.
 type request struct {
 	Ports []string `json:"ports"`
+	// Hello: the ports are only those the runner expects, sent before its
+	// preparation; TUN says whether it, and so QEMU, can open
+	// /dev/net/tun. The request proper follows.
+	Hello bool `json:"hello,omitempty"`
+	TUN   bool `json:"tun,omitempty"`
 }
 
 // message is what the supervisor sends: first the TAPs (or why there are
@@ -60,54 +64,97 @@ func Pair() (*net.UnixConn, *os.File, error) {
 // to the container's interfaces as they come and go. Without the
 // privileges to create TAPs, it reports the interfaces only.
 //
-// expected are the ports the VM is expected to have, if known: until the
-// runner asks, which can take its preparation, they are kept quiet already,
-// if they can be wired.
-func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, groups []uint32, expected []string, logf func(string, ...any)) {
+// It holds the network namespace's lock throughout, taking it as soon as it
+// is free. After the runner's hello, while it prepares, the ports it
+// expects are kept quiet already, once the lock is held, if they can be
+// wired.
+func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(string, ...any)) {
 	defer func() { _ = conn.Close() }()
-	lock, lockErr := lockNamespace()
+	var lockMu sync.Mutex
+	var lock net.Listener
+	gotLock := make(chan struct{})
+	acquiring, stopAcquiring := context.WithCancel(ctx)
+	acquired := make(chan struct{})
+	go func() {
+		defer close(acquired)
+		for {
+			if l, err := lockNamespace(); err == nil {
+				lockMu.Lock()
+				lock = l
+				lockMu.Unlock()
+				close(gotLock)
+				return
+			}
+			select {
+			case <-acquiring.Done():
+				return
+			case <-time.After(250 * time.Millisecond):
+			}
+		}
+	}()
 	// Released after the TAPs are removed.
 	defer func() {
+		stopAcquiring()
+		<-acquired
+		lockMu.Lock()
+		defer lockMu.Unlock()
 		if lock != nil {
 			_ = lock.Close()
 		}
 	}()
-	quiet, stopQuiet := context.WithCancel(ctx)
-	quieted := make(chan struct{})
-	go func() {
-		defer close(quieted)
-		if lockErr == nil && CheckPorts(expected) == nil && !unprivileged() && tunUsable(uid, gid, groups) {
-			quiesce(quiet, expected)
-		}
-	}()
+	stopQuiet := func() {}
+	defer func() { stopQuiet() }()
 	buf := make([]byte, maxMessage)
-	n, err := conn.Read(buf)
-	stopQuiet()
-	<-quieted
-	if err != nil {
-		return
-	}
 	var req request
-	if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil {
-		logf("warning: the runner sent an invalid link request")
-		return
+	for {
+		n, err := conn.Read(buf)
+		if err != nil {
+			return
+		}
+		req = request{}
+		if err := json.Unmarshal(buf[:n], &req); err != nil || CheckPorts(req.Ports) != nil {
+			logf("warning: the runner sent an invalid link request")
+			return
+		}
+		if !req.Hello {
+			break
+		}
+		if req.TUN && !unprivileged() {
+			stopQuiet()
+			quiet, cancel := context.WithCancel(ctx)
+			done := make(chan struct{})
+			ports := req.Ports
+			go func() {
+				defer close(done)
+				select {
+				case <-gotLock:
+					quiesce(quiet, ports)
+				case <-quiet.Done():
+				}
+			}()
+			stopQuiet = func() { cancel(); <-done }
+		}
 	}
+	stopQuiet()
 	// The runner asks once it holds its VM directory's lock. Another
-	// supervisor that held the namespace's, as for a second start of the
+	// supervisor that holds the namespace's, as for a second start of the
 	// same directory that has since lost, may be about to go: wait a
 	// little for it.
-	for end := time.Now().Add(lockWait); lockErr != nil && time.Now().Before(end); {
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(100 * time.Millisecond):
-		}
-		lock, lockErr = lockNamespace()
+	select {
+	case <-gotLock:
+	case <-time.After(lockWait):
+	case <-ctx.Done():
+		return
 	}
+	stopAcquiring()
+	<-acquired
+	lockMu.Lock()
+	locked := lock != nil
+	lockMu.Unlock()
 	var reply message
 	var taps TAPs
-	if lockErr != nil {
-		reply = message{Unwired: lockErr.Error()}
+	if !locked {
+		reply = message{Unwired: "another ogvm run already wires this network namespace's links"}
 	} else if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
 		reply = message{Unwired: err.Error(), Unprivileged: unprivileged()}
 	} else {
@@ -165,28 +212,6 @@ func unprivileged() bool {
 // the namespace's lock.
 var lockWait = 5 * time.Second
 
-// tunUsable reports whether /dev/net/tun's mode lets uid, with group gid
-// and supplementary groups, open it for reading and writing, as QEMU does.
-func tunUsable(uid, gid int, groups []uint32) bool {
-	var st unix.Stat_t
-	if err := unix.Stat("/dev/net/tun", &st); err != nil {
-		return false
-	}
-	return modeAllows(st, uid, gid, groups)
-}
-
-// modeAllows applies st's mode as the kernel does: the owner's bits, else
-// a member group's, else everyone else's.
-func modeAllows(st unix.Stat_t, uid, gid int, groups []uint32) bool {
-	switch {
-	case int(st.Uid) == uid:
-		return st.Mode&0o600 == 0o600
-	case int(st.Gid) == gid || slices.Contains(groups, st.Gid):
-		return st.Mode&0o060 == 0o060
-	}
-	return st.Mode&0o006 == 0o006
-}
-
 // namespaceLock names the abstract socket that one supervisor in a network
 // namespace holds: abstract sockets belong to their network namespace, and
 // go when their holder does.
@@ -243,6 +268,18 @@ func Take() (*net.UnixConn, error) {
 		return nil, errors.New("the supervisor's connection is not a Unix socket")
 	}
 	return uc, nil
+}
+
+// Hello tells the supervisor on conn, from Take, which ports the runner
+// expects, before it prepares the VM, and whether it can open
+// /dev/net/tun; the supervisor can then keep them quiet meanwhile.
+func Hello(conn *net.UnixConn, ports []string, tun bool) error {
+	data, err := json.Marshal(request{Ports: ports, Hello: true, TUN: tun})
+	if err != nil {
+		return err
+	}
+	_, err = conn.Write(data)
+	return err
 }
 
 // Request asks the supervisor on conn, from Take, for ports' TAPs, and

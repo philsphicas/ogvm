@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
@@ -86,6 +87,34 @@ func (r *runner) wire(m *machine) error {
 		m.ports[i].linked = true
 	}
 	return nil
+}
+
+// hello tells the privileged supervisor, if any, the ports it expects the
+// VM to have, from vm.json or OGVM_MODEL, before preparing it, so that it
+// can keep them quiet meanwhile.
+func (r *runner) hello() {
+	if r.links == nil {
+		return
+	}
+	name := r.settings.Model
+	if vm, err := vmdir.Load(r.dir); err == nil {
+		name = vm.Model
+	}
+	m, err := model.Lookup(name)
+	if err != nil {
+		return
+	}
+	names := make([]string, len(m.Ports))
+	for i, p := range m.Ports {
+		names[i] = p.Name
+	}
+	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err == nil {
+		_ = tun.Close()
+	}
+	if err := netwire.Hello(r.links, names, err == nil); err != nil {
+		r.logf("warning: telling the supervisor the VM's ports: %v", err)
+	}
 }
 
 // privileges are what a container needs for its links to be wired.

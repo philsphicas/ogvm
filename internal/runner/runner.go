@@ -189,6 +189,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err := r.checkPaths(consoles); err != nil {
 		return err
 	}
+	r.hello()
 	// Refuse an unrelated directory before creating the lock in it; open
 	// checks again under the lock.
 	if state, unexpected, err := vmdir.Inspect(r.dir); err != nil && !errors.Is(err, os.ErrNotExist) {

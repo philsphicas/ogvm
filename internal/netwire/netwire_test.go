@@ -435,7 +435,7 @@ func TestProtocol(t *testing.T) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		Serve(context.Background(), ours, 1000, 1000, nil, nil, t.Logf)
+		Serve(context.Background(), ours, 1000, 1000, t.Logf)
 	}()
 	c, err := Request(conn.(*net.UnixConn), []string{"net1", "net2"})
 	if err != nil {
@@ -480,7 +480,7 @@ func TestServeRejectsInvalidRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		Serve(context.Background(), ours, 1000, 1000, nil, nil, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
+		Serve(context.Background(), ours, 1000, 1000, func(f string, a ...any) { logged = append(logged, fmt.Sprintf(f, a...)) })
 	}()
 	if _, err := conn.Write([]byte(`{"ports":["eth0"]}`)); err != nil {
 		t.Fatal(err)
@@ -587,29 +587,6 @@ func TestQuiesce(t *testing.T) {
 	}
 }
 
-func TestModeAllows(t *testing.T) {
-	kvm := []uint32{108}
-	for _, tc := range []struct {
-		uid, gid uint32
-		mode     uint32
-		want     bool
-	}{
-		{0, 0, 0o666, true},
-		{0, 0, 0o600, false},
-		{0, 108, 0o660, true}, // a supplementary group
-		{0, 109, 0o660, false},
-		{1000, 0, 0o600, true},
-		{1000, 108, 0o066, false}, // the owner's bits apply to the owner
-	} {
-		st := unix.Stat_t{Uid: tc.uid, Gid: tc.gid, Mode: unix.S_IFCHR | tc.mode}
-		if got := modeAllows(st, 1000, 1000, kvm); got != tc.want {
-			t.Errorf("%+v: %v", tc, got)
-		}
-	}
-}
-
-// TestLockTakenOnRequest has the namespace's lock held when the service
-// starts, and released before the runner asks: the service takes it then.
 func TestLockTakenOnRequest(t *testing.T) {
 	if os.Geteuid() == 0 && !inNetns(t) {
 		return
@@ -630,7 +607,7 @@ func TestLockTakenOnRequest(t *testing.T) {
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
-		Serve(context.Background(), ours, 1000, 1000, nil, nil, t.Logf)
+		Serve(context.Background(), ours, 1000, 1000, t.Logf)
 	}()
 	time.Sleep(200 * time.Millisecond)
 	_ = other.Close()
@@ -641,6 +618,58 @@ func TestLockTakenOnRequest(t *testing.T) {
 	// Without privileges, TAPs fail, but not for the lock.
 	if strings.Contains(c.Unwired, "another ogvm run") {
 		t.Fatal(c.Unwired)
+	}
+	c.Close()
+	<-served
+}
+
+// TestQuietOnceLocked has the runner say hello while another holds the
+// namespace's lock: the expected ports are quieted once the lock is free,
+// before the runner asks for TAPs.
+func TestQuietOnceLocked(t *testing.T) {
+	if !inNetns(t) {
+		return
+	}
+	addVeth(t, "net1", "peer1", 1500)
+	other, err := lockNamespace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ours, theirs, err := Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.FileConn(theirs)
+	theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		Serve(context.Background(), ours, 0, 0, t.Logf)
+	}()
+	if err := Hello(conn.(*net.UnixConn), []string{"net1"}, true); err != nil {
+		t.Fatal(err)
+	}
+	addrs := func() int {
+		list, _ := netlink.AddrList(mustLink(t, "net1"), netlink.FAMILY_V4)
+		return len(list)
+	}
+	time.Sleep(500 * time.Millisecond)
+	if addrs() != 1 {
+		t.Fatal("quieted without the lock")
+	}
+	_ = other.Close()
+	for end := time.Now().Add(5 * time.Second); addrs() != 0; {
+		if time.Now().After(end) {
+			t.Fatal("not quieted once the lock was free")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	c, err := Request(conn.(*net.UnixConn), []string{"net1"})
+	if err != nil || c.TAPs == nil {
+		t.Fatal(c, err)
 	}
 	c.Close()
 	<-served
