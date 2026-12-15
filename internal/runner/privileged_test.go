@@ -219,3 +219,41 @@ func TestOwnLock(t *testing.T) {
 		}
 	}
 }
+
+func TestOwnConsoleDirectory(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	stat := func(dir string) (uint32, os.FileMode) {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Sys().(*syscall.Stat_t).Uid, info.Mode().Perm()
+	}
+	// Someone else's is taken over at 0755.
+	dir := t.TempDir()
+	if err := os.Chown(dir, 1234, 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := own(dir, false, 0o755, nil); err != nil {
+		t.Fatal(err)
+	}
+	if uid, mode := stat(dir); uid != RunnerUID || mode != 0o755 {
+		t.Fatalf("owner %d, mode %v", uid, mode)
+	}
+	// The runner user's own is left as it is: it may be a private
+	// directory of theirs under another name.
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := own(dir, false, 0o755, nil); err != nil {
+		t.Fatal(err)
+	}
+	if uid, mode := stat(dir); uid != RunnerUID || mode != 0o700 {
+		t.Fatalf("owner %d, mode %v", uid, mode)
+	}
+}

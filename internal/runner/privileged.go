@@ -28,11 +28,11 @@ import (
 //     must already be theirs.
 //   - A console directory under a mounted /consoles (/consoles/NODE), or
 //     OGVM_CONSOLES outside the VM directory, is created with mode 0755 and
-//     given to them, as is the lock the socket listeners share there
-//     (.lock). Its sockets, console.sock and the serial ports'
-//     portNN.sock, have mode 0660: anyone in RunnerGID, or root, can
-//     connect. A console directory inside the VM directory is the
-//     runner's to create.
+//     given to them, unless it is already theirs, as is the lock the
+//     socket listeners share there (.lock). Its sockets, console.sock and
+//     the serial ports' portNN.sock, have mode 0660: anyone in RunnerGID,
+//     or root, can connect. A console directory inside the VM directory is
+//     the runner's to create.
 //   - Ownership and modes are changed through a directory opened without
 //     following symlinks, so a symlink planted by the runner user cannot
 //     redirect them.
@@ -259,9 +259,10 @@ func ownLock(dir string, dirFD int) error {
 }
 
 // own gives dir, which must not be a symlink, to the runner user and, with
-// a mode, sets its mode. With vmDir, an empty dir is given to them at mode
-// 0755, and any other must already be theirs: it is left as it is. Then,
-// if set, it calls then with the directory, open.
+// a mode, sets its mode; without vmDir, a dir that is already theirs is
+// left as it is. With vmDir, an empty dir is given to them at mode 0755,
+// and any other must already be theirs: it is left as it is. Then, if set,
+// it calls then with the directory, open.
 func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) error {
 	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ELOOP) || errors.Is(err, unix.ENOTDIR) {
@@ -299,7 +300,12 @@ func own(dir string, vmDir bool, mode os.FileMode, then func(fd int) error) erro
 		// Others may reach the console in DIR/consoles.
 		mode = 0o755
 	}
-	if stat.Uid != RunnerUID || stat.Gid != RunnerGID {
+	// A console directory that is already the runner user's is theirs to
+	// keep as they like; it may also be one of their private directories
+	// under another name.
+	if !vmDir && stat.Uid == RunnerUID {
+		mode = 0
+	} else if stat.Uid != RunnerUID || stat.Gid != RunnerGID {
 		if err := unix.Fchown(fd, RunnerUID, RunnerGID); err != nil {
 			return fmt.Errorf("%s: %w", dir, err)
 		}
