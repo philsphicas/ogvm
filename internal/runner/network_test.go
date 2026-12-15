@@ -333,3 +333,26 @@ func TestAddressingIgnoredWithOptOut(t *testing.T) {
 		}
 	}
 }
+
+func TestPendingAddressingNotes(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	recorded := []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}}
+	for _, tc := range []struct {
+		env  map[string]string
+		note bool
+	}{
+		{map[string]string{"OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1"}, false},
+		{map[string]string{"OGVM_NET3_ADDR": "10.0.9.2/30"}, true},
+		{map[string]string{"OGVM_NET1_ADDR": "bad"}, true},
+		{map[string]string{}, false},
+	} {
+		r, log := testRunner(t, tc.env)
+		mach := &machine{model: m, vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Addresses: recorded}}}
+		if err := r.planProvisioning(mach); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(log.String(), "already giving net3 10.0.1.2/30 via 10.0.1.1"); got != tc.note {
+			t.Errorf("%v: note %v: %s", tc.env, got, log.String())
+		}
+	}
+}

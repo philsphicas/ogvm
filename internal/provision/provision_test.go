@@ -57,6 +57,9 @@ type fakeGuest struct {
 	createFails bool
 	// listFails: ogcli get conns lists two connections, then exits 1.
 	listFails bool
+	// ignoredFields are fields that ogcli update and create leave as
+	// they are.
+	ignoredFields []string
 }
 
 // factoryConns are the factory's network connections on an OM2248-10G.
@@ -127,6 +130,9 @@ func (g *fakeGuest) ogcliConns(command string) (string, string, bool) {
 			if c["id"] == m[1] {
 				if !g.connsIgnored {
 					for k, v := range settings(m[2]) {
+						if slices.Contains(g.ignoredFields, k) {
+							continue
+						}
 						if v == "" {
 							delete(c, k)
 						} else {
@@ -899,4 +905,47 @@ func (g *listGuest) Write(data []byte) (int, error) {
 	m := commandLine.FindStringSubmatch(strings.TrimSuffix(string(data), "\r"))
 	g.pending = []byte(m[1] + "\r\n" + g.out + "\r\n" + m[2] + "_0_END\r\nroot@og1:~# ")
 	return len(data), nil
+}
+
+func TestAddressReadBack(t *testing.T) {
+	needPipeline(t)
+	net3 := Plan{RootPassword: "Opengear1", Hostname: "og1", FactoryStatic: "net3", Addresses: []Address{
+		{Port: "net3", Prefix: netip.MustParsePrefix("10.0.1.2/30"), Gateway: netip.MustParseAddr("10.0.1.1")}}}
+	for name, tc := range map[string]struct {
+		setup func(*fakeGuest)
+		want  string
+	}{
+		"netmask unchanged": {func(g *fakeGuest) { g.ignoredFields = []string{"ipv4_static_settings.netmask"} }, "does not report it"},
+		"gateway unchanged": {func(g *fakeGuest) { g.ignoredFields = []string{"ipv4_static_settings.gateway"} }, "does not report it"},
+		// A connection of the user's with the address leaves the
+		// factory's in place.
+		"factory address kept": {func(g *fakeGuest) {
+			g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net3", "mode": "static",
+				"ipv4_static_settings.address": "10.0.1.2", "ipv4_static_settings.netmask": "255.255.255.0"})
+		}, "still has the factory address 192.168.0.1/24"},
+	} {
+		g := newGuest("Opengear1", false)
+		tc.setup(g)
+		got, _, err := runGuest(t, g, net3, Progress{RootPassword: "Opengear1"})
+		if err == nil || !strings.Contains(err.Error(), tc.want) || got.AddressesDone || got.Complete {
+			t.Errorf("%s: %v, %+v", name, err, got)
+		}
+	}
+}
+
+func TestAddressClearsAGateway(t *testing.T) {
+	needPipeline(t)
+	g := newGuest("Opengear1", false)
+	g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net1", "mode": "static",
+		"ipv4_static_settings.address": "172.16.0.5", "ipv4_static_settings.netmask": "255.255.255.0",
+		"ipv4_static_settings.gateway": "172.16.0.1"})
+	plan := Plan{RootPassword: "Opengear1", Hostname: "og1", FactoryStatic: "net3",
+		Addresses: []Address{{Port: "net1", Prefix: netip.MustParsePrefix("172.16.0.5/24")}}}
+	got, _, err := runGuest(t, g, plan, Progress{RootPassword: "Opengear1"})
+	if err != nil || !got.Complete {
+		t.Fatal(err, got)
+	}
+	if net1 := g.static("net1"); len(net1) != 1 || net1[0]["ipv4_static_settings.gateway"] != "" {
+		t.Fatalf("net1 %v", net1)
+	}
 }

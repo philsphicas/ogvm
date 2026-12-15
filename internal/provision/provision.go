@@ -634,12 +634,24 @@ func (s *session) address(a Address, factoryStatic string) error {
 	if conns, err = s.connections(); err != nil {
 		return fmt.Errorf("reading it back: %w", err)
 	}
+	given := false
 	for _, c := range conns {
-		if c.physif == a.Port && c.mode == "static" && c.address == addr && c.netmask == mask && c.gateway == gateway {
-			return nil
+		if c.physif != a.Port || c.mode != "static" {
+			continue
+		}
+		if c.address == addr && c.netmask == mask && c.gateway == gateway {
+			given = true
+		} else if a.Port == factoryStatic && a.Prefix != FactoryAddress &&
+			c.address == FactoryAddress.Addr().String() && c.netmask == netmask(FactoryAddress.Bits()) {
+			// Another static connection there, as a user may have
+			// made, leaves the factory's in place.
+			return fmt.Errorf("%s still has the factory address %s, in connection %s", a.Port, FactoryAddress, c.id)
 		}
 	}
-	return errors.New("ogcli does not report it after setting it")
+	if !given {
+		return errors.New("ogcli does not report it after setting it")
+	}
+	return nil
 }
 
 // netmask returns the dotted netmask of a prefix length.

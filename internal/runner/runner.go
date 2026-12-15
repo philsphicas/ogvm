@@ -787,6 +787,10 @@ func (r *runner) planProvisioning(m *machine) error {
 	}
 	// Only the steps still to do need their settings.
 	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: m.model.FactoryStatic}
+	if !p.AddressesDone && p.Addresses != nil && r.settings.AddressingSet() &&
+		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
+		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning is already giving %s", addressesText(p.Addresses))
+	}
 	if !p.AddressesDone && p.Addresses == nil {
 		if err := r.settings.CheckAddressing(); err != nil {
 			return err
