@@ -11,6 +11,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // fakeQEMU listens on a port's socket in a runtime directory, like QEMU's
@@ -108,6 +110,27 @@ func write(t *testing.T, conn net.Conn, s string) {
 	}
 }
 
+// consumed waits until conn's peer has read everything written to it.
+func consumed(t *testing.T, conn net.Conn) {
+	t.Helper()
+	raw, err := conn.(*net.UnixConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 300 {
+		var queued int
+		var ioctlErr error
+		if err := raw.Control(func(fd uintptr) { queued, ioctlErr = unix.IoctlGetInt(int(fd), unix.SIOCOUTQ) }); err != nil || ioctlErr != nil {
+			t.Fatal(err, ioctlErr)
+		}
+		if queued == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("the input was not read")
+}
+
 // closed checks that conn's peer closes it without sending anything. A
 // peer that closes with input unread resets the connection.
 func closed(t *testing.T, conn net.Conn) {
@@ -178,7 +201,7 @@ func TestClientBeforeQEMU(t *testing.T) {
 	client := dial(t, dir, 1)
 	// Input while no QEMU runs is discarded.
 	write(t, client, "lost")
-	time.Sleep(50 * time.Millisecond)
+	consumed(t, client)
 	q := newQEMU(t, 1)
 	p.Attach(q.rundir)
 	guest := q.carrier(t)
