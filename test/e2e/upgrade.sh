@@ -1,0 +1,292 @@
+#!/bin/sh
+# End-to-end test of user-initiated firmware upgrades in containerlab, with
+# real firmware: an OM2248-10G created from an older bundle is upgraded, with
+# the firmware's own puginstall, to a newer one that a Linux node on net3
+# serves over HTTP. Nothing reaches the internet.
+#
+#   OGVM_FIRMWARE=/path/to/older.raucb OGVM_UPGRADE=/path/to/newer.raucb \
+#     test/e2e/upgrade.sh [SCENARIO...]
+#
+# Scenarios (default: all of them, each on a new VM):
+#   upgrade        upgrade, reboot into the new slot, reboot again, and stop
+#                  and start the container: it stays on the new slot
+#   stop-download  stop the container while the bundle downloads
+#   stop-install   stop the container while the bundle installs
+#   stop-reboot    stop the container early in the new slot's first boot
+#   stop-booting   stop the container late in the new slot's first boot,
+#                  while it migrates the configuration
+#   kill-install   kill the container (docker kill) while the bundle installs
+# After each stop, the container is started again with the same /data: the
+# VM must boot, on the slot the firmware chooses, with ogvm reporting it; the
+# upgrade is then repeated to completion.
+#
+# Without both bundles it skips. It needs Docker, containerlab, sudo (for
+# containerlab), /dev/kvm and the image IMAGE (default ogvm:dev, from make
+# image). The lab is LAB (default ogvm-e2e-up); it is destroyed at the end
+# unless KEEP=1.
+set -eu
+
+if [ -z "${OGVM_FIRMWARE:-}" ] || [ -z "${OGVM_UPGRADE:-}" ]; then
+	echo "SKIP: set OGVM_FIRMWARE (the older bundle) and OGVM_UPGRADE (the newer one)"
+	exit 0
+fi
+IMAGE=${IMAGE:-ogvm:dev}
+LAB=${LAB:-ogvm-e2e-up}
+MEMORY=${OGVM_MEMORY:-4096}
+here=$(cd "$(dirname "$0")" && pwd)
+PEER_IMAGE=ogvm-e2e-peer:$(sha256sum <"$here/peer/Dockerfile" | cut -c1-12)
+from=$(realpath "$OGVM_FIRMWARE")
+to=$(realpath "$OGVM_UPGRADE")
+og1=clab-$LAB-og1
+url=http://10.0.1.1/upgrade.raucb
+
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+fail() {
+	log "FAIL: $*"
+	docker logs "$og1" 2>&1 | tail -20 >&2 || true
+	exit 1
+}
+# destroy: destroy the lab, if deployed, and make sure its containers are gone.
+destroy() {
+	[ -f "$work/lab.clab.yml" ] || return 0
+	sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null 2>&1 || return 1
+	! docker ps -aq --filter "label=containerlab=$LAB" | grep -q .
+}
+cleanup() {
+	if [ "${KEEP:-}" = 1 ]; then
+		log "keeping the lab: sudo containerlab destroy -t $work/lab.clab.yml --cleanup"
+		return
+	fi
+	if ! destroy; then
+		log "FAIL: could not destroy the lab: sudo containerlab destroy -t $work/lab.clab.yml --cleanup"
+		exit 1
+	fi
+	sudo rm -rf "$work"
+}
+# Never touch a lab this run did not create.
+if docker ps -aq --filter "label=containerlab=$LAB" | grep -q .; then
+	log "a lab named $LAB exists already: destroy it, or set LAB to another name"
+	exit 1
+fi
+work=$(mktemp -d)
+trap cleanup EXIT
+# A signal ends the run through the same cleanup.
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+# wait_for SECONDS DESCRIPTION COMMAND...: retry COMMAND until it succeeds.
+wait_for() {
+	limit=$1 what=$2
+	shift 2
+	log "waiting for $what"
+	end=$(($(date +%s) + limit))
+	until "$@" >/dev/null 2>&1; do
+		[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for $what"
+		sleep 3
+	done
+}
+node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
+# boots: how many boots og1's container has logged, across its restarts.
+boots() { docker logs "$og1" 2>&1 | grep -c '^ogvm: booting ' || true; }
+booted_more() { [ "$(boots)" -gt "$1" ]; }
+logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
+# guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
+# after two minutes, so that a guest that stalls cannot hold up wait_for.
+guest() {
+	timeout 120 docker exec "clab-$LAB-web" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
+		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 root@10.0.1.2 "$@"
+}
+version_of() {
+	docker run --rm --entrypoint unsquashfs -v "$1:/bundle.raucb:ro" "$IMAGE" -cat /bundle.raucb manifest.raucm |
+		sed -n 's/^version=//p'
+}
+
+# check SLOT VERSION: the guest runs VERSION from SLOT, and ogvm says so.
+check() {
+	running=$(guest cat /etc/sw_version) || fail "no SSH to og1"
+	[ "$running" = "$2" ] || fail "og1 runs firmware $running, not $2"
+	guest rauc status 2>/dev/null | grep -q "^Booted from: .*($1)" || fail "og1 did not boot from $1"
+	node og1 ogvm show >"$work/show"
+	grep -q "^Boot  *$1, firmware $2 " "$work/show" || fail "ogvm show does not report $1, firmware $2"
+	grep -E '^(Boot|Other slot) ' "$work/show" >&2
+	log "og1 runs firmware $2 from $1"
+}
+# up: wait for the guest to answer SSH on net3, after a boot.
+up() { wait_for 600 "og1 to answer SSH" guest true; }
+reboot_guest() {
+	n=$(boots)
+	guest 'reboot' >/dev/null 2>&1 || true
+	wait_for 300 "og1 to boot again" booted_more "$n"
+	up
+}
+# restart stop|kill: stop (or kill) og1's container, start it again with the
+# same /data, and link it to web again (its end of the link went with the
+# container's network namespace).
+restart() {
+	n=$(boots)
+	lines=$(docker logs "$og1" 2>&1 | wc -l)
+	docker "$1" "$og1" >/dev/null
+	docker wait "$og1" >/dev/null
+	log "$1 og1: $(node_status)"
+	if [ "$1" = stop ]; then
+		# A clean stop: ogvm exits 0, without killing QEMU.
+		[ "$(docker inspect -f '{{.State.ExitCode}}' "$og1")" = 0 ] || fail "og1 did not stop cleanly"
+		if docker logs "$og1" 2>&1 | tail -n +"$((lines + 1))" | grep -q '^ogvm: killing '; then
+			fail "ogvm killed QEMU"
+		fi
+	fi
+	docker start "$og1" >/dev/null
+	sudo containerlab tools veth create -a "$og1:net3" -b "clab-$LAB-web:eth1" >/dev/null 2>&1
+	node web sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'
+	wait_for 300 "og1 to boot again" booted_more "$n"
+	# What ogvm said about the boots since the stop.
+	docker logs "$og1" 2>&1 | tail -n +"$((lines + 1))" | grep -E '^ogvm: (booting|undid|the guest rebooted|the previous run)' >&2 || true
+	up
+}
+node_status() { docker inspect -f '{{.State.Status}}, exit code {{.State.ExitCode}}' "$og1"; }
+# install: start puginstall in the guest, its output in /tmp/upgrade.log.
+install() {
+	guest "nohup puginstall $url >/tmp/upgrade.log 2>&1 </dev/null &"
+}
+installed() { upgrade_log_has 'Rauc bundle written'; }
+# upgrade_log_has TEXT: puginstall's output has TEXT, which has no quotes.
+upgrade_log_has() { guest "grep -q '$1' /tmp/upgrade.log"; }
+# downloaded: the size of the bundle puginstall is downloading.
+downloaded() { guest 'ls /tmp/bundle.* 2>/dev/null | head -1 | xargs -r stat -c %s'; }
+downloading() { downloaded | grep -q '^[1-9]'; }
+
+deploy() {
+	destroy || fail "could not destroy the previous scenario's lab"
+	cat >"$work/lab.clab.yml" <<YAML
+name: $LAB
+topology:
+  nodes:
+    og1:
+      kind: linux
+      image: $IMAGE
+      restart-policy: "no"
+      devices: [/dev/kvm, /dev/net/tun]
+      cap-add: [NET_ADMIN]
+      binds:
+        - $from:/firmware.raucb:ro
+        - __clabNodeDir__/data:/data
+      env:
+        OGVM_MODEL: OM2248-10G
+        OGVM_FIRMWARE: /firmware.raucb
+        OGVM_MEMORY: "$MEMORY"
+        OGVM_NET3_ADDR: 10.0.1.2/30
+        OGVM_NET3_GATEWAY: 10.0.1.1
+    web:
+      kind: linux
+      image: $PEER_IMAGE
+      binds:
+        - $to:/srv/upgrade.raucb:ro
+      exec:
+        - ip addr add 10.0.1.1/30 dev eth1
+        - busybox httpd -p 80 -h /srv
+  links:
+    - endpoints: ["og1:net3", "web:eth1"]
+YAML
+	mkdir -p "$work/clab-$LAB/og1/data"
+	log "deploying $LAB in $work"
+	(cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
+	wait_for 1200 "first-boot provisioning" logged "provisioning complete"
+	up
+	check platypus_0 "$v_from"
+}
+
+# finish: complete an upgrade after an interruption left og1 on the old slot.
+finish() {
+	log "upgrading again"
+	install
+	wait_for 600 "the install" installed
+	reboot_guest
+	check platypus_1 "$v_to"
+}
+
+scenario_upgrade() {
+	install
+	wait_for 600 "the install" installed
+	reboot_guest
+	check platypus_1 "$v_to"
+	log "rebooting again"
+	reboot_guest
+	check platypus_1 "$v_to"
+	log "stopping and starting the container"
+	restart stop
+	check platypus_1 "$v_to"
+}
+
+scenario_stop_download() {
+	# Slow the download, so it can be caught.
+	node web tc qdisc add dev eth1 root tbf rate 40mbit burst 64kb latency 400ms
+	install
+	wait_for 120 "the download to start" downloading
+	sleep 5
+	size=$(downloaded)
+	full=$(node web stat -c %s /srv/upgrade.raucb)
+	if [ "${size:-0}" -le 0 ] || [ "$size" -ge "$full" ]; then fail "the download is not under way ($size of $full bytes)"; fi
+	restart stop
+	check platypus_0 "$v_from"
+	finish
+}
+
+# interrupt_install stop|kill
+interrupt_install() {
+	install
+	wait_for 600 "the install to write the root file system" upgrade_log_has 'Copying image to rootfs'
+	if upgrade_log_has 'Copying image to rootfs.* done'; then fail "the root file system was written before the $1"; fi
+	restart "$1"
+	# The firmware chooses: an incomplete install leaves the old slot, and
+	# the slot it installed into marked bad.
+	check platypus_0 "$v_from"
+	grep -q "^Other slot  *platypus_1, firmware unknown; .* is marked bad" "$work/show" ||
+		fail "ogvm show does not report platypus_1 marked bad"
+	finish
+}
+
+# stop_in_first_boot SECONDS: stop og1 SECONDS into the new slot's first boot.
+stop_in_first_boot() {
+	install
+	wait_for 600 "the install" installed
+	n=$(boots)
+	guest 'reboot' >/dev/null 2>&1 || true
+	wait_for 300 "og1 to boot the new slot" booted_more "$n"
+	logged "booting platypus_1" || fail "og1 did not boot the new slot"
+	sleep "$1"
+	restart stop
+	# As after a power cut on hardware, the trial failed: the firmware falls
+	# back to the old slot.
+	logged "the previous run stopped during platypus_1's first boot" || fail "ogvm did not report the failed trial"
+	check platypus_0 "$v_from"
+	grep -q "^Boot .*falling back: platypus_1 (firmware $v_to), first in the boot order, did not finish its last boot" "$work/show" ||
+		fail "ogvm show does not report the fall back"
+	finish
+}
+scenario_stop_install() { interrupt_install stop; }
+scenario_kill_install() { interrupt_install kill; }
+scenario_stop_reboot() { stop_in_first_boot 5; }
+scenario_stop_booting() { stop_in_first_boot 40; }
+
+docker build -q -t "$PEER_IMAGE" "$here/peer" >/dev/null
+v_from=$(version_of "$from")
+v_to=$(version_of "$to")
+if [ -z "$v_from" ] || [ -z "$v_to" ]; then fail "cannot read the bundles' versions"; fi
+[ "$v_from" != "$v_to" ] || fail "the bundles are both firmware $v_from"
+log "upgrading from $v_from to $v_to"
+[ $# -gt 0 ] || set -- upgrade stop-download stop-install stop-reboot stop-booting kill-install
+for scenario; do
+	case $scenario in
+	upgrade | stop-download | stop-install | stop-reboot | stop-booting | kill-install) ;;
+	*) fail "unknown scenario $scenario" ;;
+	esac
+done
+for scenario; do
+	log "scenario $scenario"
+	deploy
+	"scenario_$(echo "$scenario" | tr - _)"
+	log "scenario $scenario: PASS"
+done
+log "PASS"
