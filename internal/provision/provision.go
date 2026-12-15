@@ -590,8 +590,9 @@ func (s *session) connections() ([]connection, error) {
 	return conns, nil
 }
 
-// connID is what a connection's id can be: it goes into a command line.
-var connID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+// connID is what a connection's id can be: it goes into a command line,
+// and vm.json records it.
+var connID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // address gives a port a static address, and reads it back.
 func (s *session) address(a *Address, factoryStatic string) error {
