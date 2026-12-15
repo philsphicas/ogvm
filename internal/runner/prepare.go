@@ -109,6 +109,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := config.CheckStartupConfig(startup, m.Name, manifest.Version); err != nil {
 		return nil, err
 	}
+	r.prepared = startup
 	if m.Platform == model.CM8100 {
 		// The firmware's kernel needs its ogvm kernel, checked before the
 		// disk is built.

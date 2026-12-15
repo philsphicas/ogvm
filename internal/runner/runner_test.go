@@ -340,12 +340,33 @@ func TestStartupConfigIsCheckedBeforeBoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	machineFor := func(p vmdir.Provisioning) *machine {
-		return &machine{model: om, vm: &vmdir.VM{Firmware: vmdir.Firmware{Version: "25.11.9"}, Provisioning: p}}
+		return &machine{model: om, vm: &vmdir.VM{Schema: vmdir.Schema, Firmware: vmdir.Firmware{Version: "25.11.9"}, Provisioning: p}}
 	}
 	r, _ := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
 	m := machineFor(vmdir.Provisioning{})
 	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != startup {
 		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	// The startup config prepare checked is the one applied, even if the
+	// file has changed since.
+	r.prepared = []byte(startup + "# checked\n")
+	m = machineFor(vmdir.Provisioning{})
+	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != string(r.prepared) {
+		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
+	}
+	r.prepared = nil
+	// A vm.json of an earlier schema is saved in this one first.
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Platform = vmdir.AddressesSchema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+	vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
+	if err := r.planProvisioning(&machine{model: om, vm: vm}); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := vmdir.Load(r.dir); err != nil || saved.Schema != vmdir.Schema {
+		t.Fatalf("saved %+v, %v", saved, err)
 	}
 	// One for another model, or missing, stops the run before the guest
 	// boots.

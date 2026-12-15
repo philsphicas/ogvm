@@ -69,6 +69,9 @@ type runner struct {
 	// links is the connection to the privileged supervisor, in a
 	// container, until the ports are wired.
 	links *net.UnixConn
+	// prepared is the startup config that prepare checked against the
+	// bundle, if it prepared the VM: the one first boot applies.
+	prepared []byte
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -862,6 +865,13 @@ func (r *runner) planProvisioning(m *machine) error {
 	if err != nil {
 		return err
 	}
+	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
+		// Saved in this ogvm's schema, so that an ogvm without startup
+		// configs does not take over its first boot.
+		if err := m.vm.Save(r.dir); err != nil {
+			return err
+		}
+	}
 	m.plan = plan
 	return nil
 }
@@ -911,7 +921,10 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 		plan.Hostname = hostname
 	}
 	if !p.StartupConfigApplied && !p.StartupConfigPartial {
-		startup, err := r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+		startup, err := r.prepared, error(nil)
+		if startup == nil {
+			startup, err = r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+		}
 		if err != nil {
 			return provision.Plan{}, err
 		}
@@ -1578,7 +1591,8 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		m.held = res.session
 		return
 	case errors.As(res.err, &refused):
-		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s and start ogvm again (restart the container): provisioning applies it then",
+		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
+			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
 			res.err, config.EnvStartupConfig)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
 	default:

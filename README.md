@@ -365,8 +365,10 @@ stays logged in throughout and confirms the logout as usual.
 
 **Errors.** If `ogcli import` refuses the config, the firmware rolls it back; ogvm logs
 what `ogcli` said, logs out and leaves provisioning pending, and the console is released.
-Fix the file and start the container again (`ogvm run` reads it as it starts): its first
-boot applies it. `ogcli import` failing in any other way counts as an interrupted import.
+Fix it, then start ogvm again, which reads it as it starts: restart the container if
+`OGVM_STARTUP_CONFIG` names a file; if the config is the variable's value, recreate the
+container with the same `/data` (`containerlab deploy` does, for a changed `env`). The first
+boot then applies it. `ogcli import` failing in any other way counts as an interrupted import.
 
 **Interruptions.** The firmware commits an import in several steps, and its services
 take some of them up only later, so a container stopped during an import can leave part
