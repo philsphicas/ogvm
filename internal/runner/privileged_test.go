@@ -270,6 +270,8 @@ func TestInsideSource(t *testing.T) {
 35 22 8:3 /private /consoles/og4 rw - tmpfs tmpfs rw
 36 22 8:1 /home/me/og5 /consoles/hidden/og5 rw - ext4 /dev/sda1 rw
 37 22 8:1 /var/lib/docker/volumes/x/_data/a /consoles/hidden rw - ext4 /dev/sda1 rw
+41 40 8:1 /var/lib/docker/volumes/x/_data/a/b /consoles/moved/og6 rw - ext4 /dev/sda1 rw
+40 22 8:4 /src /consoles/moved rw - ext4 /dev/sdd1 rw
 `))
 	for path, want := range map[string]bool{
 		// A bind mount of a directory in the VM directory, at any depth.
@@ -287,6 +289,9 @@ func TestInsideSource(t *testing.T) {
 		// The VM directory's a/og5, visible where an older mount was
 		// hidden by a later one over its parent.
 		"/consoles/hidden/og5": true,
+		// Listed before its parent, as after a move.
+		"/consoles/moved/og6": true,
+		"/consoles/moved":     false,
 	} {
 		if got := insideSource(list, "/data", path); got != want {
 			t.Errorf("%s: %v, want %v", path, got, want)

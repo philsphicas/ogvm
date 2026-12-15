@@ -194,7 +194,7 @@ func separate(dir, consoles string) bool {
 		return false
 	}
 	// Without mountinfo, where it lies cannot be told: not separate.
-	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
+	mountinfo, err := readMountinfo()
 	return err == nil && !insideSource(mounts(mountinfo), resolve(dir), resolve(consoles))
 }
 
@@ -208,7 +208,7 @@ func insideSource(list []mount, dir, path string) bool {
 	}
 	roots := []string{dir}
 	for _, m := range list {
-		if inside(dir, m.point) {
+		if visible, ok := lookup(list, m.point); ok && visible == m && inside(dir, m.point) {
 			roots = append(roots, m.point)
 		}
 	}
@@ -221,17 +221,18 @@ func insideSource(list []mount, dir, path string) bool {
 }
 
 // source returns the device of the file system that path, absolute with
-// symlinks resolved, is in, and its path there.
+// symlinks resolved, is in, and its path there; no device if mountinfo
+// does not tell.
 func source(list []mount, path string) (device, src string) {
-	best := ""
-	for _, m := range list {
-		// The longest mount point that path is in.
-		if inside(m.point, path) && len(m.point) >= len(best) {
-			rel, _ := filepath.Rel(m.point, path)
-			best, device, src = m.point, m.device, filepath.Join(m.root, rel)
-		}
+	m, ok := lookup(list, path)
+	if !ok {
+		return "", ""
 	}
-	return device, src
+	rel, err := filepath.Rel(m.point, path)
+	if err != nil {
+		return "", ""
+	}
+	return m.device, filepath.Join(m.root, rel)
 }
 
 // vmDirectory reports whether path, or any of its ancestors, is the VM
