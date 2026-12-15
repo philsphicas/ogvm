@@ -84,7 +84,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	snapshot := filepath.Join(work, "bundle.raucb")
 	sum, err := fsutil.CopyRegular(firmware, snapshot, bundle.MaxBytes, 0o400)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", config.EnvFirmware, err)
+		return nil, fmt.Errorf("%s: %w", firmwareSource(firmware), err)
 	}
 	cert, err := bundle.Verify(snapshot, time.Now())
 	if err != nil {
@@ -271,7 +271,7 @@ func (r *runner) firmware() (string, error) {
 	}
 	baked, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%s: %w", firmwareSource(bakedFirmware), err)
 	}
 	other, _, err := fsutil.HashRegular(set, bundle.MaxBytes)
 	if err != nil {
@@ -282,4 +282,12 @@ func (r *runner) firmware() (string, error) {
 	}
 	// The image's own, which cannot change, is the one used.
 	return bakedFirmware, nil
+}
+
+// firmwareSource names where the bundle at path came from, for errors.
+func firmwareSource(path string) string {
+	if path == bakedFirmware {
+		return "the image's firmware bundle"
+	}
+	return config.EnvFirmware
 }

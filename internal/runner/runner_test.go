@@ -718,4 +718,9 @@ func TestFirmware(t *testing.T) {
 	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "another bundle") {
 		t.Fatalf("another bundle: %v", err)
 	}
+	// An unreadable bundle in the image is named as the image's.
+	bakedFirmware = dir
+	if _, err := r.firmware(); err == nil || !strings.HasPrefix(err.Error(), "the image's firmware bundle: ") {
+		t.Fatalf("unreadable image bundle: %v", err)
+	}
 }
