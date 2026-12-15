@@ -6,10 +6,9 @@
 //     the path no longer names the socket it created.
 //   - At start it removes a stale socket that nothing listens on (the
 //     connection is refused), never one that a live listener owns.
-//   - Nobody can connect before the socket has its mode.
-//   - ogvm's listeners hold a lock while they replace, publish or remove a
+//   - ogvm's listeners hold a lock while they replace, create or remove a
 //     socket, so two of them cannot both claim a path: a flock on LockFile
-//     in the socket's directory, a file that only its owner can open.
+//     in the socket's directory.
 //
 // Admission, such as one client at a time, is the caller's job.
 package listener
@@ -17,7 +16,6 @@ package listener
 import (
 	"errors"
 	"fmt"
-	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -55,25 +53,11 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 	if len(path) > MaxPath {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
-	dir := filepath.Dir(path)
-	// Work in a private directory beside path, reached through its
-	// descriptor, so that the paths used there are short however long
-	// path is.
-	private, fd, err := privateDir(dir)
+	lockPath := filepath.Join(filepath.Dir(path), LockFile)
+	// Read-only: a flock needs no more, whatever mode the umask gave it.
+	lock, err := unix.Open(lockPath, unix.O_RDONLY|unix.O_CREAT|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return nil, err
-	}
-	defer func() {
-		// Through the descriptor: dir need not be readable.
-		for _, name := range []string{"s", "l"} {
-			_ = unix.Unlinkat(fd, name, 0)
-		}
-		_ = unix.Close(fd)
-		_ = os.Remove(private)
-	}()
-	lock, err := openLock(dir, fd)
-	if err != nil {
-		return nil, err
+		return nil, &os.PathError{Op: "open", Path: lockPath, Err: err}
 	}
 	defer func() {
 		if err != nil {
@@ -81,7 +65,7 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 		}
 	}()
 	if err := unix.Flock(lock, unix.LOCK_EX); err != nil {
-		return nil, &os.PathError{Op: "flock", Path: filepath.Join(dir, LockFile), Err: err}
+		return nil, &os.PathError{Op: "flock", Path: lockPath, Err: err}
 	}
 	defer func() { _ = unix.Flock(lock, unix.LOCK_UN) }()
 	if info, err := os.Lstat(path); err == nil {
@@ -100,120 +84,26 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 			return nil, err
 		}
 	}
-	// Bind in the private directory, set the mode, then link the socket
-	// into place: nobody can connect before the mode applies, and the link
-	// fails if anything else has claimed path meanwhile.
-	staged := fmt.Sprintf("/proc/self/fd/%d/s", fd)
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
 	if err != nil {
 		return nil, err
 	}
+	// Close removes the socket itself, under the lock.
 	l.SetUnlinkOnClose(false)
-	if err := os.Chmod(staged, mode); err != nil {
-		l.Close()
-		return nil, err
+	info, err := os.Lstat(path)
+	if err == nil {
+		err = os.Chmod(path, mode)
 	}
-	// The socket's identity is that of the inode bound here.
-	info, err := os.Lstat(staged)
 	if err != nil {
 		l.Close()
-		return nil, err
-	}
-	if err := os.Link(staged, path); err != nil {
-		l.Close()
+		_ = os.Remove(path)
 		return nil, err
 	}
 	return &Listener{UnixListener: l, path: path, info: info, lock: lock}, nil
 }
 
-// openLock opens LockFile in dir, creating it if need be, through the
-// private directory open at private. Only its owner, this user, may be
-// able to open it: anyone else who could would be able to hold the lock.
-func openLock(dir string, private int) (int, error) {
-	path := filepath.Join(dir, LockFile)
-	// A new lock is made in the private directory and published only once
-	// its mode is 0600, whatever the umask.
-	fd, err := unix.Openat(private, "l", unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
-	if err != nil {
-		return -1, &os.PathError{Op: "create", Path: path, Err: err}
-	}
-	if err := unix.Fchmod(fd, 0o600); err != nil {
-		_ = unix.Close(fd)
-		return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
-	}
-	// Moved, not linked, so that it never has a second link, on file
-	// systems that can.
-	err = unix.Renameat2(private, "l", unix.AT_FDCWD, path, unix.RENAME_NOREPLACE)
-	if errors.Is(err, unix.EINVAL) {
-		if err = unix.Linkat(private, "l", unix.AT_FDCWD, path, 0); err == nil {
-			_ = unix.Unlinkat(private, "l", 0)
-		}
-	}
-	if err == nil {
-		return fd, nil
-	}
-	_ = unix.Close(fd)
-	if !errors.Is(err, unix.EEXIST) {
-		return -1, &os.PathError{Op: "rename", Path: path, Err: err}
-	}
-	uid := os.Geteuid()
-	fd, err = unix.Open(path, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return -1, fmt.Errorf("%s: %w; it must be a file of UID %d's with mode 0600", path, err, uid)
-	}
-	var st unix.Stat_t
-	if err := unix.Fstat(fd, &st); err != nil {
-		_ = unix.Close(fd)
-		return -1, &os.PathError{Op: "stat", Path: path, Err: err}
-	}
-	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != uid || st.Mode&0o077 != 0 {
-		_ = unix.Close(fd)
-		return -1, fmt.Errorf("%s must be a file of UID %d's with mode 0600", path, uid)
-	}
-	return fd, nil
-}
-
-// privateDir creates a new directory, only for this user, in dir, with a
-// short name, and returns it with a descriptor for it (O_PATH), which it is
-// to be used through.
-func privateDir(dir string) (string, int, error) {
-	for range 100 {
-		path := filepath.Join(dir, fmt.Sprintf(".c%04x", rand.IntN(1<<16)))
-		err := os.Mkdir(path, 0o700)
-		if errors.Is(err, os.ErrExist) {
-			continue
-		} else if err != nil {
-			return "", -1, err
-		}
-		fd, err := unix.Open(path, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			_ = os.Remove(path)
-			return "", -1, &os.PathError{Op: "open", Path: path, Err: err}
-		}
-		// 0700 whatever the umask, keeping a setgid bit inherited from
-		// dir, so the socket gets dir's group as it would there. Through
-		// the descriptor, so a swapped path cannot redirect it.
-		pinned := fmt.Sprintf("/proc/self/fd/%d", fd)
-		info, err := os.Stat(pinned)
-		if err == nil {
-			err = os.Chmod(pinned, 0o700|info.Mode()&os.ModeSetgid)
-		}
-		if err != nil {
-			_ = unix.Close(fd)
-			_ = os.Remove(path)
-			return "", -1, err
-		}
-		return path, fd, nil
-	}
-	return "", -1, fmt.Errorf("cannot create a private directory in %s", dir)
-}
-
 // Path is the socket's path.
 func (l *Listener) Path() string { return l.path }
-
-// Addr is the socket's address: its path, not the staging path it was bound
-// at.
-func (l *Listener) Addr() net.Addr { return &net.UnixAddr{Name: l.path, Net: "unix"} }
 
 // Close stops listening and removes the socket, if the path still names the
 // socket Listen created.

@@ -188,9 +188,6 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
-	if warning := r.unusedConsoles(servePorts); warning != "" {
-		r.logf("warning: %s", warning)
-	}
 	if err := r.checkPaths(consoles); err != nil {
 		return err
 	}
@@ -451,8 +448,8 @@ func orNone(text string) string {
 }
 
 // consoleDir is where the console socket goes, as an absolute path:
-// OGVM_CONSOLES, else /consoles/NODE when /consoles (or /consoles/NODE) is
-// mounted in a container, else DIR/consoles. ports reports whether the
+// OGVM_CONSOLES, else /consoles/NODE when a container has /consoles (a
+// mount), else DIR/consoles. ports reports whether the
 // serial ports listen there too: everywhere but a container's
 // DIR/consoles, which nothing outside the container reaches; there they
 // are empty jacks.
@@ -462,9 +459,10 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 		return dir, true, err
 	}
 	if r.inContainer {
-		node := filepath.Join(containerConsoles, r.node)
-		if mountinfo, err := readMountinfo(); err == nil && mounted(mountinfo, containerConsoles, node) {
-			return node, true, nil
+		// The image has no /consoles: it exists only if the lab's consoles
+		// directory, or a node's directory in it, is mounted there.
+		if info, err := os.Stat(containerConsoles); err == nil && info.IsDir() {
+			return filepath.Join(containerConsoles, r.node), true, nil
 		}
 	}
 	return filepath.Join(r.dir, vmdir.ConsolesDir), !r.inContainer, nil
@@ -473,105 +471,6 @@ func (r *runner) consoleDir() (dir string, ports bool, err error) {
 // containerConsoles is where a lab's consoles directory is mounted in a
 // container.
 var containerConsoles = "/consoles"
-
-// unusedConsoles explains, in a container, a /consoles that exists but is
-// not used: the console then falls back to DIR/consoles and the serial
-// ports are empty jacks, which should not go unnoticed. ports is what
-// consoleDir returned.
-func (r *runner) unusedConsoles(ports bool) string {
-	if !r.inContainer || ports {
-		return ""
-	}
-	if info, err := os.Stat(containerConsoles); err != nil || !info.IsDir() {
-		return ""
-	}
-	why := "is not a mount point (nor is " + filepath.Join(containerConsoles, r.node) + ")"
-	if _, err := readMountinfo(); err != nil {
-		why = "cannot be checked for a mount: " + err.Error()
-	}
-	return fmt.Sprintf("%s exists but %s, so the console is in %s and the serial ports are empty jacks; mount the lab's consoles directory at %s, or set %s",
-		containerConsoles, why, filepath.Join(r.dir, vmdir.ConsolesDir), containerConsoles, config.EnvConsoles)
-}
-
-// readMountinfo reads this process's mountinfo.
-var readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
-
-// mounted reports whether mountinfo (/proc/self/mountinfo) has a visible
-// mount at any of paths.
-func mounted(mountinfo []byte, paths ...string) bool {
-	list := mounts(mountinfo)
-	for _, path := range paths {
-		if m, ok := lookup(list, path); ok && m.point == path {
-			return true
-		}
-	}
-	return false
-}
-
-// mount is a line of mountinfo: its ID and its parent's, the file system's
-// device, the directory of it that is mounted (root), and where.
-type mount struct {
-	id, parent, device, root, point string
-}
-
-// mounts parses mountinfo.
-func mounts(mountinfo []byte) []mount {
-	// Space, tab, newline and backslash are escaped in octal.
-	unescape := strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace
-	var list []mount
-	for _, line := range strings.Split(string(mountinfo), "\n") {
-		// Fields are separated by single ASCII spaces; others are escaped.
-		fields := strings.Split(line, " ")
-		if len(fields) < 5 {
-			continue
-		}
-		list = append(list, mount{id: fields[0], parent: fields[1], device: fields[2], root: unescape(fields[3]), point: unescape(fields[4])})
-	}
-	return list
-}
-
-// lookup returns the mount that path, absolute and clean, lies in, as the
-// kernel finds it: from the root mount, entering at each step of the path
-// the mounts on that point whose parent is the current one, the topmost of
-// a stack last. A mount hidden by another over a directory above it is
-// never entered, whatever order mountinfo lists them in.
-func lookup(list []mount, path string) (mount, bool) {
-	ids := map[string]bool{}
-	for _, m := range list {
-		ids[m.id] = true
-	}
-	cur := -1
-	for i, m := range list {
-		if m.point == "/" && !ids[m.parent] {
-			cur = i
-			break
-		}
-	}
-	if cur < 0 {
-		return mount{}, false
-	}
-	entered := map[int]bool{cur: true}
-	prefix, rest := "/", strings.TrimPrefix(path, "/")
-	for {
-		for {
-			next := -1
-			for i, m := range list {
-				if m.parent == list[cur].id && m.point == prefix && !entered[i] {
-					next = i
-				}
-			}
-			if next < 0 {
-				break
-			}
-			cur, entered[next] = next, true
-		}
-		if rest == "" {
-			return list[cur], true
-		}
-		part, after, _ := strings.Cut(rest, "/")
-		prefix, rest = filepath.Join(prefix, part), after
-	}
-}
 
 // checkPaths checks, before anything is prepared, that QEMU can take the
 // VM directory's and the asset store's paths, and every Unix socket path
