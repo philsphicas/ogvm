@@ -11,8 +11,9 @@ help:
 	@echo 'make test     Run go vet and the tests with the race detector.'
 	@echo 'make lint     Run golangci-lint.'
 	@echo 'make image    Build the container image (IMAGE=$(IMAGE)).'
-	@echo 'make firmware-image BUNDLE=x.raucb [BASE=$(BASE)]'
-	@echo '              Build a local firmware image from a bundle, on BASE; it is not pushed.'
+	@echo 'make firmware-image BUNDLE=x.raucb [BASE=image]'
+	@echo '              Build a local firmware image from a bundle, on BASE (by default IMAGE);'
+	@echo '              it is not pushed.'
 	@echo 'make assets   Install the pinned assets into ~/.cache/ogvm, to run ogvm natively.'
 	@echo 'make clean    Remove build/.'
 
