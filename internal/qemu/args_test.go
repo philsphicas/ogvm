@@ -3,6 +3,7 @@ package qemu
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 	"strings"
 	"testing"
 
@@ -77,6 +78,39 @@ func TestArgs(t *testing.T) {
 	// Each network port has a backend.
 	if len(option(args, "-netdev")) != 3 {
 		t.Fatalf("netdevs %v", option(args, "-netdev"))
+	}
+}
+
+func TestArgsSerialSockets(t *testing.T) {
+	m := testMachine(t)
+	m.SerialSockets = true
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chardevs := option(args, "-chardev")
+	for _, want := range []string{
+		"socket,id=ogvm-port01,path=/data/tmp/port01.sock,server=on,wait=off",
+		"socket,id=ogvm-port48,path=/data/tmp/port48.sock,server=on,wait=off",
+	} {
+		if !slices.Contains(chardevs, want) {
+			t.Errorf("missing -chardev %s", want)
+		}
+	}
+	// The console, the TPM and 48 ports.
+	if len(chardevs) != 50 {
+		t.Fatalf("%d chardevs", len(chardevs))
+	}
+	var cards []string
+	for _, d := range option(args, "-device") {
+		if strings.HasPrefix(d, "xr17v8358,") {
+			cards = append(cards, d)
+		}
+	}
+	// Ports 1-16 on the first card (04:00.0), 33-48 on the third.
+	if len(cards) != 3 || !strings.HasSuffix(cards[0], ",chardev1=ogvm-port01,chardev2=ogvm-port02,chardev3=ogvm-port03,chardev4=ogvm-port04,chardev5=ogvm-port05,chardev6=ogvm-port06,chardev7=ogvm-port07,chardev8=ogvm-port08,chardev9=ogvm-port09,chardev10=ogvm-port10,chardev11=ogvm-port11,chardev12=ogvm-port12,chardev13=ogvm-port13,chardev14=ogvm-port14,chardev15=ogvm-port15,chardev16=ogvm-port16") ||
+		!strings.Contains(cards[2], "bus=ogvm-serial-dp3,chardev1=ogvm-port33,") || !strings.HasSuffix(cards[2], ",chardev16=ogvm-port48") {
+		t.Fatalf("serial cards %v", cards)
 	}
 }
 
