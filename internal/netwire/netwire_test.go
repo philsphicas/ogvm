@@ -67,8 +67,9 @@ func TestWiring(t *testing.T) {
 		t.Fatal("a TAP of a failed request was left")
 	}
 	ports := []string{"net1", "net2"}
-	if created, err := CreateTAPs(ports, 0, 0); err != nil || len(created) != 2 {
-		t.Fatal(created, err)
+	taps, err := CreateTAPs(ports, 0, 0)
+	if err != nil || len(taps) != 2 {
+		t.Fatal(taps, err)
 	}
 	states := make(chan []State, 64)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -76,7 +77,7 @@ func TestWiring(t *testing.T) {
 	defer func() { cancel(); <-ran }()
 	go func() {
 		defer close(ran)
-		New(ports, true, t.Logf).Run(ctx, func(s []State) {
+		New(ports, taps, t.Logf).Run(ctx, func(s []State) {
 			select {
 			case states <- s:
 			case <-ctx.Done():
@@ -145,6 +146,26 @@ func TestWiring(t *testing.T) {
 	time.Sleep(resync + time.Second)
 	checkFrames(t, "peer1", tap1)
 
+	// The TAP is known by its index: renamed, it stays wired, and another
+	// TAP with its name is not taken for it.
+	if err := netlink.LinkSetDown(tapLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(tapLink, "renamedtap"); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkAdd(&netlink.Tuntap{LinkAttrs: netlink.LinkAttrs{Name: TAPName("net1")}, Mode: netlink.TUNTAP_MODE_TAP}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(resync + time.Second)
+	if !redirects(mustLink(t, "net1"), mustLink(t, "renamedtap")) {
+		t.Fatal("net1 does not lead to its renamed TAP")
+	}
+	checkFrames(t, "peer1", tap1)
+	if err := netlink.LinkDel(mustLink(t, TAPName("net1"))); err != nil {
+		t.Fatal(err)
+	}
+
 	// Renamed: it no longer reaches the VM.
 	if err := netlink.LinkSetDown(mustLink(t, "net1")); err != nil {
 		t.Fatal(err)
@@ -202,7 +223,7 @@ func TestWiring(t *testing.T) {
 	if err := netlink.LinkDel(mustLink(t, TAPName("net2"))); err != nil {
 		t.Fatal(err)
 	}
-	await("net2 without its TAP", func(s []State) bool { return s[1].Present && !s[1].Wired && strings.Contains(s[1].Error, "missing") })
+	await("net2 without its TAP", func(s []State) bool { return s[1].Present && !s[1].Wired && strings.Contains(s[1].Error, "is gone") })
 	if own, _ := ours(mustLink(t, "net2")); len(own) != 0 {
 		t.Fatalf("net2 keeps %v", own)
 	}

@@ -70,19 +70,18 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 		return
 	}
 	reply := message{TAPs: map[string]string{}}
-	privileged := true
+	var taps TAPs
 	lock, err := lockNamespace()
 	if err == nil {
 		// Released after the TAPs are removed.
 		defer func() { _ = lock.Close() }()
 	}
 	if err != nil {
-		privileged = false
 		reply = message{Unwired: err.Error()}
 	} else if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
-		privileged = false
 		reply = message{Unwired: err.Error(), Unprivileged: unprivileged()}
 	} else {
+		taps = created
 		defer RemoveTAPs(created)
 		for _, p := range req.Ports {
 			reply.TAPs[p] = TAPName(p)
@@ -113,7 +112,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 			}
 		}
 	}()
-	New(req.Ports, privileged, logf).Run(ctx, func(states []State) {
+	New(req.Ports, taps, logf).Run(ctx, func(states []State) {
 		if send(message{States: states}) != nil {
 			cancel()
 		}
@@ -240,7 +239,7 @@ func Watch(ports []string, unwired string, logf func(string, ...any)) *Client {
 	c := &Client{Unwired: unwired, stop: cancel, changed: make(chan struct{}, 1), done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
-		New(ports, false, logf).Run(ctx, c.update)
+		New(ports, nil, logf).Run(ctx, c.update)
 	}()
 	return c
 }

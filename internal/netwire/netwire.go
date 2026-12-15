@@ -61,14 +61,19 @@ type State struct {
 // Up reports whether the port should have carrier.
 func (s State) Up() bool { return s.Present && s.Wired && s.Carrier }
 
+// TAPs maps each port to its TAP's interface index: a TAP is known by its
+// index, which stays the same whatever its name.
+type TAPs map[string]int
+
 // CreateTAPs creates a persistent TAP for each port, owned by uid and gid,
 // so that QEMU, running as them, can attach to it. A TAP left from an
 // earlier run is replaced; any other interface with a TAP's name is an
 // error. It returns the TAPs it created, and removes them if it fails.
-func CreateTAPs(ports []string, uid, gid int) (created []string, err error) {
+func CreateTAPs(ports []string, uid, gid int) (created TAPs, err error) {
 	if err := CheckPorts(ports); err != nil {
 		return nil, err
 	}
+	created = TAPs{}
 	defer func() {
 		if err != nil {
 			RemoveTAPs(created)
@@ -90,8 +95,10 @@ func CreateTAPs(ports []string, uid, gid int) (created []string, err error) {
 		if err := netlink.LinkAdd(tap); err != nil {
 			return created, fmt.Errorf("creating %s: %w", name, err)
 		}
-		created = append(created, name)
 		link, err := netlink.LinkByName(name)
+		if err == nil {
+			created[p] = link.Attrs().Index
+		}
 		if err == nil {
 			err = keepOff(link)
 		}
@@ -138,10 +145,11 @@ func isTAP(link netlink.Link) bool {
 	return ok && t.Mode == netlink.TUNTAP_MODE_TAP
 }
 
-// RemoveTAPs removes the named TAPs, and with them their filters.
-func RemoveTAPs(names []string) {
-	for _, name := range names {
-		if link, err := netlink.LinkByName(name); err == nil && isTAP(link) {
+// RemoveTAPs removes the TAPs, by index, whatever their names now, and
+// with them their filters.
+func RemoveTAPs(taps TAPs) {
+	for _, index := range taps {
+		if link, err := netlink.LinkByIndex(index); err == nil && isTAP(link) {
 			_ = netlink.LinkDel(link)
 		}
 	}
@@ -150,7 +158,10 @@ func RemoveTAPs(names []string) {
 // Wirer reconciles the ports' links. Without privileges it only reports
 // them.
 type Wirer struct {
-	ports      []string
+	ports []string
+	// taps are the TAPs the ports are wired to; QEMU holds them, so they
+	// are known by index, not by name.
+	taps       TAPs
 	privileged bool
 	logf       func(string, ...any)
 	// wired maps a port to the interface and TAP it is wired with.
@@ -177,10 +188,10 @@ type failure struct {
 // again, unless its interface changes first.
 var retry = 30 * time.Second
 
-// New returns a Wirer for ports. With privileged, it joins each port's
-// interface to the port's TAP, which CreateTAPs made.
-func New(ports []string, privileged bool, logf func(string, ...any)) *Wirer {
-	return &Wirer{ports: ports, privileged: privileged, logf: logf,
+// New returns a Wirer for ports. With taps, from CreateTAPs, it joins each
+// port's interface to the port's TAP; without, it only reports them.
+func New(ports []string, taps TAPs, logf func(string, ...any)) *Wirer {
+	return &Wirer{ports: ports, taps: taps, privileged: taps != nil, logf: logf,
 		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[string][]int{}}
 }
 
@@ -192,13 +203,19 @@ func (w *Wirer) Reconcile() ([]State, error) {
 		return nil, err
 	}
 	byName := map[string]netlink.Link{}
+	byIndex := map[int]netlink.Link{}
 	for _, l := range links {
 		byName[l.Attrs().Name] = l
+		byIndex[l.Attrs().Index] = l
 	}
 	w.noteOthers(byName)
 	states := make([]State, len(w.ports))
 	for i, p := range w.ports {
-		states[i] = w.reconcile(p, byName[p], byName[TAPName(p)])
+		var tap netlink.Link
+		if index, ok := w.taps[p]; ok {
+			tap = byIndex[index]
+		}
+		states[i] = w.reconcile(p, byName[p], tap)
 	}
 	return states, nil
 }
@@ -227,7 +244,7 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		return s
 	}
 	if tap == nil {
-		s.Error = "its TAP " + TAPName(p) + " is missing"
+		s.Error = "its TAP " + TAPName(p) + ", which QEMU uses, is gone"
 		return s
 	}
 	if len(w.stale[p]) > 0 {
