@@ -193,17 +193,31 @@ func separate(dir, consoles string) bool {
 	if inside(dir, consoles) || inside(resolve(dir), resolve(consoles)) || vmDirectory(dir, consoles) {
 		return false
 	}
+	// Without mountinfo, where it lies cannot be told: not separate.
 	mountinfo, err := os.ReadFile("/proc/self/mountinfo")
-	return err != nil || !insideSource(mounts(mountinfo), resolve(dir), resolve(consoles))
+	return err == nil && !insideSource(mounts(mountinfo), resolve(dir), resolve(consoles))
 }
 
-// insideSource reports whether path lies, in its file system, in dir, which
-// a bind mount can make look elsewhere. Both are absolute, with symlinks
-// resolved.
+// insideSource reports whether path lies, in its file system, in dir or in
+// a file system mounted below dir, which a bind mount can make look
+// elsewhere. Both are absolute, with symlinks resolved.
 func insideSource(list []mount, dir, path string) bool {
-	dirDevice, dirSource := source(list, dir)
 	device, src := source(list, path)
-	return dirDevice != "" && device == dirDevice && inside(dirSource, src)
+	if device == "" {
+		return false
+	}
+	roots := []string{dir}
+	for _, m := range list {
+		if inside(dir, m.point) {
+			roots = append(roots, m.point)
+		}
+	}
+	for _, root := range roots {
+		if rootDevice, rootSource := source(list, root); rootDevice == device && inside(rootSource, src) {
+			return true
+		}
+	}
+	return false
 }
 
 // source returns the device of the file system that path, absolute with

@@ -266,6 +266,8 @@ func TestInsideSource(t *testing.T) {
 31 22 8:1 /var/lib/docker/volumes/x/_data/consoles /consoles/og1 rw - ext4 /dev/sda1 rw
 32 22 8:1 /home/me/lab/consoles /consoles/og2 rw - ext4 /dev/sda1 rw
 33 22 8:2 /var/lib/docker/volumes/x/_data /other rw - ext4 /dev/sdb1 rw
+34 30 8:3 / /data/tmp rw - tmpfs tmpfs rw
+35 22 8:3 /private /consoles/og4 rw - tmpfs tmpfs rw
 `))
 	for path, want := range map[string]bool{
 		// A bind mount of a directory in the VM directory, at any depth.
@@ -277,6 +279,9 @@ func TestInsideSource(t *testing.T) {
 		"/other": false,
 		// On the container's root file system.
 		"/consoles/og3": false,
+		// A bind mount of a directory in a file system mounted in the VM
+		// directory.
+		"/consoles/og4": true,
 	} {
 		if got := insideSource(list, "/data", path); got != want {
 			t.Errorf("%s: %v, want %v", path, got, want)
