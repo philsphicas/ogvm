@@ -1,0 +1,144 @@
+package vmdir
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/fsutil"
+)
+
+// Runner states in the status snapshot.
+const (
+	StatePreparing = "preparing"
+	StateStarting  = "starting"
+	StateRunning   = "running"
+	StateStopped   = "stopped"
+	StateFailed    = "failed"
+)
+
+// Status is the runner's status snapshot, which it publishes atomically and
+// show reads without the lock. It describes the last run.
+type Status struct {
+	// Program is always "ogvm": it tells ogvm's status.json from another.
+	Program string `json:"program"`
+	// PID and PIDStart identify the runner process (its start time in
+	// clock ticks since boot), for a liveness check.
+	PID      int    `json:"pid"`
+	PIDStart uint64 `json:"pid_start"`
+	// BootID is the kernel's boot ID: start times restart at each boot.
+	BootID string `json:"boot_id"`
+	// PIDNamespace identifies the PID namespace the PID is in: a reader in
+	// another one (such as the host, for a container's runner) cannot check
+	// it.
+	PIDNamespace string    `json:"pid_namespace"`
+	State        string    `json:"state"`
+	Updated      time.Time `json:"updated"`
+	Error        string    `json:"error,omitempty"`
+	// Console is the console socket.
+	Console string `json:"console,omitempty"`
+	// CPUs and MemoryMiB are the effective resources.
+	CPUs      int `json:"cpus,omitempty"`
+	MemoryMiB int `json:"memory_mib,omitempty"`
+	// Boots counts the QEMU launches of this run.
+	Boots int `json:"boots,omitempty"`
+	// Slot and FirmwareVersion are those of the last boot.
+	Slot            string `json:"slot,omitempty"`
+	FirmwareVersion string `json:"firmware_version,omitempty"`
+	// Provisioning describes first-boot provisioning in this run.
+	Provisioning string `json:"provisioning,omitempty"`
+}
+
+const statusProgram = "ogvm"
+
+// maxStatusText bounds each free-text field, keeping status.json well
+// within what ReadStatus reads even if JSON escaping makes every byte six.
+const maxStatusText = 1024
+
+// WriteStatus atomically replaces dir's status.json.
+func WriteStatus(dir string, s *Status) error {
+	s.Program, s.Updated = statusProgram, time.Now().UTC()
+	snapshot := *s
+	for _, text := range []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.Console} {
+		if len(*text) > maxStatusText {
+			*text = strings.ToValidUTF8((*text)[:maxStatusText], "") + "..."
+		}
+	}
+	data, err := json.MarshalIndent(&snapshot, "", "  ")
+	if err != nil {
+		return err
+	}
+	if len(data) >= maxStatusFile {
+		return fmt.Errorf("status.json would be %d bytes, more than ReadStatus reads", len(data))
+	}
+	return fsutil.WriteAtomic(filepath.Join(dir, StatusFile), append(data, '\n'), 0o644)
+}
+
+// maxStatusFile bounds status.json.
+const maxStatusFile = 64 * 1024
+
+// ReadStatus reads dir's status.json.
+func ReadStatus(dir string) (*Status, error) {
+	data, err := fsutil.ReadRegular(filepath.Join(dir, StatusFile), maxStatusFile)
+	if err != nil {
+		return nil, err
+	}
+	var s Status
+	return &s, json.Unmarshal(data, &s)
+}
+
+// Alive reports whether the runner that published s is still running.
+func (s *Status) Alive() bool {
+	if s.PID <= 0 || s.BootID == "" || s.BootID != BootID() || s.PIDNamespace == "" || s.PIDNamespace != PIDNamespace() {
+		return false
+	}
+	start, err := ProcessStart(s.PID)
+	return err == nil && start == s.PIDStart
+}
+
+// PIDNamespace identifies this process's PID namespace.
+// It is empty if /proc is not that namespace's: its PIDs are not ours.
+func PIDNamespace() string {
+	self, err := os.Readlink("/proc/self")
+	if err != nil || self != strconv.Itoa(os.Getpid()) {
+		return ""
+	}
+	ns, err := os.Readlink("/proc/self/ns/pid")
+	if err != nil {
+		return ""
+	}
+	return ns
+}
+
+// BootID returns the kernel's ID of the current boot.
+func BootID() string {
+	id, err := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(id))
+}
+
+// ProcessStart returns the start time of process pid, in clock ticks since
+// boot.
+func ProcessStart(pid int) (uint64, error) {
+	stat, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return 0, err
+	}
+	// The command name, in parentheses, may contain spaces.
+	end := bytes.LastIndexByte(stat, ')')
+	if end < 0 {
+		return 0, os.ErrInvalid
+	}
+	fields := strings.Fields(string(stat[end+1:]))
+	if len(fields) < 20 || fields[0] == "Z" || fields[0] == "X" {
+		return 0, os.ErrProcessDone
+	}
+	return strconv.ParseUint(fields[19], 10, 64)
+}

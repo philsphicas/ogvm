@@ -1,0 +1,327 @@
+package vmdir
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"math/big"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/bundle"
+)
+
+func touch(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInspect(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		files      []string
+		want       State
+		unexpected []string
+	}{
+		{"empty", nil, Empty, nil},
+		{"lock and lost+found", []string{LockFile, "lost+found/x"}, Empty, nil},
+		{"someone else's status.json", []string{StatusFile}, Unrelated, []string{StatusFile}},
+		{"a directory named like the marker", []string{stagingMarker + "/x", "tmp/x"}, Unrelated, []string{stagingMarker, TmpDir}},
+		{"staging", []string{LockFile, stagingMarker, DiskFile, "tpm/x", "logs/x"}, Staging, nil},
+		{"only the marker", []string{stagingMarker}, Staging, nil},
+		{"interrupted atomic writes", []string{".status.json.123", "." + stagingMarker + ".456"}, Empty, nil},
+		{"a backup is not ogvm's", []string{".vm.json.backup"}, Unrelated, []string{".vm.json.backup"}},
+		{"staging with an interrupted write", []string{stagingMarker, ".vm.json.789", "tmp/x"}, Staging, nil},
+		{"complete", []string{VMFile, DiskFile, stagingMarker}, Complete, nil},
+		{"ogvm's names but no marker", []string{DiskFile, "tmp/x"}, Unrelated, []string{DiskFile, TmpDir}},
+		{"ogvm's names and a stranger", []string{DiskFile, "notes.txt"}, Unrelated, []string{DiskFile, "notes.txt"}},
+		{"marker and a stranger", []string{stagingMarker, "notes.txt"}, Unrelated, []string{"notes.txt"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			for _, f := range tc.files {
+				touch(t, filepath.Join(dir, f))
+			}
+			got, unexpected, err := Inspect(dir)
+			if err != nil || got != tc.want || !slices.Equal(unexpected, tc.unexpected) {
+				t.Fatalf("got %v %v %v, want %v %v", got, unexpected, err, tc.want, tc.unexpected)
+			}
+		})
+	}
+}
+
+func TestStagingLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	lock, err := Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	work, err := BeginStaging(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	touch(t, filepath.Join(work, "bundle.raucb"))
+	touch(t, filepath.Join(dir, DiskFile))
+	if s, _, _ := Inspect(dir); s != Staging {
+		t.Fatalf("state %v", s)
+	}
+	// Cleaning up keeps the lock, the directory and the marker, so an
+	// interrupted cleanup is recognised too.
+	if err := CleanStaging(dir); err != nil {
+		t.Fatal(err)
+	}
+	entries, _ := os.ReadDir(dir)
+	if s, _, _ := Inspect(dir); s != Staging || len(entries) != 2 {
+		t.Fatalf("state %v, %d entries after cleanup", s, len(entries))
+	}
+	if _, err := os.Lstat(filepath.Join(dir, LockFile)); err != nil {
+		t.Fatal("cleanup removed the lock")
+	}
+	if _, err := BeginStaging(dir); err != nil {
+		t.Fatal(err)
+	}
+	vm := testVM(t)
+	if err := Commit(dir, vm); err == nil {
+		t.Fatal("committed a VM without its disk")
+	}
+	touch(t, filepath.Join(dir, DiskFile))
+	vm.Schema = 0
+	if err := Commit(dir, vm); err == nil {
+		t.Fatal("committed a vm.json this ogvm cannot read")
+	}
+	vm.Schema = Schema
+	if err := Commit(dir, vm); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, _ := Inspect(dir); s != Complete {
+		t.Fatalf("state %v after commit", s)
+	}
+	for _, name := range []string{stagingMarker, prepareDir} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("commit left %s", name)
+		}
+	}
+	touch(t, filepath.Join(dir, ".vm.json.123"))
+	if err := RemoveTemps(dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, ".vm.json.123")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("RemoveTemps left a temporary file")
+	}
+}
+
+func TestLockIsExclusive(t *testing.T) {
+	dir := t.TempDir()
+	first, err := Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lock(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("second lock: %v", err)
+	}
+	first.Close()
+	second, err := Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Close()
+}
+
+// testCert is a self-signed certificate and its pin.
+func testCert(t *testing.T) (string, string) {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), NotBefore: time.Now(), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(bundle.EncodeCertificate(cert)), bundle.CertPin(cert)
+}
+
+func testVM(t *testing.T) *VM {
+	t.Helper()
+	sum := strings.Repeat("ab", 32)
+	pem, pin := testCert(t)
+	return &VM{Schema: Schema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
+		Model: "OM2248-10G", Platform: "om2200",
+		Firmware: Firmware{Version: "25.11.9", BundleSHA256: sum, SignerSHA256: pin, SignerCertificate: pem},
+		Assets:   Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum}}
+}
+
+func TestVMRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Provisioning = Provisioning{RootPassword: "Opengear1"}
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets {
+		t.Fatalf("got %+v", got)
+	}
+	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
+		t.Fatal(vm.Serial(), vm.MAC(2))
+	}
+}
+
+func TestLoadRejects(t *testing.T) {
+	for name, edit := range map[string]func(*VM){
+		"schema":     func(vm *VM) { vm.Schema = 2 },
+		"ID":         func(vm *VM) { vm.ID = "../x" },
+		"bundle pin": func(vm *VM) { vm.Firmware.BundleSHA256 = "x" },
+		"QEMU pin":   func(vm *VM) { vm.Assets.QEMUManifestSHA256 = "" },
+		"QEMU build": func(vm *VM) { vm.Assets.QEMU = "x" },
+		"model":      func(vm *VM) { vm.Model = "OM9999" },
+		"platform":   func(vm *VM) { vm.Platform = "cm8100" },
+		"BIOS pin":   func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
+		"signer pin": func(vm *VM) { vm.Firmware.SignerSHA256 = strings.Repeat("0", 64) },
+		"signer":     func(vm *VM) { vm.Firmware.SignerCertificate = "PEM" },
+	} {
+		dir := t.TempDir()
+		vm := testVM(t)
+		edit(vm)
+		if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestStatusLiveness(t *testing.T) {
+	dir := t.TempDir()
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteStatus(dir, &Status{PID: os.Getpid(), PIDStart: start, BootID: BootID(), PIDNamespace: PIDNamespace(), State: StateRunning, Error: strings.Repeat("x", 100000)}); err != nil {
+		t.Fatal(err)
+	}
+	s, err := ReadStatus(dir)
+	if err != nil || !s.Alive() {
+		t.Fatalf("%+v %v", s, err)
+	}
+	s.PIDStart++
+	if s.Alive() {
+		t.Fatal("a reused PID counts as alive")
+	}
+	s.PIDStart--
+	s.BootID = "another boot"
+	if s.Alive() {
+		t.Fatal("a runner of another boot counts as alive")
+	}
+	s.BootID, s.PIDNamespace = BootID(), "pid:[1]"
+	if s.Alive() {
+		t.Fatal("a runner in another PID namespace counts as alive")
+	}
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+func TestFinishedStagingRefusesASymlinkedTmp(t *testing.T) {
+	dir, outside := t.TempDir(), t.TempDir()
+	touch(t, filepath.Join(outside, "prepare", "keep"))
+	touch(t, filepath.Join(dir, stagingMarker))
+	if err := os.Symlink(outside, filepath.Join(dir, TmpDir)); err != nil {
+		t.Fatal(err)
+	}
+	if err := FinishedStaging(dir); err == nil {
+		t.Fatal("descended into a symlinked tmp")
+	}
+	if _, err := os.Lstat(filepath.Join(outside, "prepare", "keep")); err != nil {
+		t.Fatal("removed files outside the VM directory")
+	}
+}
+
+func TestOwnStatusLeavesADirectoryEmpty(t *testing.T) {
+	dir := t.TempDir()
+	if err := WriteStatus(dir, &Status{PID: os.Getpid(), State: StatePreparing}); err != nil {
+		t.Fatal(err)
+	}
+	if s, _, err := Inspect(dir); err != nil || s != Empty {
+		t.Fatalf("got %v, %v", s, err)
+	}
+}
+
+func TestInspectStatusOwnership(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, StatusFile), []byte(`{"pid": 123, "state": "running"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := Inspect(dir); got != Unrelated {
+		t.Fatalf("another program's status.json: got %v", got)
+	}
+	if err := WriteStatus(dir, &Status{PID: 123, State: StateFailed}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _, _ := Inspect(dir); got != Empty {
+		t.Fatalf("ogvm's status.json: got %v", got)
+	}
+}
+
+func TestBeginStagingRefusesNonDirectories(t *testing.T) {
+	for _, sub := range []string{TmpDir, prepareDir} {
+		for _, kind := range []string{"symlink", "file"} {
+			dir := t.TempDir()
+			path := filepath.Join(dir, sub)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			if kind == "symlink" {
+				err = os.Symlink(t.TempDir(), path)
+			} else {
+				err = os.WriteFile(path, nil, 0o600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := BeginStaging(dir); err == nil {
+				t.Errorf("%s as a %s was accepted", sub, kind)
+			}
+		}
+	}
+}
+
+func TestLockRefusesAFIFO(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, LockFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := Lock(dir); err == nil {
+		f.Close()
+		t.Fatal("locked a FIFO")
+	}
+}
