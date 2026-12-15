@@ -240,19 +240,22 @@ func (p *Ports) queue(f func()) {
 }
 
 // Close stops serving: it removes the sockets, if they are still the
-// ports', and disconnects every client once it has taken what is queued for
-// it, or after drainTimeout. No callback is called once Close returns.
+// ports', detaches QEMU as Detach does, and disconnects every client once it
+// has taken what is queued for it, or after drainTimeout. No callback is
+// called once Close returns.
 func (p *Ports) Close() {
-	var clients []*end
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.closed = true
 		port.l.Close()
+		port.mu.Unlock()
+	}
+	p.Detach()
+	var clients []*end
+	for _, port := range p.ports {
+		port.mu.Lock()
 		if port.client != nil {
 			clients = append(clients, port.client)
-		}
-		if port.guest != nil {
-			port.guest.close()
 		}
 		port.mu.Unlock()
 	}
@@ -273,18 +276,16 @@ func (p *Ports) Close() {
 // each port with a client connects to its socket, which gives the guest
 // carrier.
 func (p *Ports) Attach(rundir string) {
-	var events []string
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = filepath.Join(rundir, Socket(port.n))
 		if port.client != nil && port.guest == nil {
 			if err := port.connect(); err != nil {
-				events = append(events, err.Error())
+				p.event(err.Error())
 			}
 		}
 		port.mu.Unlock()
 	}
-	p.event(events...)
 }
 
 // Detach disconnects the ports from QEMU, which has exited: input is no
@@ -362,14 +363,15 @@ func (port *port) admit(conn net.Conn) {
 	if port.qemu != "" {
 		failed = port.connect()
 	}
-	// Under the lock, before Close can see the port closed and wait.
+	// Under the lock: before Close can see the port closed and wait, and
+	// in order with the previous client's notices.
 	port.ports.readers.Add(1)
-	port.mu.Unlock()
 	port.ports.event(Name(port.n) + ": connected")
 	if failed != nil {
 		port.ports.event(failed.Error())
 	}
 	port.ports.changed()
+	port.mu.Unlock()
 	go port.fromClient(client)
 }
 
@@ -407,6 +409,7 @@ func (port *port) fromClient(client *end) {
 			break
 		}
 	}
+	client.close()
 	port.mu.Lock()
 	if port.client == client {
 		port.client = nil
@@ -415,10 +418,10 @@ func (port *port) fromClient(client *end) {
 			port.guest = nil
 		}
 	}
-	port.mu.Unlock()
-	client.close()
+	// Under the lock, before the next client's notices.
 	port.ports.event(Name(port.n) + ": disconnected")
 	port.ports.changed()
+	port.mu.Unlock()
 }
 
 // fromGuest passes the guest's output to client until the connection to

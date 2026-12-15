@@ -331,6 +331,30 @@ func TestDetachWaitsForTheLastOutput(t *testing.T) {
 	readUntil(t, client, "reboot: Restarting system\r\nBIOS\r\n")
 }
 
+func TestCloseReadsQEMUsLastOutput(t *testing.T) {
+	// Closed with QEMU still attached: its output is read to the end and
+	// delivered.
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	closing := make(chan struct{})
+	go func() {
+		p.Close()
+		close(closing)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	write(t, guest, "power down\r\n")
+	guest.Close()
+	<-closing
+	client.SetReadDeadline(time.Now().Add(3 * time.Second))
+	if got, err := io.ReadAll(client); string(got) != "power down\r\n" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
 func TestCloseDeliversQueuedOutput(t *testing.T) {
 	p := &Ports{}
 	dir := listen(t, p, 1)
