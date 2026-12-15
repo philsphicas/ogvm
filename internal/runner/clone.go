@@ -169,6 +169,9 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if _, err := tool.Run(ctx, nil, 0, tools.QEMUImg, "create", "-q", "-f", "qcow2", "-b", goldenDisk, "-F", "qcow2", overlay); err != nil {
 		return nil, err
 	}
+	if err := os.Chmod(overlay, 0o600); err != nil {
+		return nil, err
+	}
 	if err := disk.Check(ctx, overlay, m.Spec(), tools, goldenDisk); err != nil {
 		return nil, err
 	}

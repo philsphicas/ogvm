@@ -151,6 +151,9 @@ func TestPrepareClone(t *testing.T) {
 	if err := disk.Check(context.Background(), filepath.Join(r.dir, vmdir.DiskFile), spec, tools, filepath.Join(golden, vmdir.DiskFile)); err != nil {
 		t.Fatal(err)
 	}
+	if info, err := os.Stat(filepath.Join(r.dir, vmdir.DiskFile)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("the clone's disk: %v, %v", info.Mode(), err)
+	}
 	if data, err := os.ReadFile(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)); err != nil || string(data) != "TPM state" {
 		t.Fatalf("TPM state %q, %v", data, err)
 	}
