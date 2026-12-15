@@ -667,6 +667,19 @@ identity:
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
 ```
 
+[`test/e2e/startup-config.sh`](test/e2e/startup-config.sh) applies
+[`examples/containerlab/startup-config.cfg`](examples/containerlab/startup-config.cfg) to an
+OM2248-10G (or, given a CM81xx bundle, a CM8148-10G) in containerlab. It kills the container
+just as the import starts and checks that the next boot restores the configuration from
+before it and applies it again, once; reads back the root password, the added user, the static address and LLDP over SSH;
+checks that a restarted container, and one recreated with a changed startup config, do not
+apply it again; and checks that a startup config the firmware refuses is reported, and
+applied once fixed:
+
+```sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/startup-config.sh
+```
+
 [`test/e2e/upgrade.sh`](test/e2e/upgrade.sh) creates an OM2248-10G from an older bundle
 and upgrades it with `puginstall` from a Linux node on `net3`. It checks the firmware
 and slot the guest runs, and what `ogvm show` reports, after the upgrade, after another
