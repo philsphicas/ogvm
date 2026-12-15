@@ -180,7 +180,11 @@ func TestClientBeforeQEMU(t *testing.T) {
 	client := dial(t, dir, 1)
 	// Input while no QEMU runs is discarded.
 	write(t, client, "lost")
+	deadline := time.Now().Add(3 * time.Second)
 	for p.ports[0].discarded.Load() < int64(len("lost")) {
+		if time.Now().After(deadline) {
+			t.Fatal("the offline input was not discarded")
+		}
 		time.Sleep(time.Millisecond)
 	}
 	q := newQEMU(t, 1)
