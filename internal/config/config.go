@@ -44,10 +44,6 @@ var renamed = map[string]string{
 	"OGVM_FORWARD_ADDRESS":            "it is not supported",
 }
 
-// netVariable matches the per-port network variables, which this version
-// does not implement.
-var netVariable = regexp.MustCompile(`^OGVM_NET[0-9]+_(LINK|ADDR|GATEWAY)$`)
-
 // DefaultRootPassword is the root password set on first boot unless
 // OGVM_ROOT_PASSWORD says otherwise.
 const DefaultRootPassword = "Opengear1"
@@ -71,6 +67,8 @@ type Settings struct {
 	// CPUs and MemoryMiB are OGVM_CPUS and OGVM_MEMORY, or 0 for the
 	// model's spec.
 	CPUs, MemoryMiB int
+	// Ports are the per-port settings, OGVM_NETn_*, by port number n.
+	Ports map[int]Port
 }
 
 // Environ turns os.Environ-style entries into a map; the first entry of a
@@ -90,9 +88,10 @@ func Environ(entries []string) map[string]string {
 }
 
 // Parse reads the settings from env. It returns warnings for variables that
-// ogvm does not use. It does not check the provisioning settings, which
-// matter only until first-boot provisioning is done: see CheckProvisioning.
-func Parse(env map[string]string) (Settings, []string, error) {
+// ogvm does not use, and for links in a container, which are ignored there.
+// It does not check the provisioning settings, which matter only until
+// first-boot provisioning is done: see CheckProvisioning.
+func Parse(env map[string]string, inContainer bool) (Settings, []string, error) {
 	var s Settings
 	warnings := Check(env)
 	s.Model = env[EnvModel]
@@ -109,7 +108,8 @@ func Parse(env map[string]string) (Settings, []string, error) {
 	if s.MemoryMiB, err = positive(env, EnvMemory); err != nil {
 		return s, warnings, err
 	}
-	return s, warnings, nil
+	netWarnings, err := s.parseNetwork(env, inContainer)
+	return s, append(warnings, netWarnings...), err
 }
 
 func positive(env map[string]string, name string) (int, error) {
@@ -170,12 +170,16 @@ func Check(env map[string]string) []string {
 			warnings = append(warnings, fmt.Sprintf("%s is not used: %s", name, advice))
 			continue
 		}
-		if netVariable.MatchString(name) {
-			warnings = append(warnings, fmt.Sprintf("%s is ignored: this version of ogvm does not configure network ports", name))
-			continue
+		suggestion := closest(name)
+		if m := netVariable.FindStringSubmatch(name); m != nil {
+			if isNetSuffix(m[2]) {
+				// Parse reports a malformed port number.
+				continue
+			}
+			suggestion = closestNetSuffix(m[1], m[2])
 		}
 		warning := name + " is not an ogvm variable"
-		if suggestion := closest(name); suggestion != "" {
+		if suggestion != "" {
 			warning += "; did you mean " + suggestion + "?"
 		}
 		warnings = append(warnings, warning)

@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -40,6 +41,77 @@ type Machine struct {
 	Serial string
 	// MACs are the network ports' MAC addresses, in port order.
 	MACs []string
+	// Backends are what the network ports are joined to, in port order;
+	// nil joins none of them to anything.
+	Backends []Backend
+}
+
+// Backend is what a network port's NIC is joined to: a TAP, QEMU's
+// user-mode router (NAT), or, with neither, nothing.
+type Backend struct {
+	TAP string
+	NAT *NAT
+}
+
+// NAT is QEMU's user-mode router on a port: the guest gets an address in
+// Subnet by DHCP, and its traffic leaves through QEMU's own sockets.
+type NAT struct {
+	// Subnet is the port's own network; the router is its .2, the DNS
+	// server its .3, and the guest gets .15 onwards.
+	Subnet netip.Prefix
+	// Forwards are the TCP connections to the host's loopback address
+	// that are passed on to the guest.
+	Forwards []Forward
+}
+
+// Forward passes TCP connections to 127.0.0.1:Host on to the guest's
+// port Guest.
+type Forward struct{ Host, Guest int }
+
+// NATSubnet is the subnet of network port i (0 for net1) on NAT: net1 has
+// QEMU's default, 10.0.2.0/24, net2 10.0.3.0/24, and so on, so that the
+// guest can tell its NAT ports apart.
+func NATSubnet(i int) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(2 + i), 0}), 24)
+}
+
+// host returns the address n in subnet, a /24.
+func host(subnet netip.Prefix, n byte) string {
+	a := subnet.Addr().As4()
+	a[3] = n
+	return netip.AddrFrom4(a).String()
+}
+
+// tapPattern is what a TAP's name can be.
+var tapPattern = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,14}$`)
+
+// netdev returns the -netdev option of port i's backend.
+func (b Backend) netdev(id string, i int) (string, error) {
+	switch {
+	case b.TAP != "" && b.NAT != nil:
+		return "", fmt.Errorf("%s has both a TAP and NAT", id)
+	case b.TAP != "":
+		if !tapPattern.MatchString(b.TAP) {
+			return "", fmt.Errorf("invalid TAP name %q", b.TAP)
+		}
+		return fmt.Sprintf("tap,id=%s,ifname=%s,script=no,downscript=no", id, b.TAP), nil
+	case b.NAT != nil:
+		subnet := b.NAT.Subnet
+		if !subnet.Addr().Is4() || subnet.Bits() != 24 || subnet.Masked() != subnet {
+			return "", fmt.Errorf("invalid NAT subnet %s", subnet)
+		}
+		netdev := fmt.Sprintf("user,id=%s,net=%s,host=%s,dns=%s,dhcpstart=%s,ipv6=off",
+			id, subnet, host(subnet, 2), host(subnet, 3), host(subnet, 15))
+		for _, f := range b.NAT.Forwards {
+			if f.Host < 1 || f.Host > 65535 || f.Guest < 1 || f.Guest > 65535 {
+				return "", fmt.Errorf("invalid forward %d to %d", f.Host, f.Guest)
+			}
+			netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:%d", f.Host, f.Guest)
+		}
+		return netdev, nil
+	}
+	// An empty hub leads nowhere.
+	return fmt.Sprintf("hubport,id=%s,hubid=%d", id, i), nil
 }
 
 // MaxSocketPath is the longest Unix socket path Linux accepts.
@@ -79,6 +151,9 @@ func (m Machine) Args() ([]string, error) {
 	if len(m.MACs) != len(m.Model.Ports) {
 		return nil, errors.New("one MAC address per network port is needed")
 	}
+	if m.Backends != nil && len(m.Backends) != len(m.Model.Ports) {
+		return nil, errors.New("one backend per network port is needed")
+	}
 	if m.Model.SerialPorts%portsPerCard != 0 || m.Model.SerialPorts > 3*portsPerCard {
 		return nil, fmt.Errorf("unsupported serial port count %d", m.Model.SerialPorts)
 	}
@@ -104,7 +179,11 @@ func (m Machine) Args() ([]string, error) {
 		"-device", spec.TPMDevice + ",tpmdev=tpm0",
 	}
 	args = append(args, serialArgs(m.Model.SerialPorts)...)
-	return append(args, networkArgs(m.Model, m.MACs)...), nil
+	network, err := networkArgs(m.Model, m.MACs, m.Backends)
+	if err != nil {
+		return nil, err
+	}
+	return append(args, network...), nil
 }
 
 // serialArgs places the serial cards. Their ports have no character device:
@@ -128,21 +207,28 @@ func NIC(i int) string { return fmt.Sprintf("nic%d", i) }
 
 // networkArgs places each network port's igb NIC behind a root port that
 // presents the hardware NIC's IDs (see model.Port). Every port has a
-// backend, since QEMU cannot add one later: each is an empty hub, which
-// leads nowhere.
-func networkArgs(m model.Model, macs []string) []string {
+// backend, since QEMU cannot add one later.
+func networkArgs(m model.Model, macs []string, backends []Backend) ([]string, error) {
 	var args []string
 	for i, port := range m.Ports {
+		var backend Backend
+		if backends != nil {
+			backend = backends[i]
+		}
+		netdev, err := backend.netdev(port.Name, i)
+		if err != nil {
+			return nil, err
+		}
 		root := fmt.Sprintf("pcie-root-port,id=ogvm-%s-rp,bus=pcie.0,addr=%s,chassis=%d,x-pci-vendor-id=0x%04x,x-pci-device-id=0x%04x",
 			port.Name, port.Slot, 40+i, port.Vendor, port.Device)
 		if strings.HasSuffix(port.Slot, ".0") {
 			root += ",multifunction=on"
 		}
 		args = append(args, "-device", root,
-			"-netdev", fmt.Sprintf("hubport,id=%s,hubid=%d", port.Name, i),
+			"-netdev", netdev,
 			"-device", fmt.Sprintf("igb,netdev=%s,id=%s,bus=ogvm-%s-rp,mac=%s", port.Name, NIC(i), port.Name, macs[i]))
 	}
-	return args
+	return args, nil
 }
 
 // VPD returns the VPD blob that SeaBIOS-VPD publishes to the guest: the
