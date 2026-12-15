@@ -16,6 +16,7 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/listener"
+	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
 // The container's ownership contract. ogvm run starts as root (the image's
@@ -71,9 +72,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	// Under any name: a symlink must not make one of the VM directory's
-	// own directories look like a console directory to give away.
-	if inside(resolve(dir), resolve(consoles)) {
+	if !separate(dir, consoles) {
 		consoles = ""
 	}
 	var groups []uint32
@@ -184,6 +183,28 @@ func searchable(info os.FileInfo, groups []uint32) (string, bool) {
 		return "g", mode&0o010 != 0
 	}
 	return "o", mode&0o001 != 0
+}
+
+// separate reports whether consoles is outside the VM directory dir under
+// every name: by its path, with symlinks resolved, and as a directory (a
+// bind mount of one of dir's own directories is the same directory).
+func separate(dir, consoles string) bool {
+	return !inside(dir, consoles) && !inside(resolve(dir), resolve(consoles)) && !vmDirectory(dir, consoles)
+}
+
+// vmDirectory reports whether path, if it exists, is the VM directory dir
+// or one of its own directories, under any name, such as a bind mount.
+func vmDirectory(dir, path string) bool {
+	info, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	for _, d := range []string{dir, filepath.Join(dir, vmdir.TmpDir), filepath.Join(dir, vmdir.TPMDir), filepath.Join(dir, vmdir.LogsDir)} {
+		if other, err := os.Stat(d); err == nil && os.SameFile(info, other) {
+			return true
+		}
+	}
+	return false
 }
 
 // resolve returns path with the symlinks in its longest existing prefix

@@ -52,6 +52,38 @@ func TestResolve(t *testing.T) {
 	}
 }
 
+func TestSeparate(t *testing.T) {
+	base := t.TempDir()
+	data := filepath.Join(base, "data")
+	etc := filepath.Join(base, "etc")
+	for _, d := range []string{filepath.Join(data, "tmp"), etc, filepath.Join(base, "consoles")} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(data, filepath.Join(base, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(etc, filepath.Join(data, "link")); err != nil {
+		t.Fatal(err)
+	}
+	for path, want := range map[string]bool{
+		filepath.Join(base, "consoles"):        true,
+		filepath.Join(base, "new", "consoles"): true,
+		filepath.Join(data, "consoles"):        false,
+		// Through a symlink to the VM directory.
+		filepath.Join(base, "alias", "tmp"): false,
+		// Through a symlink in it, which the runner user could have made.
+		filepath.Join(data, "link", "private"): false,
+		// The same directory: a bind mount would be.
+		filepath.Join(data, "tmp"): false,
+	} {
+		if got := separate(data, path); got != want {
+			t.Errorf("%s: separate %v, want %v", path, got, want)
+		}
+	}
+}
+
 func TestOwnRefusesASymlink(t *testing.T) {
 	dir := t.TempDir()
 	link := filepath.Join(dir, "link")
