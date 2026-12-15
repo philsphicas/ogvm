@@ -132,7 +132,7 @@ func TestWiring(t *testing.T) {
 	if err := unredirect(tapLink); err != nil {
 		t.Fatal(err)
 	}
-	ipv4 := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: tapLink.Attrs().Index, Parent: ingressParent, Priority: priority, Protocol: unix.ETH_P_IP},
+	ipv4 := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: tapLink.Attrs().Index, Parent: ingressParent, Priority: priority, Handle: handle, Protocol: unix.ETH_P_IP},
 		Actions: []netlink.Action{netlink.NewMirredAction(mustLink(t, "net1").Attrs().Index)}}
 	if err := netlink.FilterAdd(ipv4); err != nil {
 		t.Fatal(err)
@@ -174,7 +174,7 @@ func TestWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	await("net1 renamed", func(s []State) bool { return !s[0].Present })
-	if own, _ := ours(mustLink(t, "old1")); len(own) != 0 {
+	if own, _, _ := ours(mustLink(t, "old1")); len(own) != 0 {
 		t.Fatalf("the renamed interface keeps %v", own)
 	}
 	if err := netlink.LinkDel(mustLink(t, "old1")); err != nil {
@@ -193,7 +193,9 @@ func TestWiring(t *testing.T) {
 	checkFrames(t, "peer1", tap1)
 
 	// A link added later, whose clsact qdisc and filters are someone
-	// else's: they stay, and the link is wired alongside them.
+	// else's: they stay; one that runs before the wiring's would keep
+	// frames from it, so the link is wired only once that goes, alongside
+	// one that runs after.
 	tap2 := openTAP(t, TAPName("net2"))
 	defer tap2.Close()
 	addVeth(t, "tmp2", "peer2", 9500)
@@ -213,6 +215,20 @@ func TestWiring(t *testing.T) {
 	if err := netlink.LinkSetName(tmp2, "net2"); err != nil {
 		t.Fatal(err)
 	}
+	await("net2 refused", func(s []State) bool {
+		return s[1].Present && !s[1].Wired && strings.Contains(s[1].Error, "runs before")
+	})
+	if filters, _ := netlink.FilterList(mustLink(t, "net2"), netlink.HANDLE_MIN_INGRESS); len(filters) != 1 {
+		t.Fatalf("net2's filters: %v", filters)
+	}
+	if err := netlink.FilterDel(drop); err != nil {
+		t.Fatal(err)
+	}
+	later := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: drop.LinkIndex, Parent: netlink.HANDLE_MIN_INGRESS, Priority: 0xc000, Protocol: unix.ETH_P_IP},
+		Actions: []netlink.Action{&netlink.GenericAction{ActionAttrs: netlink.ActionAttrs{Action: netlink.TC_ACT_SHOT}}}}
+	if err := netlink.FilterAdd(later); err != nil {
+		t.Fatal(err)
+	}
 	await("net2 wired", func(s []State) bool { return s[0].Up() && s[1].Up() })
 	checkFrames(t, "peer2", tap2)
 	if filters, _ := netlink.FilterList(mustLink(t, "net2"), netlink.HANDLE_MIN_INGRESS); len(filters) != 2 {
@@ -224,14 +240,30 @@ func TestWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	await("net2 without its TAP", func(s []State) bool { return s[1].Present && !s[1].Wired && strings.Contains(s[1].Error, "is gone") })
-	if own, _ := ours(mustLink(t, "net2")); len(own) != 0 {
+	if own, _, _ := ours(mustLink(t, "net2")); len(own) != 0 {
 		t.Fatalf("net2 keeps %v", own)
 	}
+
+	// A wired net2 renamed net1, while net1 is absent, is unwired from
+	// net2's TAP before it is wired to net1's.
+	if err := netlink.LinkDel(mustLink(t, "net1")); err != nil {
+		t.Fatal(err)
+	}
+	await("net1 gone again", func(s []State) bool { return !s[0].Present })
+	if err := netlink.LinkSetDown(mustLink(t, "net2")); err != nil {
+		t.Fatal(err)
+	}
+	if err := netlink.LinkSetName(mustLink(t, "net2"), "net1"); err != nil {
+		t.Fatal(err)
+	}
+	await("net2, now net1, wired", func(s []State) bool { return s[0].Up() && !s[1].Present })
+	time.Sleep(resync + time.Second)
+	checkFrames(t, "peer2", tap1)
 
 	// Stopping removes the redirects, which would outlive the TAPs.
 	cancel()
 	<-ran
-	if own, _ := ours(mustLink(t, "net1")); len(own) != 0 {
+	if own, _, _ := ours(mustLink(t, "net1")); len(own) != 0 {
 		t.Errorf("net1 keeps %v", own)
 	}
 }

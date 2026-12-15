@@ -171,9 +171,10 @@ type Wirer struct {
 	failed map[string]failure
 	// noted are the interfaces already reported as not connected.
 	noted map[string]bool
-	// stale maps a port to interfaces it was wired with whose redirect
-	// to its TAP is not yet removed; the port is not wired meanwhile.
-	stale map[string][]int
+	// stale maps interfaces that were wired, and no longer are, to their
+	// port, until their redirect is removed; meanwhile, neither that port
+	// nor the interface is wired again.
+	stale map[int]string
 }
 
 type pair struct{ link, tap int }
@@ -192,7 +193,7 @@ var retry = 30 * time.Second
 // port's interface to the port's TAP; without, it only reports them.
 func New(ports []string, taps TAPs, logf func(string, ...any)) *Wirer {
 	return &Wirer{ports: ports, taps: taps, privileged: taps != nil, logf: logf,
-		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[string][]int{}}
+		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[int]string{}}
 }
 
 // Reconcile wires each port whose interface is present and not yet wired,
@@ -209,30 +210,37 @@ func (w *Wirer) Reconcile() ([]State, error) {
 		byIndex[l.Attrs().Index] = l
 	}
 	w.noteOthers(byName)
+	tapOf := func(p string) netlink.Link {
+		if index, ok := w.taps[p]; ok {
+			return byIndex[index]
+		}
+		return nil
+	}
+	// First, every port whose interface is gone, or another has its name
+	// (as when net2 is renamed net1), or whose TAP is gone, is unwired:
+	// an old interface still there must not reach the VM any more, nor
+	// lead to a TAP that is gone. Only then is anything wired.
+	for _, p := range w.ports {
+		old, ok := w.wired[p]
+		link, tap := byName[p], tapOf(p)
+		if ok && (link == nil || link.Attrs().Index != old.link || tap == nil || tap.Attrs().Index != old.tap) {
+			delete(w.wired, p)
+			w.stale[old.link] = p
+			if tap != nil {
+				_ = unredirect(tap)
+			}
+		}
+	}
+	w.unwireStale()
 	states := make([]State, len(w.ports))
 	for i, p := range w.ports {
-		var tap netlink.Link
-		if index, ok := w.taps[p]; ok {
-			tap = byIndex[index]
-		}
-		states[i] = w.reconcile(p, byName[p], tap)
+		states[i] = w.reconcile(p, byName[p], tapOf(p))
 	}
 	return states, nil
 }
 
 func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 	s := State{Port: p}
-	if old, ok := w.wired[p]; ok && (link == nil || link.Attrs().Index != old.link || tap == nil || tap.Attrs().Index != old.tap) {
-		// The interface is gone, or another has its name, or the TAP is
-		// gone: an old interface still there (renamed) must not reach
-		// the VM any more, nor lead to a TAP that is gone.
-		delete(w.wired, p)
-		w.stale[p] = append(w.stale[p], old.link)
-		if tap != nil {
-			_ = unredirect(tap)
-		}
-	}
-	w.unwireStale(p)
 	if link == nil {
 		delete(w.failed, p)
 		return s
@@ -247,11 +255,13 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		s.Error = "its TAP " + TAPName(p) + ", which QEMU uses, is gone"
 		return s
 	}
-	if len(w.stale[p]) > 0 {
-		s.Error = fmt.Sprintf("an earlier interface (index %d) still leads to the VM, and its redirect cannot be removed", w.stale[p][0])
-		return s
-	}
 	current := pair{attrs.Index, tap.Attrs().Index}
+	for index, port := range w.stale {
+		if port == p || index == current.link {
+			s.Error = fmt.Sprintf("an interface wired before (index %d) still has its redirect, which cannot be removed", index)
+			return s
+		}
+	}
 	// Wired once is not enough: the redirects must still be there.
 	if w.wired[p] != current || !redirects(link, tap) || !redirects(tap, link) {
 		if f, ok := w.failed[p]; ok && f.link == current.link && time.Since(f.at) < retry {
@@ -261,7 +271,7 @@ func (w *Wirer) reconcile(p string, link, tap netlink.Link) State {
 		if err := wire(link, tap); err != nil {
 			// Nothing half-wired stays.
 			if unredirect(link) != nil {
-				w.stale[p] = append(w.stale[p], current.link)
+				w.stale[current.link] = p
 			}
 			_ = unredirect(tap)
 			s.Error = err.Error()
@@ -341,9 +351,22 @@ func wire(link, tap netlink.Link) error {
 	return redirect(tap, link)
 }
 
-// priority is the priority of the wiring's filters: a filter at it on an
-// interface's ingress is the wiring's; any other is left alone.
-const priority = 0x4f47
+// The wiring's filters have this priority and handle, and are a matchall
+// with one mirred redirect: nothing else is the wiring's to remove.
+const (
+	priority = 0x4f47
+	handle   = 0x4f47
+)
+
+// isOurs reports whether f is one of the wiring's filters.
+func isOurs(f netlink.Filter) bool {
+	m, ok := f.(*netlink.MatchAll)
+	if !ok || m.Priority != priority || m.Handle != handle || len(m.Actions) != 1 {
+		return false
+	}
+	r, ok := m.Actions[0].(*netlink.MirredAction)
+	return ok && r.MirredAction == netlink.TCA_EGRESS_REDIR
+}
 
 // ingressParent is the parent of an ingress qdisc's filters.
 var ingressParent = netlink.MakeHandle(0xffff, 0)
@@ -374,29 +397,34 @@ func hook(link netlink.Link, add bool) (uint32, bool, error) {
 	return ingressParent, true, nil
 }
 
-// ours returns the wiring's filters on link's ingress.
-func ours(link netlink.Link) ([]netlink.Filter, error) {
+// ours returns the wiring's filters on link's ingress and, as conflict,
+// why not every frame would reach them: someone else's filter that runs
+// before them, or at their priority.
+func ours(link netlink.Link) (own []netlink.Filter, conflict, err error) {
 	parent, ok, err := hook(link, false)
 	if err != nil || !ok {
-		return nil, err
+		return nil, nil, err
 	}
 	filters, err := netlink.FilterList(link, parent)
 	if err != nil {
-		return nil, fmt.Errorf("listing the ingress filters of %s: %w", link.Attrs().Name, err)
+		return nil, nil, fmt.Errorf("listing the ingress filters of %s: %w", link.Attrs().Name, err)
 	}
-	var own []netlink.Filter
 	for _, f := range filters {
-		if f.Attrs().Priority == priority {
+		switch {
+		case isOurs(f):
 			own = append(own, f)
+		case f.Attrs().Priority <= priority && conflict == nil:
+			conflict = fmt.Errorf("%s has an ingress filter of someone else's, at priority %d, which runs before the wiring's (%d)", link.Attrs().Name, f.Attrs().Priority, priority)
 		}
 	}
-	return own, nil
+	return own, conflict, nil
 }
 
 // unredirect removes the wiring's filters from link's ingress, wherever
 // they lead, and nothing else.
 func unredirect(link netlink.Link) error {
-	own, err := ours(link)
+	// Someone else's filters are no reason not to remove the wiring's.
+	own, _, err := ours(link)
 	if err != nil {
 		return err
 	}
@@ -414,12 +442,15 @@ func redirect(from, to netlink.Link) error {
 	if err := unredirect(from); err != nil {
 		return err
 	}
+	if _, conflict, err := ours(from); err != nil || conflict != nil {
+		return errors.Join(err, conflict)
+	}
 	parent, _, err := hook(from, true)
 	if err != nil {
 		return err
 	}
 	filter := &netlink.MatchAll{
-		FilterAttrs: netlink.FilterAttrs{LinkIndex: from.Attrs().Index, Parent: parent, Priority: priority, Protocol: unix.ETH_P_ALL},
+		FilterAttrs: netlink.FilterAttrs{LinkIndex: from.Attrs().Index, Parent: parent, Priority: priority, Handle: handle, Protocol: unix.ETH_P_ALL},
 		Actions:     []netlink.Action{netlink.NewMirredAction(to.Attrs().Index)},
 	}
 	if err := netlink.FilterAdd(filter); err != nil {
@@ -431,8 +462,9 @@ func redirect(from, to netlink.Link) error {
 // redirects reports whether the wiring's filter on from's ingress
 // redirects every frame, of every protocol, to to.
 func redirects(from, to netlink.Link) bool {
-	own, err := ours(from)
-	if err != nil || len(own) != 1 {
+	own, conflict, err := ours(from)
+	if err != nil || conflict != nil || len(own) != 1 {
+		// Missing, doubled, or preempted.
 		return false
 	}
 	m, ok := own[0].(*netlink.MatchAll)
@@ -446,32 +478,30 @@ func redirects(from, to netlink.Link) bool {
 // addrGenModeNone is IN6_ADDR_GEN_MODE_NONE: no IPv6 link-local address.
 const addrGenModeNone = 1
 
-// unwireStale removes the redirects of interfaces port p was wired with
-// before, as far as it can.
-func (w *Wirer) unwireStale(p string) {
-	var left []int
-	for _, index := range w.stale[p] {
-		if link, err := netlink.LinkByIndex(index); err == nil && unredirect(link) != nil {
-			left = append(left, index)
+// unwireStale removes the redirects of interfaces wired before, as far as
+// it can; an interface is forgotten only once its redirect is gone, or it
+// is.
+func (w *Wirer) unwireStale() {
+	for index := range w.stale {
+		link, err := netlink.LinkByIndex(index)
+		var gone netlink.LinkNotFoundError
+		switch {
+		case errors.As(err, &gone):
+			delete(w.stale, index)
+		case err == nil && unredirect(link) == nil:
+			delete(w.stale, index)
 		}
 	}
-	if len(left) == 0 {
-		delete(w.stale, p)
-		return
-	}
-	w.stale[p] = left
 }
 
 // unwire removes the redirects from the interfaces it wired, which outlive
 // their TAPs.
 func (w *Wirer) unwire() {
 	for p, pair := range w.wired {
-		w.stale[p] = append(w.stale[p], pair.link)
+		w.stale[pair.link] = p
 		delete(w.wired, p)
 	}
-	for p := range w.stale {
-		w.unwireStale(p)
-	}
+	w.unwireStale()
 }
 
 // resync is how often Run reconciles without a link event.
