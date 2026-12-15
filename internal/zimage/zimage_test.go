@@ -105,6 +105,27 @@ func TestParse(t *testing.T) {
 	if _, err := Parse(zImage(t, damaged)); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Errorf("an archive damaged before its init: %v", err)
 	}
+	// So is one whose first member's name is cut short.
+	cut := newcEntry("bin", 0o40755, nil)
+	copy(cut[94:102], "00000003")
+	if _, err := Parse(zImage(t, append(cut, archive("init")...))); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("an archive whose first name is cut short: %v", err)
+	}
+	// A name longer than a path can be is not scanned.
+	long0 := newcEntry(strings.Repeat("n", 5000), 0o100644, nil)
+	if _, err := Parse(zImage(t, append(long0, archive("init")...))); err == nil {
+		t.Error("an overlong name was accepted")
+	}
+	// Archives that follow one another, NULs apart, are one initramfs to
+	// Linux, so the initramfs must not be one of them.
+	for name, image := range map[string][]byte{
+		"before": append(append(archive("bin"), make([]byte, 8)...), initramfs...),
+		"after":  append(append(initramfs, make([]byte, 4)...), archive("bin")...),
+	} {
+		if _, err := Parse(zImage(t, image)); err == nil || !strings.Contains(err.Error(), "several") {
+			t.Errorf("an archive %s the initramfs: %v", name, err)
+		}
+	}
 	// So is one without a trailer, which is walked once.
 	var long []byte
 	for range 10000 {
@@ -116,6 +137,26 @@ func TestParse(t *testing.T) {
 	}
 	if d := time.Since(start); d > 2*time.Second {
 		t.Errorf("parsing an archive without a trailer took %v", d)
+	}
+	// Streams that are not the kernel count against one budget.
+	var decoys bytes.Buffer
+	for range 9 {
+		w := gzip.NewWriter(&decoys)
+		if _, err := w.Write(make([]byte, 64<<20)); err != nil {
+			t.Fatal(err)
+		}
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Parse(append(decoys.Bytes(), zImage(t, initramfs)...)); err == nil || !strings.Contains(err.Error(), "too much") {
+		t.Errorf("decoy streams: %v", err)
+	}
+	// So do what false headers read: here each claims 64 KiB of extra
+	// fields, which run into the next ones.
+	headers := bytes.Repeat([]byte{0x1f, 0x8b, 0x08, 0x04, 1, 1, 1, 1, 1, 1, 0xff, 0xff}, 12000)
+	if _, err := Parse(append(headers, zImage(t, initramfs)...)); err == nil || !strings.Contains(err.Error(), "too much") {
+		t.Errorf("false headers: %v", err)
 	}
 	// The gzip stream must be complete.
 	z := zImage(t, initramfs)
