@@ -1233,6 +1233,46 @@ func TestStartupConfigChangesRootPassword(t *testing.T) {
 	}
 }
 
+func TestStartupConfigUnconfirmedLogoutAfterTheImport(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importSetsPassword = "Lab-Root9"
+	g.ignoreLogout = true
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	var open *ShellOpenError
+	if !errors.As(err, &open) || got.Complete || !got.StartupConfigApplied || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+	// The next boot finds root's password changed, and is done.
+	g = rebooted(t, g)
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err != nil || !got.Complete || !got.StartupConfigApplied || got.StartupConfigPartial || len(g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(g.imported))
+	}
+}
+
+func TestStartupConfigResumedOnceDecided(t *testing.T) {
+	// The import was recorded applied, or partly, before the logout:
+	// resumed, nothing is copied, imported or restored again. Applied, the
+	// copies are removed; partly, the saved configuration stays, to restore
+	// by hand.
+	for _, applied := range []bool{true, false} {
+		g := startupGuest(t, "Opengear1")
+		g.imported = [][]byte{startupConfig}
+		snapshot := filepath.Join(g.etc, filepath.Base(guestSnapshot))
+		if err := os.WriteFile(snapshot, []byte("0"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		progress := beforeStartupConfig
+		progress.StartupConfig = startupConfigSum()
+		progress.StartupConfigApplied, progress.StartupConfigPartial = applied, !applied
+		got, _, err := runGuest(t, g, startupPlan, progress)
+		_, statErr := os.Stat(snapshot)
+		if err != nil || !got.Complete || len(g.imported) != 1 || applied != os.IsNotExist(statErr) {
+			t.Fatalf("applied %v: got %v, progress %+v, imported %d, saved configuration: %v", applied, err, got, len(g.imported), statErr)
+		}
+	}
+}
+
 func TestStartupConfigRefused(t *testing.T) {
 	g := startupGuest(t, "Opengear1")
 	g.importRefuses = true
