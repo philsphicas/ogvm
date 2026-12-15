@@ -774,10 +774,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		if good {
 			failures = 0
-		} else if failures++; failures >= 3 {
-			return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			r.logf("the guest rebooted; starting it again")
+		} else {
+			if failures++; failures >= 3 {
+				return errors.New("the guest rebooted three times without marking its boot slot good; stopping")
+			}
+			r.logf("the guest rebooted before the firmware marked %s booted; starting it again, from the slot its boot order now picks", slot)
 		}
-		r.logf("the guest rebooted; starting it again")
 		r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
 	}
 }
@@ -1008,7 +1011,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	for i := range m.model.Ports {
 		machine.MACs = append(machine.MACs, m.vm.MAC(i))
 	}
-	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, sel.Version)
+	version := sel.Version
+	if version == "" {
+		version = "unknown"
+	}
+	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, version)
 	switch m.model.Platform {
 	case model.OM2200:
 		machine.BIOS, machine.VPD = m.bios, filepath.Join(m.rundir, "vpd.bin")
@@ -1018,10 +1025,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	case model.CM8100:
 		release := ""
 		if machine.Kernel, machine.Initrd, release, err = r.stageKernel(m, sel.Kernel); err != nil {
-			return 0, "", err
+			// As after an upgrade to a firmware with a new kernel.
+			return 0, "", fmt.Errorf("booting %s (firmware %s): %w", sel.Slot, version, err)
 		}
 		machine.DeviceTree, machine.UplinkMAC = m.deviceTree, m.vm.MAC(uplinkMAC)
-		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, sel.Version, release)
+		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, version, release)
 	}
 	if m.spec.KernelOptions != "" {
 		machine.Append += " " + m.spec.KernelOptions
@@ -1173,10 +1181,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	started = true
+	other := &vmdir.SlotStatus{Name: sel.Other.Name, FirmwareVersion: sel.Other.Version, State: sel.Other.State.Describe()}
 	r.publish(func(s *vmdir.Status) {
 		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
+		s.BootNote, s.OtherSlot = sel.Note, other
 	})
-	r.logf("%s; serial log %s", booting, serialLog.path)
+	note := ""
+	if sel.Note != "" {
+		note = ": " + sel.Note
+	}
+	r.logf("%s%s; serial log %s", booting, note, serialLog.path)
 
 	reason := ""
 	var linksChanged <-chan struct{}

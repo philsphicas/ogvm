@@ -273,8 +273,14 @@ func TestStatusLiveness(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := WriteStatus(dir, &Status{PID: os.Getpid(), PIDStart: start, BootID: BootID(), PIDNamespace: PIDNamespace(), State: StateRunning, Error: strings.Repeat("x", 100000)}); err != nil {
+	long := strings.Repeat("x", 100000)
+	other := &SlotStatus{Name: "platypus_1", FirmwareVersion: long, State: long}
+	if err := WriteStatus(dir, &Status{PID: os.Getpid(), PIDStart: start, BootID: BootID(), PIDNamespace: PIDNamespace(), State: StateRunning,
+		Error: long, BootNote: long, OtherSlot: other}); err != nil {
 		t.Fatal(err)
+	}
+	if other.State != long {
+		t.Fatal("WriteStatus changed the caller's slot")
 	}
 	s, err := ReadStatus(dir)
 	if err != nil || !s.Alive() {
