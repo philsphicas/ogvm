@@ -593,19 +593,12 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
-	// Ports first: nothing is recorded for a run that fails anyway.
-	if err := r.settings.CheckPorts(m.model); err != nil {
-		return err
-	}
 	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
 	}
-	// The provisioning plan is checked before anything is recorded for
-	// a run that fails anyway, and before wiring, which changes the
-	// container's interfaces.
-	if err := r.planProvisioning(m); err != nil {
-		return err
-	}
+	// The resources are recorded first: a VM from an earlier ogvm gets
+	// those a successful run would record, while its last run's status,
+	// which they may come from, is still there.
 	if vm.Resources == nil {
 		if m.cpus, m.mem, err = r.lastRun(m.spec, m.cpus, m.mem); err != nil {
 			return err
@@ -617,6 +610,14 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		*vm = next
 		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
+	}
+	// The settings are checked before wiring, which changes the
+	// container's interfaces.
+	if err := r.settings.CheckPorts(m.model); err != nil {
+		return err
+	}
+	if err := r.planProvisioning(m); err != nil {
+		return err
 	}
 	if err := r.wire(m); err != nil {
 		return err

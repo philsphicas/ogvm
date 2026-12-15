@@ -231,6 +231,7 @@ func TestPrepareChecksPortsFirst(t *testing.T) {
 	for env, want := range map[string]string{
 		"OGVM_NET4_ADDR":    "net1-net3",
 		"OGVM_NET1_GATEWAY": "needs OGVM_NET1_ADDR",
+		config.EnvHostname:  "not a valid hostname",
 	} {
 		r, _ := testRunner(t, map[string]string{config.EnvModel: "OM2248-10G", env: "10.0.0.1"})
 		if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), want) {
