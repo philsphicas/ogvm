@@ -124,6 +124,9 @@ func (r *runner) wireContainerNAT(m *machine) error {
 // checkContainerNAT checks that QEMU, as this user, can listen on the
 // container NAT port's forwards, if there is one.
 func (r *runner) checkContainerNAT(m model.Model) error {
+	if !r.inContainer {
+		return nil
+	}
 	for i := range m.Ports {
 		if r.settings.Ports[i+1].Link.Kind != config.LinkNAT {
 			continue

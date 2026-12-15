@@ -238,6 +238,7 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 			t.Fatal(err)
 		}
 		r, _ := testRunner(t, tc.env)
+		r.inContainer = true
 		r.links = conn.(*net.UnixConn)
 		r.hello()
 		_ = r.links.Close()
@@ -479,7 +480,7 @@ func TestWireContainerNAT(t *testing.T) {
 	}
 }
 
-func TestHelloNotWhenNATCannotListen(t *testing.T) {
+func TestNothingWhenNATCannotListen(t *testing.T) {
 	l, err := net.Listen("tcp4", "0.0.0.0:0")
 	if err != nil {
 		t.Skip(err)
@@ -499,11 +500,20 @@ func TestHelloNotWhenNATCannotListen(t *testing.T) {
 		t.Fatal(err)
 	}
 	r, _ := testRunner(t, map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"})
+	r.inContainer = true
 	r.links = conn.(*net.UnixConn)
 	r.hello()
 	_ = r.links.Close()
 	if n, _ := supervisor.Read(make([]byte, 4096)); n > 0 {
 		t.Fatal("hello sent for a start that will fail")
+	}
+	// Nor is anything prepared.
+	r.links = nil
+	if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), "cannot listen on the container's TCP port") {
+		t.Fatal(err)
+	}
+	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
+		t.Fatalf("prepared %v", entries)
 	}
 }
 
