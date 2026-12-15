@@ -102,13 +102,33 @@ var containerForwards = []qemu.Forward{{Host: 22, Guest: 22}, {Host: 443, Guest:
 // wireContainerNAT gives the container's NAT port, if any, QEMU's NAT,
 // listening on all of the container's addresses.
 func (r *runner) wireContainerNAT(m *machine) error {
+	if err := r.checkContainerNAT(m.model); err != nil {
+		return err
+	}
 	for i := range m.ports {
 		if r.settings.Ports[i+1].Link.Kind != config.LinkNAT {
 			continue
 		}
 		nat := &qemu.NAT{Subnet: qemu.NATSubnet(i), Listen: netip.IPv4Unspecified(), Forwards: containerForwards}
-		for _, f := range nat.Forwards {
-			if err := checkForward(nat.Listen, f.Host); err != nil {
+		if overlap := overlapping(nat.Subnet); overlap != "" {
+			r.logf("warning: %s: the NAT subnet %s overlaps the container's address %s: the guest cannot reach that network through it", m.ports[i].name, nat.Subnet, overlap)
+		}
+		m.ports[i].backend = qemu.Backend{NAT: nat}
+		m.ports[i].link = fmt.Sprintf("NAT %s, SSH on the container's port %d, HTTPS on its port %d", nat.Subnet, nat.Forwards[0].Host, nat.Forwards[1].Host)
+		m.ports[i].linked = true
+	}
+	return nil
+}
+
+// checkContainerNAT checks that QEMU, as this user, can listen on the
+// container NAT port's forwards, if there is one.
+func (r *runner) checkContainerNAT(m model.Model) error {
+	for i := range m.Ports {
+		if r.settings.Ports[i+1].Link.Kind != config.LinkNAT {
+			continue
+		}
+		for _, f := range containerForwards {
+			if err := checkForward(netip.IPv4Unspecified(), f.Host); err != nil {
 				err = fmt.Errorf("%s: QEMU, as UID %d, cannot listen on the container's TCP port %d: %w", config.EnvNet(i+1, "LINK"), os.Getuid(), f.Host, err)
 				if errors.Is(err, unix.EACCES) {
 					err = fmt.Errorf("%w; ports below 1024 need net.ipv4.ip_unprivileged_port_start=0 in the container (Docker's default; docker run --sysctl sets it)", err)
@@ -116,11 +136,25 @@ func (r *runner) wireContainerNAT(m *machine) error {
 				return err
 			}
 		}
-		m.ports[i].backend = qemu.Backend{NAT: nat}
-		m.ports[i].link = fmt.Sprintf("NAT %s, SSH on the container's port %d, HTTPS on its port %d", nat.Subnet, nat.Forwards[0].Host, nat.Forwards[1].Host)
-		m.ports[i].linked = true
 	}
 	return nil
+}
+
+// overlapping returns an address of this network namespace's in subnet,
+// or "" if it has none.
+func overlapping(subnet netip.Prefix) string {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return ""
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok {
+			if p, err := netip.ParsePrefix(n.String()); err == nil && p.Overlaps(subnet) {
+				return p.String()
+			}
+		}
+	}
+	return ""
 }
 
 // containerPorts returns the names of the ports that follow the
@@ -154,7 +188,7 @@ func (r *runner) hello() {
 		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
-	if err != nil || r.settings.CheckPorts(m) != nil {
+	if err != nil || r.settings.CheckPorts(m) != nil || r.checkContainerNAT(m) != nil {
 		return
 	}
 	if !provisioning.Complete && !r.optingOut(provisioning) {

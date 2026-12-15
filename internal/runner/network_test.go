@@ -211,6 +211,10 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 }
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
+	// Any free ports, for the NAT port's forwards.
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: 0, Guest: 22}, {Host: 0, Guest: 443}}
 	for _, tc := range []struct {
 		env map[string]string
 		// ports are those the hello names; empty for no hello.
@@ -472,5 +476,42 @@ func TestWireContainerNAT(t *testing.T) {
 	}
 	if mach.ports[0].backend.NAT != nil || mach.ports[0].linked {
 		t.Fatalf("%+v", mach.ports[0])
+	}
+}
+
+func TestHelloNotWhenNATCannotListen(t *testing.T) {
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = l.Close() }()
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: l.Addr().(*net.TCPAddr).Port, Guest: 22}, {Host: 443, Guest: 443}}
+	supervisor, theirs, err := netwire.Pair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = supervisor.Close() }()
+	conn, err := net.FileConn(theirs)
+	_ = theirs.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, _ := testRunner(t, map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"})
+	r.links = conn.(*net.UnixConn)
+	r.hello()
+	_ = r.links.Close()
+	if n, _ := supervisor.Read(make([]byte, 4096)); n > 0 {
+		t.Fatal("hello sent for a start that will fail")
+	}
+}
+
+func TestOverlapping(t *testing.T) {
+	if got := overlapping(netip.MustParsePrefix("127.0.0.0/24")); got != "127.0.0.1/8" {
+		t.Fatal(got)
+	}
+	if got := overlapping(netip.MustParsePrefix("192.0.2.0/24")); got != "" {
+		t.Fatal(got)
 	}
 }
