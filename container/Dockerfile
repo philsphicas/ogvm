@@ -19,12 +19,20 @@ COPY cmd cmd
 COPY internal internal
 ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION}" -o /out/ogvm ./cmd/ogvm
-# The licenses of the Go modules built into ogvm.
+# The license notices of Go, of the modules vendored into Go (such as its
+# OpenSSL backend) and of the Go modules built into ogvm.
 RUN set -eu; \
-    go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/ogvm | sort -u | \
+    goroot=$(go env GOROOT); \
+    vendored=$(sed -n 's/^# \([^ ]*\) [^ ]*$/\1/p' "$goroot/src/vendor/modules.txt"); \
+    test -n "$vendored"; \
+    modules=$(go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' ./cmd/ogvm | sort -u); \
+    { echo "go $goroot"; \
+      for m in $vendored; do echo "go/vendor/$m $goroot/src/vendor/$m"; done; \
+      echo "$modules"; } | \
     while read -r path dir; do \
       mkdir -p "/out/licenses/$path"; \
       cp "$dir"/LICENSE* "/out/licenses/$path/"; \
+      for f in "$dir"/NOTICE* "$dir"/PATENTS*; do if [ -e "$f" ]; then cp "$f" "/out/licenses/$path/"; fi; done; \
     done
 
 FROM --platform=linux/amd64 ${GO_IMAGE} AS assets

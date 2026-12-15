@@ -1,0 +1,189 @@
+name: Release
+
+# A v* tag (vX.Y.Z, or vX.Y.Z-PRE) publishes a candidate: the image
+# ghcr.io/OWNER/ogvm:X.Y.Z and a GitHub release (marked as a pre-release)
+# with the binary from that image. candidate then names the newest X.Y.Z
+# release's image. latest and X.Y move only when the promote workflow is
+# run with a candidate's digest, once it has passed the firmware tests.
+#
+# A version is published once: its GitHub release is the record. A release,
+# or a draft of one, is never changed: a run stops if the tag has either.
+# An image without a release was never published (nor can it be promoted),
+# so a rerun after a failure builds and pushes it again; a draft that a
+# failed upload left must be deleted by hand first. Each run checks that
+# the tag still names the commit it built before pushing or publishing.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+# Explicitly bash: -e and pipefail.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # the GitHub release
+      packages: write # the image
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Version
+        id: version
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'; then
+            echo "::error::release tags are vX.Y.Z or vX.Y.Z-PRE, not $GITHUB_REF_NAME"
+            exit 1
+          fi
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_OUTPUT"
+      - name: Log in to the registry
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: printf '%s\n' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build the image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The tag's releases, drafts included; an API error stops the run.
+          drafts=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\") | .draft")
+          if printf '%s\n' "$drafts" | grep -qx false; then
+            echo "::error::$GITHUB_REF_NAME is published already; a release is never changed"
+            exit 1
+          fi
+          # A draft may be a maintainer's, or one a run that failed while
+          # uploading left: it is never removed here.
+          if printf '%s\n' "$drafts" | grep -qx true; then
+            echo "::error::$GITHUB_REF_NAME has a draft release: keep what you need from it, delete it, then run this again"
+            exit 1
+          fi
+          docker build -f container/Dockerfile --build-arg VERSION="$VERSION" \
+            --label org.opencontainers.image.version="$VERSION" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            -t "$IMAGE:$VERSION" .
+          test "$(docker run --rm "$IMAGE:$VERSION" version)" = "ogvm $VERSION"
+          # The binary, exactly as in the image.
+          container=$(docker create "$IMAGE:$VERSION")
+          docker cp "$container:/usr/local/bin/ogvm" "ogvm-$VERSION-linux-amd64"
+          test "$("./ogvm-$VERSION-linux-amd64" version)" = "ogvm $VERSION"
+          # The license notices of ogvm and of what is built into it.
+          docker cp "$container:/usr/share/doc/ogvm" "ogvm-$VERSION-licenses"
+          docker rm "$container" >/dev/null
+          tar -czf "ogvm-$VERSION-licenses.tar.gz" "ogvm-$VERSION-licenses"
+      - name: Push the image
+        id: push
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+        run: |
+          # The tag must still name the commit built here.
+          tag=refs/tags/$GITHUB_REF_NAME
+          commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA"
+            exit 1
+          fi
+          # The digest this push wrote, not what the tag names afterwards.
+          docker push "$IMAGE:$VERSION" | tee push.log
+          digest=$(sed -nE 's/^.*: digest: (sha256:[0-9a-f]{64}) size: [0-9]+$/\1/p' push.log)
+          printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'
+          echo "digest=$digest" >>"$GITHUB_OUTPUT"
+      - name: Publish the release
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          IMAGE: ${{ steps.version.outputs.image }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          binary=ogvm-$VERSION-linux-amd64
+          licenses=ogvm-$VERSION-licenses.tar.gz
+          sha256sum "$binary" "$licenses" >SHA256SUMS
+          {
+            case $VERSION in
+            *-*) echo "A pre-release: its image is never promoted to \`latest\`." ;;
+            *) echo "A release candidate: its image is promoted to \`latest\` and \`$(echo "$VERSION" | cut -d. -f1,2)\` once it has passed the firmware tests." ;;
+            esac
+            echo
+            echo "**Image:** \`$IMAGE:$VERSION\`, digest \`$DIGEST\`:"
+            echo
+            echo '```'
+            echo "docker pull $IMAGE@$DIGEST"
+            echo '```'
+            echo
+            echo "**Binary:** \`$binary\`, the image's ogvm, for x86-64 Linux with glibc and OpenSSL 3 (\`libcrypto.so.3\`), under the MIT license in \`LICENSE\`; \`$licenses\` holds the license notices of ogvm, Go and the Go modules built into it. It runs VMs with an asset store, such as one made with \`make assets\`."
+            echo
+            echo "**Corresponding source** of what the image holds besides ogvm (also pinned in \`internal/assets/assets.txt\`):"
+            echo
+            # Each asset's release, which carries its source.
+            awk '$1 == "qemu" || $1 == "bios" || $1 == "kernel" { print $3 }' internal/assets/assets.txt |
+              sed -E 's#/releases/download/([^/]+)/.*#/releases/tag/\1#' | sort -u | sed 's/^/- /'
+            echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
+          } >notes.md
+          # A draft first, with the assets: gh would delete a draft of its
+          # own if an upload failed, and a draft is never removed here.
+          # The binary's license notices go with it.
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "ogvm $VERSION" --notes-file notes.md \
+            --prerelease --latest=false "$binary" "$licenses" SHA256SUMS LICENSE
+          # Published only if the tag still names the commit built here.
+          tag=refs/tags/$GITHUB_REF_NAME
+          commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
+          if [ "$commit" != "$GITHUB_SHA" ]; then
+            echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA; its draft release is left as it is"
+            exit 1
+          fi
+          # This run's draft, by its ID, and only while it is still a draft.
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\" and .draft) | .id")
+          if ! printf '%s\n' "$id" | grep -Eqx '[0-9]+'; then
+            echo "::error::$GITHUB_REF_NAME does not have exactly one draft release; it is left as it is"
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq .draft)" = true
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+            -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
+
+  candidate:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    # One at a time, for all versions. Each run recomputes candidate from
+    # the releases, so a run replaced while waiting loses nothing.
+    concurrency:
+      group: release-candidate
+    steps:
+      - name: Point candidate at the newest release
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}
+          printf '%s\n' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # Published releases, not drafts; pre-releases are never
+          # candidates.
+          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+          newest=$(printf '%s\n' "$tags" | { grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' || true; } | sort -V | tail -n 1)
+          if [ -z "$newest" ]; then
+            echo "no release yet: candidate is left as it is"
+            exit 0
+          fi
+          # The digest the release recorded, not what the version's tag
+          # names now.
+          digest=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$newest" --jq .body | tr -d '\r' |
+            sed -nE "s#^docker pull $image@(sha256:[0-9a-f]{64})\$#\1#p")
+          printf '%s\n' "$digest" | grep -Eqx 'sha256:[0-9a-f]{64}'
+          docker buildx imagetools create --prefer-index=false -t "$image:candidate" "$image@$digest"
+          echo "candidate: $newest ($digest)" >>"$GITHUB_STEP_SUMMARY"

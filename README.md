@@ -516,6 +516,20 @@ IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/operations_manager-22.11.0-production-sign
   OGVM_UPGRADE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/upgrade.sh [SCENARIO...]
 ```
 
+## Releases
+
+A release tag, `vX.Y.Z`, publishes a candidate: the image `ghcr.io/philsphicas/ogvm:X.Y.Z`
+and a GitHub release, marked as a pre-release, with the image's `ogvm` binary (x86-64 Linux
+with glibc and OpenSSL 3), its license notices and links to the source of the image's
+assets. `candidate` names the newest release's image. The image is built for x86-64 only,
+as its assets are. A version is published once: its release is never changed.
+
+Once a candidate has passed the firmware tests, the Promote workflow, run by hand with the
+candidate's image digest, moves `latest` and `X.Y` to that image and makes its release the
+latest. Only a digest that a release tag published can be promoted; pre-release tags
+(`vX.Y.Z-PRE`) are published but never become `candidate` or promoted. Pin images by
+digest.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS, Linux kernels
