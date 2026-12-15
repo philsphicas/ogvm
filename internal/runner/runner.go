@@ -194,21 +194,26 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err := r.checkPaths(consoles); err != nil {
 		return err
 	}
-	r.hello()
 	// Refuse an unrelated directory, or a golden image (typically
-	// read-only), before creating the lock in it; open checks again under
-	// the lock.
+	// read-only), before changing anything: the container's networking
+	// (hello) or the directory (the lock). open checks again under the
+	// lock.
 	if state, unexpected, err := vmdir.Inspect(r.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	} else if err == nil && state == vmdir.Unrelated {
 		return unrelated(r.dir, unexpected)
 	} else if err == nil && state == vmdir.Complete {
-		if vm, err := vmdir.Load(r.dir); err == nil {
-			if err := refuseGolden(r.dir, vm); err != nil {
-				return err
-			}
+		vm, err := vmdir.Load(r.dir)
+		if err != nil {
+			return err
+		}
+		// One being made may be running: the lock tells, and open
+		// refuses it under the lock.
+		if vm.Golden != nil && vm.Golden.State == vmdir.GoldenMade {
+			return refuseGolden(r.dir, vm)
 		}
 	}
+	r.hello()
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return err
 	}

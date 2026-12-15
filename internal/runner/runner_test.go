@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"math/big"
 	"os"
@@ -904,15 +905,30 @@ func TestGoldenImagesNeverRun(t *testing.T) {
 		if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "golden image") {
 			t.Fatalf("%s: %v", golden.State, err)
 		}
-		// Run refuses it before taking the lock, which it would create.
-		var log bytes.Buffer
-		err = Run(context.Background(), Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: &log})
-		if err == nil || !strings.Contains(err.Error(), "golden image") {
-			t.Fatalf("%s: Run: %v", golden.State, err)
+		options := Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: io.Discard}
+		if golden.State == vmdir.GoldenMaking {
+			// One being made may still be running: Run says so, rather
+			// than that its making did not finish.
+			lock, err := vmdir.Lock(r.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Run(context.Background(), options); !errors.Is(err, vmdir.ErrLocked) {
+				t.Fatalf("a running making: %v", err)
+			}
+			lock.Close()
+			if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "did not finish") {
+				t.Fatalf("an interrupted making: %v", err)
+			}
+			continue
 		}
-		// Nothing changed: not even the status or the lock.
+		// Run refuses a made one before taking the lock, which it would
+		// create in a directory that is typically read-only.
+		if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("Run: %v", err)
+		}
 		if after, err := os.ReadDir(r.dir); err != nil || len(after) != len(before) {
-			t.Fatalf("%s: the directory changed: %v", golden.State, err)
+			t.Fatalf("the directory changed: %v", err)
 		}
 	}
 }

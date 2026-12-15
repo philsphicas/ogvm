@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"time"
@@ -369,7 +370,7 @@ func (vm *VM) validateGolden() error {
 		return fmt.Errorf("schema %d with a golden image record", vm.Schema)
 	case g != nil && c != nil:
 		return errors.New("both a golden image and a clone")
-	case g != nil && (!vm.Provisioning.OptedOut || !vm.Provisioning.Complete):
+	case g != nil && !reflect.DeepEqual(vm.Provisioning, Provisioning{OptedOut: true, Complete: true}):
 		return errors.New("a golden image with first-boot provisioning")
 	case g != nil && g.State == GoldenMaking && (!g.Made.IsZero() || g.DiskSHA256 != "" || g.TPMSHA256 != ""):
 		return errors.New("a golden image being made with what it was made with")

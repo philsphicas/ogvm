@@ -267,6 +267,9 @@ func TestLoadRejects(t *testing.T) {
 			vm.Provisioning.StartupConfigApplied, vm.Provisioning.StartupConfigPartial = true, true
 		},
 		"golden image with provisioning": func(vm *VM) { vm.Golden = madeGolden() },
+		"golden image with a hostname": func(vm *VM) {
+			vm.Golden, vm.Provisioning = madeGolden(), Provisioning{OptedOut: true, Complete: true, Hostname: "lab"}
+		},
 		"golden image in an older schema": func(vm *VM) {
 			vm.Schema, vm.Golden, vm.Provisioning = StartupConfigSchema, madeGolden(), Provisioning{OptedOut: true, Complete: true}
 		},
