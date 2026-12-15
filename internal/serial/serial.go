@@ -158,7 +158,7 @@ type Ports struct {
 	Event func(msg string)
 	// Change, if set, is called after clients connect or disconnect, or a
 	// port reaches QEMU's side or loses it, so that the caller can look at
-	// Connected and Unreachable. One call may stand for
+	// Connected. One call may stand for
 	// several changes, and its order relative to Event's is unspecified,
 	// but none is lost.
 	Change func()
@@ -377,36 +377,24 @@ func (p *Ports) detach() {
 	}
 }
 
-// Unreachable lists the ports that have a client but, while a QEMU is
-// attached, no connection to its side: the guest sees no carrier on them,
-// and they are retrying. None once closed.
-func (p *Ports) Unreachable() []int {
+// Connected lists the ports that have a client, and of those, as
+// unreachable, the ones that while a QEMU is attached have no connection to
+// its side: the guest sees no carrier on them, and they are retrying. None
+// once closed.
+func (p *Ports) Connected() (connected, unreachable []int) {
 	p.portsMu.RLock()
 	defer p.portsMu.RUnlock()
-	var unreachable []int
-	for _, port := range p.ports {
-		port.mu.Lock()
-		if port.client != nil && port.qemu != "" && port.guest == nil && !port.closed {
-			unreachable = append(unreachable, port.n)
-		}
-		port.mu.Unlock()
-	}
-	return unreachable
-}
-
-// Connected lists the ports that have a client; none once closed.
-func (p *Ports) Connected() []int {
-	p.portsMu.RLock()
-	defer p.portsMu.RUnlock()
-	var connected []int
 	for _, port := range p.ports {
 		port.mu.Lock()
 		if port.client != nil && !port.closed {
 			connected = append(connected, port.n)
+			if port.qemu != "" && port.guest == nil {
+				unreachable = append(unreachable, port.n)
+			}
 		}
 		port.mu.Unlock()
 	}
-	return connected
+	return connected, unreachable
 }
 
 func (p *Ports) event(msgs ...string) {
@@ -568,7 +556,8 @@ func (port *port) reconnect(client *end, gen uint64) {
 		port.retryLater(client)
 		return
 	}
-	port.backoff = 0
+	// The backoff stays, in case QEMU closes this connection too; it
+	// starts again with the next QEMU or client.
 	port.ports.event(Name(port.n) + ": reached QEMU, so the guest sees carrier")
 	port.ports.changed()
 }

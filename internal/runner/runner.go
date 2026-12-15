@@ -764,7 +764,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		// the last status is published.
 		m.serialPorts = &serial.Ports{Event: func(msg string) { r.logf("serial %s", msg) }}
 		m.serialPorts.Change = func() {
-			connected, unreachable := m.serialPorts.Connected(), m.serialPorts.Unreachable()
+			connected, unreachable := m.serialPorts.Connected()
 			r.publish(func(s *vmdir.Status) { s.ConnectedPorts, s.UnreachablePorts = connected, unreachable })
 		}
 		if err := m.serialPorts.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {

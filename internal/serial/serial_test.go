@@ -165,7 +165,7 @@ func TestCarrierFollowsTheClient(t *testing.T) {
 	readUntil(t, client, "login: ")
 	write(t, client, "root\r")
 	readUntil(t, guest, "root\r")
-	if got := p.Connected(); !slices.Equal(got, []int{2}) {
+	if got, _ := p.Connected(); !slices.Equal(got, []int{2}) {
 		t.Fatalf("connected %v", got)
 	}
 	// Unplugging the cable drops carrier.
@@ -275,7 +275,7 @@ func unplugged(t *testing.T, p *Ports) {
 	t.Helper()
 	// Unplugging may first spend up to drainTimeout flushing the guest.
 	for range 300 {
-		if len(p.Connected()) == 0 {
+		if connected, _ := p.Connected(); len(connected) == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -562,7 +562,7 @@ func TestAPortReachesQEMUThatComesLate(t *testing.T) {
 	rundir := t.TempDir()
 	p.Attach(rundir)
 	client := dial(t, dir, 1)
-	eventually(t, "not reported unreachable", func() bool { return slices.Equal(p.Unreachable(), []int{1}) })
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
 	time.Sleep(50 * time.Millisecond)
 	q := &fakeQEMU{rundir: rundir, conns: make(chan net.Conn, 8)}
 	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
@@ -582,7 +582,7 @@ func TestAPortReachesQEMUThatComesLate(t *testing.T) {
 	readUntil(t, client, "from the guest")
 	write(t, client, "to the guest")
 	readUntil(t, guest, "to the guest")
-	eventually(t, "still reported unreachable", func() bool { return len(p.Unreachable()) == 0 })
+	eventually(t, "still reported unreachable", func() bool { return len(unreachable(p)) == 0 })
 }
 
 func TestAPortReachesQEMUAgainAfterItClosesTheConnection(t *testing.T) {
@@ -607,11 +607,11 @@ func TestNoRetryReachesARetiredQEMU(t *testing.T) {
 	rundir := t.TempDir()
 	p.Attach(rundir)
 	dial(t, dir, 1)
-	eventually(t, "not reported unreachable", func() bool { return slices.Equal(p.Unreachable(), []int{1}) })
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
 	// That QEMU is gone; a socket appearing at its path is not to be
 	// reached, nor reported as unreachable.
 	p.Detach()
-	if got := p.Unreachable(); len(got) != 0 {
+	if got := unreachable(p); len(got) != 0 {
 		t.Fatalf("unreachable %v with no QEMU", got)
 	}
 	q := newQEMU(t)
@@ -628,4 +628,9 @@ func TestNoRetryReachesARetiredQEMU(t *testing.T) {
 		}
 	}()
 	q.noCarrier(t)
+}
+
+func unreachable(p *Ports) []int {
+	_, unreachable := p.Connected()
+	return unreachable
 }
