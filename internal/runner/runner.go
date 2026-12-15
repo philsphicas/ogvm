@@ -1281,12 +1281,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 	}()
 	var pressAgain <-chan time.Time
+	var consoleLost <-chan time.Time
 	for {
 		select {
 		case err := <-prompted:
 			prompted = nil
 			if errors.Is(err, console.ErrGuestGone) {
-				// QEMU is exiting: its end is handled below.
+				// QEMU is exiting: its end is handled below, unless it
+				// lost only its console and keeps running.
+				consoleLost = time.After(time.Minute)
 				continue
 			}
 			if err != nil {
@@ -1310,6 +1313,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			powerOffBy, poweredOff = time.Now().Add(wait), time.After(wait)
 			press = time.NewTicker(goldenPress)
 			pressAgain = press.C
+		case <-consoleLost:
+			stopped = true
+			return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
 		case <-pressAgain:
 			// The guest may be shutting down already: QEMU may be gone.
 			_, _ = call("system_powerdown", nil)
@@ -1383,8 +1389,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				return 0, "", errors.New("the software TPM exited while the guest was running")
 			}
 		case <-q.Done():
-			// When QEMU ended, whatever the wait for it below.
-			ended := time.Now()
+			// When QEMU ended, whatever the wait to handle it.
+			ended := q.Ended()
 			for len(q.Events) > 0 {
 				if e := <-q.Events; e.Event == "SHUTDOWN" {
 					reason, _ = e.Data["reason"].(string)

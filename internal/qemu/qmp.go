@@ -37,6 +37,8 @@ type QMP struct {
 	Events chan Message
 	done   chan struct{}
 	err    error
+	// ended is when the connection ended, set before done closes.
+	ended time.Time
 }
 
 // OpenQMP connects to the QMP socket at path and checks that QEMU's -name
@@ -96,6 +98,8 @@ func OpenQMP(ctx context.Context, path, name string) (q *QMP, err error) {
 
 func (q *QMP) readLoop() {
 	defer close(q.done)
+	// Before done closes, after the connection does.
+	defer func() { q.ended = time.Now() }()
 	defer q.conn.Close()
 	for q.reader.Scan() {
 		var m Message
@@ -130,6 +134,9 @@ func (q *QMP) Done() <-chan struct{} { return q.done }
 
 // Err is why the connection ended, after Done.
 func (q *QMP) Err() error { return q.err }
+
+// Ended is when the connection ended, after Done.
+func (q *QMP) Ended() time.Time { return q.ended }
 
 // Call runs a QMP command and returns its result.
 func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {

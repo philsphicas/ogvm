@@ -92,7 +92,11 @@ func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 	}
 	go q.readLoop()
 	// The reader reads to the end, then the event must be there.
+	start := time.Now()
 	<-q.Done()
+	if q.Ended().Before(start) || q.Ended().After(time.Now()) {
+		t.Fatalf("ended at %v", q.Ended())
+	}
 	select {
 	case e := <-q.Events:
 		if e.Event != "SHUTDOWN" {
