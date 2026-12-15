@@ -227,7 +227,11 @@ func parseAddr(value string) (netip.Prefix, error) {
 	if err != nil || !p.Addr().Is4() {
 		return netip.Prefix{}, errors.New("give an IPv4 address and prefix length, as in 10.0.1.2/30")
 	}
-	return p, CheckHost(p)
+	// A rejected address is not kept: Addressing leaves it out.
+	if err := CheckHost(p); err != nil {
+		return netip.Prefix{}, err
+	}
+	return p, nil
 }
 
 var limitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})

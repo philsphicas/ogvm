@@ -130,8 +130,11 @@ func checkAddresses(addrs []Address, m model.Model) error {
 	ports := map[string]bool{}
 	gateways := 0
 	for _, a := range addrs {
-		if !slices.ContainsFunc(m.Ports, func(p model.Port) bool { return p.Name == a.Port }) || ports[a.Port] {
-			return fmt.Errorf("%q is not a port of the %s, or has two addresses", a.Port, m.Name)
+		if !slices.ContainsFunc(m.Ports, func(p model.Port) bool { return p.Name == a.Port }) {
+			return fmt.Errorf("%q is not a port of the %s", a.Port, m.Name)
+		}
+		if ports[a.Port] {
+			return fmt.Errorf("%s has two addresses", a.Port)
 		}
 		ports[a.Port] = true
 		if !connectionPattern.MatchString(a.Connection) {

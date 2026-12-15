@@ -156,3 +156,10 @@ func TestAddressingRejects(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestRejectedAddressesAreLeftOut(t *testing.T) {
+	s, _, _ := Parse(map[string]string{"OGVM_NET1_ADDR": "10.0.0.0/24", "OGVM_NET2_ADDR": "10.0.2.2/24"}, false)
+	if got := s.Addressing(); len(got) != 1 || got[0].Port != "net2" || s.CheckAddressing() == nil {
+		t.Fatal(got, s.CheckAddressing())
+	}
+}

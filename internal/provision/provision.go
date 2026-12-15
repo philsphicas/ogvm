@@ -171,7 +171,7 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 		return fmt.Errorf("invalid hostname %q", plan.Hostname)
 	}
 	for _, a := range append(slices.Clone(plan.Addresses), progress.Addresses...) {
-		if !portName.MatchString(a.Port) || !a.Prefix.Addr().Is4() || a.Gateway.IsValid() && !a.Gateway.Is4() {
+		if !portName.MatchString(a.Port) || !a.Prefix.IsValid() || !a.Prefix.Addr().Is4() || a.Gateway.IsValid() && !a.Gateway.Is4() {
 			return fmt.Errorf("invalid address %s", a)
 		}
 	}
@@ -582,7 +582,9 @@ func (s *session) connections() ([]connection, error) {
 		conns = append(conns, c)
 	}
 	switch {
-	case count < 0 || count != len(conns):
+	case count < 0:
+		return nil, fmt.Errorf("the list of network connections has no count, so it cannot be known whole (%d listed)", len(conns))
+	case count != len(conns):
 		return nil, fmt.Errorf("the list of network connections was cut short (%d of %d)", len(conns), count)
 	case count == 0:
 		return nil, errors.New("ogcli lists no network connections")

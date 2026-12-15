@@ -989,3 +989,27 @@ func TestAddressResumesWithTheConnectionChosen(t *testing.T) {
 		t.Fatal(err, g.static("net3"))
 	}
 }
+
+func TestRefusesInvalidAddressesBeforeConsole(t *testing.T) {
+	v4 := netip.MustParseAddr("10.0.1.2")
+	for name, a := range map[string]Address{
+		"port":         {Port: "net1;reboot", Prefix: netip.PrefixFrom(v4, 24)},
+		"IPv6":         {Port: "net1", Prefix: netip.MustParsePrefix("2001:db8::1/64")},
+		"prefix 33":    {Port: "net1", Prefix: netip.PrefixFrom(v4, 33)},
+		"no prefix":    {Port: "net1"},
+		"IPv6 gateway": {Port: "net1", Prefix: netip.PrefixFrom(v4, 24), Gateway: netip.MustParseAddr("fe80::1")},
+	} {
+		for _, c := range []struct {
+			plan     Plan
+			progress Progress
+		}{
+			{Plan{RootPassword: "Opengear1", Hostname: "og1", Addresses: []Address{a}}, Progress{}},
+			{Plan{RootPassword: "Opengear1", Hostname: "og1"}, Progress{Addresses: []Address{a}}},
+		} {
+			err := Run(noIO{t}, c.plan, c.progress, testTimeouts, func(Progress) error { return nil }, func(string, ...any) {})
+			if err == nil || !strings.Contains(err.Error(), "invalid address") {
+				t.Errorf("%s: got %v", name, err)
+			}
+		}
+	}
+}
