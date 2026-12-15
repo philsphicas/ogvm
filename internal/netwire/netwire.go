@@ -363,9 +363,29 @@ func redirects(from, to netlink.Link) bool {
 	return false
 }
 
-// clearIngress removes link's ingress qdisc, and with it its filters. A
-// clsact qdisc, which holds the ingress hook too, is someone else's, with
-// egress filters of its own: it is left alone, and makes wiring fail.
+// ownIngress reports whether link's ingress filters are all redirects, as
+// the wiring installs; anything else is someone else's.
+func ownIngress(link netlink.Link) (bool, error) {
+	filters, err := netlink.FilterList(link, ingress)
+	if err != nil {
+		return false, fmt.Errorf("listing the ingress filters of %s: %w", link.Attrs().Name, err)
+	}
+	for _, f := range filters {
+		m, ok := f.(*netlink.MatchAll)
+		if !ok || len(m.Actions) != 1 {
+			return false, nil
+		}
+		if r, ok := m.Actions[0].(*netlink.MirredAction); !ok || r.MirredAction != netlink.TCA_EGRESS_REDIR {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+// clearIngress removes link's ingress qdisc, and with it its filters, if
+// they are only redirects. A clsact qdisc, which holds the ingress hook
+// too, is someone else's, with egress filters of its own. Either way, what
+// is not the wiring's is left alone, and makes wiring fail.
 func clearIngress(link netlink.Link) error {
 	qdiscs, err := netlink.QdiscList(link)
 	if err != nil {
@@ -376,6 +396,12 @@ func clearIngress(link netlink.Link) error {
 			return fmt.Errorf("%s has a clsact qdisc, whose ingress hook the wiring needs", link.Attrs().Name)
 		}
 		if q.Type() == "ingress" {
+			// Only redirects, such as the wiring's, are removed with it.
+			if own, err := ownIngress(link); err != nil {
+				return err
+			} else if !own {
+				return fmt.Errorf("%s has ingress filters of its own, which the wiring would remove", link.Attrs().Name)
+			}
 			if err := netlink.QdiscDel(q); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.EINVAL) {
 				return fmt.Errorf("removing the ingress qdisc of %s: %w", link.Attrs().Name, err)
 			}
@@ -386,6 +412,21 @@ func clearIngress(link netlink.Link) error {
 
 // addrGenModeNone is IN6_ADDR_GEN_MODE_NONE: no IPv6 link-local address.
 const addrGenModeNone = 1
+
+// unwire removes the redirects from the interfaces it wired, which outlive
+// their TAPs.
+func (w *Wirer) unwire() {
+	for p, pair := range w.wired {
+		link, err := netlink.LinkByIndex(pair.link)
+		if err != nil {
+			continue
+		}
+		if tap, err := netlink.LinkByIndex(pair.tap); err == nil && redirects(link, tap) {
+			_ = clearIngress(link)
+		}
+		delete(w.wired, p)
+	}
+}
 
 // resync is how often Run reconciles without a link event.
 const resync = 5 * time.Second
@@ -412,6 +453,7 @@ func (w *Wirer) Run(ctx context.Context, changed func([]State)) {
 	}
 	tick := time.NewTicker(interval)
 	defer tick.Stop()
+	defer w.unwire()
 	var last []State
 	failing := false
 	for {

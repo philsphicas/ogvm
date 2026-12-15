@@ -184,6 +184,23 @@ func TestWiring(t *testing.T) {
 	await("net1 wired again", func(s []State) bool { return s[0].Up() && s[0].MTU == 1500 })
 	checkFrames(t, "peer1", tap1)
 
+	// Someone else's ingress filters are left alone.
+	peer := mustLink(t, "peer1")
+	if err := netlink.QdiscAdd(&netlink.Ingress{QdiscAttrs: netlink.QdiscAttrs{LinkIndex: peer.Attrs().Index, Handle: ingress, Parent: netlink.HANDLE_INGRESS}}); err != nil {
+		t.Fatal(err)
+	}
+	drop := &netlink.MatchAll{FilterAttrs: netlink.FilterAttrs{LinkIndex: peer.Attrs().Index, Parent: ingress, Priority: 1, Protocol: unix.ETH_P_IP},
+		Actions: []netlink.Action{&netlink.GenericAction{ActionAttrs: netlink.ActionAttrs{Action: netlink.TC_ACT_SHOT}}}}
+	if err := netlink.FilterAdd(drop); err != nil {
+		t.Fatal(err)
+	}
+	if err := clearIngress(peer); err == nil || !strings.Contains(err.Error(), "filters of its own") {
+		t.Fatal(err)
+	}
+	if filters, _ := netlink.FilterList(peer, ingress); len(filters) != 1 {
+		t.Fatalf("someone else's filters: %v", filters)
+	}
+
 	// A link added later, with a clsact qdisc that is not the wiring's to
 	// remove: it is wired once that goes.
 	tap2 := openTAP(t, TAPName("net2"))
@@ -205,6 +222,15 @@ func TestWiring(t *testing.T) {
 	}
 	await("net2 wired", func(s []State) bool { return s[0].Up() && s[1].Up() })
 	checkFrames(t, "peer2", tap2)
+
+	// Stopping removes the redirects, which would outlive the TAPs.
+	cancel()
+	<-ran
+	for _, name := range []string{"net1", "net2"} {
+		if filters, _ := netlink.FilterList(mustLink(t, name), ingress); len(filters) != 0 {
+			t.Errorf("%s keeps %v", name, filters)
+		}
+	}
 }
 
 func mustLink(t *testing.T, name string) netlink.Link {

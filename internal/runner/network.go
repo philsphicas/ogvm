@@ -104,6 +104,14 @@ func (r *runner) wireContainer(m *machine) error {
 		m.links = netwire.Watch(names, "that needs ogvm run to start as root (no docker run --user), with "+privileges, r.logf)
 		return nil
 	}
+	// QEMU, as this user, opens the TAPs through /dev/net/tun.
+	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
+	if err != nil {
+		_ = conn.Close()
+		m.links = netwire.Watch(names, fmt.Sprintf("QEMU, as UID %d, cannot open /dev/net/tun (%v)", os.Getuid(), err), r.logf)
+		return nil
+	}
+	_ = tun.Close()
 	client, err := netwire.Request(conn, names)
 	if err != nil {
 		return err
