@@ -37,7 +37,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install the programs the tests use
         run: |
-          tdnf install -y e2fsprogs squashfs-tools
+          # tdnf checks repository signatures with the keyring in HOME,
+          # which Actions points elsewhere in a job container.
+          HOME=/root tdnf install -y e2fsprogs squashfs-tools
           # The checkout belongs to another user; go build stamps it with git.
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: make build
