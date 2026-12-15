@@ -1314,6 +1314,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// The guest may be shutting down already: QEMU may be gone.
 			_, _ = call("system_powerdown", nil)
 		case <-poweredOff:
+			select {
+			case <-q.Done():
+				// It shut down in time, at the last moment: handled below.
+				poweredOff = nil
+				continue
+			default:
+			}
 			stopped = true
 			return 0, "", errors.New("making the golden image: the guest did not power off")
 		case <-ctx.Done():
@@ -1376,6 +1383,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				return 0, "", errors.New("the software TPM exited while the guest was running")
 			}
 		case <-q.Done():
+			// When QEMU ended, whatever the wait for it below.
+			ended := time.Now()
 			for len(q.Events) > 0 {
 				if e := <-q.Events; e.Event == "SHUTDOWN" {
 					reason, _ = e.Data["reason"].(string)
@@ -1399,7 +1408,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				// A golden image is what one first boot left.
 				return 0, "", fmt.Errorf("making the golden image: the guest restarted during its first boot (see the serial log in %s)",
 					filepath.Join(r.dir, vmdir.LogsDir))
-			case m.making && reason == "guest-shutdown" && vm.Err() == nil && time.Now().After(powerOffBy):
+			case m.making && reason == "guest-shutdown" && vm.Err() == nil && ended.After(powerOffBy):
 				return 0, "", errors.New("making the golden image: the guest did not power off in time")
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
