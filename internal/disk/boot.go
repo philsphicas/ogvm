@@ -1,0 +1,590 @@
+package disk
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/fsutil"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/tool"
+)
+
+// maxKernel bounds a kernel image: what fits on the boot partition.
+const maxKernel = model.BootSectors * 512
+
+const envSize = 1024
+
+var envKey = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$`)
+
+func initialEnvironment() map[string]string {
+	return map[string]string{"ORDER": "platypus_0 platypus_1",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "0",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+}
+
+// parseEnvironment parses a fixed-size GRUB environment block.
+func parseEnvironment(data []byte) (map[string]string, error) {
+	if len(data) != envSize || !bytes.HasPrefix(data, []byte("# GRUB Environment Block\n")) {
+		return nil, errors.New("invalid GRUB environment block")
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok || !envKey.MatchString(key) || strings.ContainsRune(value, 0) {
+			return nil, errors.New("malformed GRUB environment entry")
+		}
+		if _, exists := env[key]; exists {
+			return nil, errors.New("duplicate GRUB environment entry")
+		}
+		env[key] = value
+	}
+	order := strings.Fields(env["ORDER"])
+	if len(order) < 1 || len(order) > 2 {
+		return nil, errors.New("invalid GRUB slot order")
+	}
+	seen := map[string]bool{}
+	for _, slot := range order {
+		if !slices.Contains(Slots, slot) || seen[slot] {
+			return nil, errors.New("unknown or duplicate boot slot")
+		}
+		seen[slot] = true
+	}
+	return env, nil
+}
+
+func encodeEnvironment(env map[string]string) ([]byte, error) {
+	var b strings.Builder
+	b.WriteString("# GRUB Environment Block\n")
+	keys := make([]string, 0, len(env))
+	for key := range env {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		fmt.Fprintf(&b, "%s=%s\n", key, env[key])
+	}
+	if b.Len() > envSize {
+		return nil, errors.New("GRUB environment exceeds its block")
+	}
+	b.WriteString(strings.Repeat("#", envSize-b.Len()))
+	return []byte(b.String()), nil
+}
+
+// selectSlot picks the slot the firmware's GRUB configuration boots: the
+// first in ORDER that booted last time, or that is good and not on trial.
+func selectSlot(env map[string]string) (string, error) {
+	for _, slot := range strings.Fields(env["ORDER"]) {
+		if env[slot+"_BOOTED"] == "1" || (env[slot+"_OK"] == "1" && env[slot+"_TRY"] == "0") {
+			return slot, nil
+		}
+	}
+	return "", errors.New("no bootable slot")
+}
+
+// viewFile is the copy of the boot partition in a work directory. The
+// programs that read and write it run in the work directory and name their
+// files relative to it, so no host path is ever parsed out of a command.
+const viewFile = "boot.ext4"
+
+// debugfs runs a debugfs request on the boot partition copy in work.
+func debugfs(ctx context.Context, work, request string, write bool, limit int) ([]byte, error) {
+	args := []string{}
+	if write {
+		args = append(args, "-w")
+	}
+	args = append(args, "-R", request, viewFile)
+	return tool.RunIn(ctx, work, nil, limit, "debugfs", args...)
+}
+
+var (
+	inodeRegular = regexp.MustCompile(`(?m)^Inode:\s+[0-9]+\s+Type:\s+regular\s+Mode:`)
+	inodeSize    = regexp.MustCompile(`(?m)^User:[^\r\n]*\bSize:\s*([0-9]+)\s*$`)
+)
+
+// dumpFile copies the regular file source, of at most limit bytes, from the
+// boot partition copy in work to work/name.
+func dumpFile(ctx context.Context, work, source, name string, limit int64) error {
+	stat, err := debugfs(ctx, work, "stat "+source, false, bundle.MaxMetadata)
+	if err != nil {
+		return err
+	}
+	sizes := inodeSize.FindAllSubmatch(stat, -1)
+	if len(inodeRegular.FindAll(stat, -1)) != 1 || len(sizes) != 1 {
+		return fmt.Errorf("boot file %s is not a regular file", source)
+	}
+	size, err := strconv.ParseInt(string(sizes[0][1]), 10, 64)
+	if err != nil || size <= 0 || size > limit {
+		return fmt.Errorf("boot file %s is too large", source)
+	}
+	if _, err := debugfs(ctx, work, "dump "+source+" "+name, false, 0); err != nil {
+		return err
+	}
+	file, err := fsutil.OpenRegular(filepath.Join(work, name), limit)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if info, err := file.Stat(); err != nil || info.Size() != size {
+		return fmt.Errorf("boot file %s changed size while being copied", source)
+	}
+	return nil
+}
+
+// view is a copy of the disk's boot partition, work/boot.ext4.
+type view struct {
+	work string
+	// sums are the SHA-256s of the partition's blocks as read from the
+	// disk: only blocks that changed since are written back.
+	sums [][sha256.Size]byte
+}
+
+// viewBlock is the unit in which a view is compared and written back.
+const viewBlock = 4096
+
+// bootView copies the disk's boot partition to work/boot.ext4 and recovers
+// its journal: after a guest crash or a forced stop, committed changes to
+// the boot entries or GRUB environment may be only in the journal.
+func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, error) {
+	copied := filepath.Join(work, viewFile)
+	// qemu-img dd's count is the end of the input, skipped blocks included.
+	if _, err := tool.Run(ctx, nil, 0, tools.QEMUImg, "dd", "-f", "qcow2", "-O", "raw", "bs=1048576",
+		fmt.Sprintf("skip=%d", model.BootStart/2048), fmt.Sprintf("count=%d", (model.BootStart+model.BootSectors)/2048),
+		"if="+diskPath, "of="+copied); err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(copied)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() != model.BootSectors*512 {
+		return nil, errors.New("the boot partition has an unexpected size")
+	}
+	v := &view{work: work}
+	if err := eachBlock(ctx, copied, func(_ int, data []byte) error {
+		v.sums = append(v.sums, sha256.Sum256(data))
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	// e2fsck -p replays the journal and fixes what is safe to fix. Exit
+	// status 1 means it corrected the file system, 2 that it did and a
+	// mounted system would need a reboot; both leave a usable copy.
+	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
+	var exit *exec.ExitError
+	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2) {
+		return v, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("the boot partition is damaged: %w", err)
+	}
+	return v, nil
+}
+
+// eachBlock calls f with each viewBlock-sized block of the file at path,
+// until ctx ends.
+func eachBlock(ctx context.Context, path string, f func(n int, data []byte) error) error {
+	file, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	reader := bufio.NewReaderSize(file, 1<<20)
+	data := make([]byte, viewBlock)
+	for n := 0; ; n++ {
+		if n%256 == 0 && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if _, err := io.ReadFull(reader, data); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if err := f(n, data); err != nil {
+			return err
+		}
+	}
+}
+
+// changes writes each run of blocks of the view that differ from the disk
+// to a file in work and returns the qemu-io write commands for them.
+func (v *view) changes(ctx context.Context) ([]string, error) {
+	var commands []string
+	var run []byte
+	first := 0
+	flush := func() error {
+		if len(run) == 0 {
+			return nil
+		}
+		name := fmt.Sprintf("run-%d", len(commands))
+		if err := os.WriteFile(filepath.Join(v.work, name), run, 0o600); err != nil {
+			return err
+		}
+		commands = append(commands, fmt.Sprintf("write -q -s %s %d %d",
+			name, model.BootStart*512+int64(first)*viewBlock, len(run)))
+		run = nil
+		return nil
+	}
+	n := 0
+	err := eachBlock(ctx, filepath.Join(v.work, viewFile), func(i int, data []byte) error {
+		n++
+		if i < len(v.sums) && sha256.Sum256(data) == v.sums[i] {
+			return flush()
+		}
+		if len(run) == 0 {
+			first = i
+		}
+		run = append(run, data...)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if n != len(v.sums) {
+		return nil, errors.New("the boot partition copy changed size")
+	}
+	if err := flush(); err != nil {
+		return nil, err
+	}
+	return commands, nil
+}
+
+// Selection is a boot slot, chosen and checked.
+type Selection struct {
+	Slot string
+	// Kernel is the checked kernel, copied out of the disk.
+	Kernel string
+	// Options is the kernel command line.
+	Options string
+	// Version is the slot's firmware version, from its boot entry.
+	Version string
+	// previous is the GRUB environment before this boot attempt.
+	previous []byte
+}
+
+// attemptFile records the boot attempt in the runtime directory from before
+// Prepare changes the GRUB environment until the attempt is settled, so a
+// runner that dies meanwhile can be recovered from (Recover).
+const attemptFile = "attempt.json"
+
+type attempt struct {
+	Slot     string `json:"slot"`
+	Previous []byte `json:"previous"`
+	// Started: the guest may have run.
+	Started bool `json:"started"`
+}
+
+func (s *Selection) record(rundir string, started bool) error {
+	return fsutil.WriteJSON(filepath.Join(rundir, attemptFile), attempt{s.Slot, s.previous, started}, 0o600)
+}
+
+// Started records that the guest may run from now on.
+func (s *Selection) Started(rundir string) error { return s.record(rundir, true) }
+
+// Settled records that the attempt needs no more undoing.
+func Settled(rundir string) error {
+	err := os.Remove(filepath.Join(rundir, attemptFile))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// A record that came back after a crash would undo a settled attempt.
+	return fsutil.SyncDir(rundir)
+}
+
+// Recover settles an attempt that a runner which died left behind: one
+// whose guest never started is undone; one whose guest may have run is
+// unwound as a host stop (see Unwind). It reports whether it undid an
+// attempt.
+func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (bool, error) {
+	data, err := fsutil.ReadRegular(filepath.Join(rundir, attemptFile), 64*1024)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var a attempt
+	if err := json.Unmarshal(data, &a); err != nil {
+		return false, err
+	}
+	if _, err := parseEnvironment(a.Previous); err != nil || !slices.Contains(Slots, a.Slot) {
+		return false, fmt.Errorf("invalid boot attempt record %s", attemptFile)
+	}
+	s := &Selection{Slot: a.Slot, previous: a.Previous}
+	undone := true
+	if a.Started {
+		undone, err = s.unwind(ctx, diskPath, rundir, tools)
+	} else {
+		err = s.Restore(ctx, diskPath, rundir, tools)
+	}
+	if err != nil {
+		return false, err
+	}
+	return undone, Settled(rundir)
+}
+
+// Prepare does what the firmware's boot loader does before a boot: it picks
+// the slot, checks its kernel and command line against cert, copies the
+// kernel to rundir/kernel.bin and records the attempt in the GRUB
+// environment (slot_TRY=1, slot_BOOTED=0), which the firmware clears once it
+// has booted. console is the kernel's console= argument. Cancelling ctx
+// cuts the work short, except the write to the disk.
+func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificate, console string, tools Tools) (*Selection, error) {
+	work, err := os.MkdirTemp(rundir, "boot-")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(work)
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		return nil, err
+	}
+	current, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return nil, err
+	}
+	env, err := parseEnvironment(current)
+	if err != nil {
+		return nil, err
+	}
+	slot, err := selectSlot(env)
+	if err != nil {
+		return nil, err
+	}
+	entry, err := debugfs(ctx, work, "cat /loader/entries/"+slot+".conf", false, bundle.MaxBLS)
+	if err != nil {
+		return nil, err
+	}
+	fields, err := bundle.ParseBLS(entry, slot)
+	if err != nil {
+		return nil, err
+	}
+	for _, suffix := range []string{".bin", ".bin.sig", ".bin.cmdline.sig"} {
+		limit := int64(16384)
+		if suffix == ".bin" {
+			limit = maxKernel
+		}
+		if err := dumpFile(ctx, work, "/"+slot+suffix, slot+suffix, limit); err != nil {
+			return nil, err
+		}
+	}
+	if err := bundle.VerifyFile(cert, filepath.Join(work, slot+".bin"), filepath.Join(work, slot+".bin.sig")); err != nil {
+		return nil, err
+	}
+	signature, err := fsutil.ReadRegular(filepath.Join(work, slot+".bin.cmdline.sig"), 16384)
+	if err != nil {
+		return nil, err
+	}
+	if err := bundle.VerifySignature(cert, []byte(fields["options"]), signature); err != nil {
+		return nil, fmt.Errorf("%s kernel command line: %w", slot, err)
+	}
+	kernel := filepath.Join(rundir, "kernel.bin")
+	if err := os.Remove(kernel); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	if err := os.Rename(filepath.Join(work, slot+".bin"), kernel); err != nil {
+		return nil, err
+	}
+	env[slot+"_TRY"], env[slot+"_BOOTED"] = "1", "0"
+	block, err := encodeEnvironment(env)
+	if err != nil {
+		return nil, err
+	}
+	sel := &Selection{
+		Slot: slot, Kernel: kernel, Version: fields["version"], previous: current,
+		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
+	}
+	if err := sel.record(rundir, false); err != nil {
+		return nil, err
+	}
+	if err := writeEnvironment(ctx, diskPath, v, block, tools); err != nil {
+		return nil, err
+	}
+	return sel, nil
+}
+
+// writeEnvironment replaces the GRUB environment in the boot partition copy
+// v and writes the blocks that changed back to the disk.
+func writeEnvironment(ctx context.Context, diskPath string, v *view, block []byte, tools Tools) error {
+	work := v.work
+	// GRUB never sees an invalid environment.
+	if _, err := parseEnvironment(block); err != nil {
+		return err
+	}
+	// qemu-io runs in work: name the disk and the program absolutely.
+	diskPath, err := filepath.Abs(diskPath)
+	if err != nil {
+		return err
+	}
+	qemuIO := tools.QEMUIO
+	if strings.ContainsRune(qemuIO, filepath.Separator) {
+		if qemuIO, err = filepath.Abs(qemuIO); err != nil {
+			return err
+		}
+	}
+	if err := os.WriteFile(filepath.Join(work, "grubenv"), block, 0o600); err != nil {
+		return err
+	}
+	if _, err := debugfs(ctx, work, "rm /grub/grubenv", true, 0); err != nil {
+		return err
+	}
+	if _, err := debugfs(ctx, work, "write grubenv /grub/grubenv", true, 0); err != nil {
+		return err
+	}
+	if err := ownedByRoot(ctx, work, "/grub/grubenv"); err != nil {
+		return err
+	}
+	check, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(check, block) {
+		return errors.New("failed to record the boot attempt")
+	}
+	if _, err := tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-n", viewFile); err != nil {
+		return err
+	}
+	commands, err := v.changes(ctx)
+	if err != nil || len(commands) == 0 {
+		return err
+	}
+	args := []string{"-f", "qcow2"}
+	for _, c := range commands {
+		args = append(args, "-c", c)
+	}
+	// Everything before the write works on the copy in work; once started,
+	// the write is never cut short.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	_, err = tool.RunIn(context.WithoutCancel(ctx), work, nil, 0, qemuIO, append(args, diskPath)...)
+	return err
+}
+
+// Restore undoes the boot attempt that Prepare recorded, for a guest that
+// never ran.
+func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools Tools) error {
+	work, err := os.MkdirTemp(rundir, "boot-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		return err
+	}
+	return writeEnvironment(ctx, diskPath, v, s.previous, tools)
+}
+
+// Unwind undoes the boot attempt that Prepare recorded if the guest ran but
+// was stopped by the host before the firmware marked the slot booted: a
+// stopped lab VM should not use up its slot's trial. It changes only the
+// slot's TRY and BOOTED entries, and only while they are still as Prepare
+// set them.
+func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools Tools) error {
+	_, err := s.unwind(ctx, diskPath, rundir, tools)
+	return err
+}
+
+// unwind is Unwind, reporting whether it changed the environment.
+func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (bool, error) {
+	work, err := os.MkdirTemp(rundir, "boot-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(work)
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		return false, err
+	}
+	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return false, err
+	}
+	env, err := parseEnvironment(data)
+	if err != nil {
+		return false, err
+	}
+	previous, err := parseEnvironment(s.previous)
+	if err != nil {
+		return false, err
+	}
+	try, booted := s.Slot+"_TRY", s.Slot+"_BOOTED"
+	if env[try] != "1" || env[booted] != "0" {
+		return false, nil
+	}
+	env[try], env[booted] = previous[try], previous[booted]
+	block, err := encodeEnvironment(env)
+	if err != nil {
+		return false, err
+	}
+	return true, writeEnvironment(ctx, diskPath, v, block, tools)
+}
+
+// MarkedGood reports whether the firmware marked the slot as booted.
+func MarkedGood(ctx context.Context, diskPath, rundir, slot string, tools Tools) (bool, error) {
+	work, err := os.MkdirTemp(rundir, "boot-")
+	if err != nil {
+		return false, err
+	}
+	defer os.RemoveAll(work)
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		return false, err
+	}
+	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return false, err
+	}
+	env, err := parseEnvironment(data)
+	if err != nil {
+		return false, err
+	}
+	return env[slot+"_BOOTED"] == "1" && env[slot+"_TRY"] == "0", nil
+}
+
+// Check makes sure the disk is the standalone qcow2 image of spec's size.
+func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools) error {
+	out, err := tool.Run(ctx, nil, 0, tools.QEMUImg, "info", "--output=json", diskPath)
+	if err != nil {
+		return err
+	}
+	var info struct {
+		Format    string `json:"format"`
+		Size      int64  `json:"virtual-size"`
+		Backing   string `json:"backing-filename"`
+		Encrypted bool   `json:"encrypted"`
+		Specific  struct {
+			Data struct {
+				DataFile string `json:"data-file"`
+			} `json:"data"`
+		} `json:"format-specific"`
+	}
+	if err := json.Unmarshal(out, &info); err != nil {
+		return err
+	}
+	if info.Format != "qcow2" || info.Size != spec.DiskBytes || info.Backing != "" || info.Encrypted || info.Specific.Data.DataFile != "" {
+		return fmt.Errorf("%s is not the VM's standalone %d GiB qcow2 disk", diskPath, spec.DiskBytes>>30)
+	}
+	return nil
+}
