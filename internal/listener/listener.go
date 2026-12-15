@@ -224,8 +224,12 @@ func (l *Listener) Close() error {
 		// listener can claim the path meanwhile, and the socket's inode
 		// cannot be reused.
 		if err = unix.Flock(l.lock, unix.LOCK_EX); err == nil {
-			if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
+			info, statErr := os.Lstat(l.path)
+			switch {
+			case statErr == nil && os.SameFile(info, l.info):
 				err = os.Remove(l.path)
+			case statErr != nil && !errors.Is(statErr, os.ErrNotExist):
+				err = statErr
 			}
 		} else {
 			err = fmt.Errorf("removing %s: %w", l.path, err)
