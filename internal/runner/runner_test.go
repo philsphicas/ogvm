@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"maps"
 	"math/big"
 	"os"
@@ -898,12 +899,20 @@ func TestGoldenImagesNeverRun(t *testing.T) {
 		if err := vm.Save(r.dir); err != nil {
 			t.Fatal(err)
 		}
-		before, err := os.ReadDir(r.dir)
-		if err != nil {
-			t.Fatal(err)
+		for name, data := range map[string]string{vmdir.DiskFile: "disk", filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile): "TPM state"} {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(r.dir, name)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r.dir, name), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
 		}
+		before := snapshot(t, r.dir)
 		if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "golden image") {
 			t.Fatalf("%s: %v", golden.State, err)
+		}
+		if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+			t.Fatalf("%s: open changed the directory: %v, now %v", golden.State, before, after)
 		}
 		options := Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: io.Discard}
 		if golden.State == vmdir.GoldenMaking {
@@ -923,12 +932,48 @@ func TestGoldenImagesNeverRun(t *testing.T) {
 			continue
 		}
 		// Run refuses a made one before taking the lock, which it would
-		// create in a directory that is typically read-only.
-		if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "golden image") {
-			t.Fatalf("Run: %v", err)
-		}
-		if after, err := os.ReadDir(r.dir); err != nil || len(after) != len(before) {
-			t.Fatalf("the directory changed: %v", err)
+		// create in a directory that is typically read-only: with no lock,
+		// and with one.
+		for range 2 {
+			if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "golden image") {
+				t.Fatalf("Run: %v", err)
+			}
+			if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+				t.Fatalf("Run changed the directory: %v, now %v", before, after)
+			}
+			if err := os.WriteFile(filepath.Join(r.dir, vmdir.LockFile), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before = snapshot(t, r.dir)
 		}
 	}
+}
+
+// snapshot describes every file and directory in dir: its mode,
+// modification time and contents.
+func snapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		files[path] = fmt.Sprint(info.Mode(), info.ModTime().UnixNano())
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			files[path] += fmt.Sprintf(" %x", sha256.Sum256(data))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
 }

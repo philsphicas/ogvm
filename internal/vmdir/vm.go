@@ -367,15 +367,15 @@ func (vm *VM) validateGolden() error {
 	case g == nil && c == nil:
 		return nil
 	case vm.Schema <= StartupConfigSchema:
-		return fmt.Errorf("schema %d with a golden image record", vm.Schema)
+		return fmt.Errorf("schema %d with a golden image or clone record", vm.Schema)
 	case g != nil && c != nil:
 		return errors.New("both a golden image and a clone")
 	case g != nil && !reflect.DeepEqual(vm.Provisioning, Provisioning{OptedOut: true, Complete: true}):
 		return errors.New("a golden image with first-boot provisioning")
 	case g != nil && g.State == GoldenMaking && (!g.Made.IsZero() || g.DiskSHA256 != "" || g.TPMSHA256 != ""):
-		return errors.New("a golden image being made with what it was made with")
+		return errors.New("a golden image being made with a made time, disk_sha256 or tpm_sha256")
 	case g != nil && g.State == GoldenMade && (g.Made.IsZero() || !sha256Pattern.MatchString(g.DiskSHA256) || !sha256Pattern.MatchString(g.TPMSHA256)):
-		return errors.New("a golden image made without what it was made with")
+		return errors.New("a made golden image without a valid made time, disk_sha256 or tpm_sha256")
 	case g != nil && g.State != GoldenMaking && g.State != GoldenMade:
 		return fmt.Errorf("unknown golden image state %q", g.State)
 	case c != nil && (!filepath.IsAbs(c.Golden) || filepath.Clean(c.Golden) != c.Golden || !idPattern.MatchString(c.InstanceID) ||
