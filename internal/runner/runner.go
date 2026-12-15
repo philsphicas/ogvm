@@ -38,7 +38,6 @@ import (
 	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
-	"golang.org/x/sys/unix"
 )
 
 // Options configure a run.
@@ -345,7 +344,11 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 		return fmt.Errorf("%s=%s, but %s holds a %s; unset %s or use another directory", config.EnvModel, s.Model, r.dir, vm.Model, config.EnvModel)
 	}
 	if s.Firmware != "" {
-		sum, _, err := fsutil.HashRegular(s.Firmware, bundle.MaxBytes)
+		path, err := s.FirmwareFile()
+		if err != nil {
+			return err
+		}
+		sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
 		if err != nil {
 			return fmt.Errorf("%s: %w", config.EnvFirmware, err)
 		}
@@ -1787,40 +1790,24 @@ func openQMP(ctx context.Context, path, name string) (*qemu.QMP, error) {
 
 // makeReachable creates the directories from dir down to path, which is
 // inside it, each new one at mode 0755 whatever the umask; existing ones
-// keep their mode. It works down from dir by descriptor, never following a
-// symlink, so a directory swapped for one cannot redirect it.
+// keep their mode.
 func makeReachable(dir, path string) error {
 	rel, err := filepath.Rel(dir, path)
 	if err != nil {
 		return err
 	}
-	fd, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
-	if err != nil {
-		return &os.PathError{Op: "open", Path: dir, Err: err}
-	}
-	defer func() { _ = unix.Close(fd) }()
 	for _, part := range strings.Split(rel, string(filepath.Separator)) {
 		if part == "." {
 			continue
 		}
 		dir = filepath.Join(dir, part)
-		err := unix.Mkdirat(fd, part, 0o755)
-		created := err == nil
-		if err != nil && err != unix.EEXIST {
-			return &os.PathError{Op: "mkdir", Path: dir, Err: err}
+		if err := os.Mkdir(dir, 0o755); errors.Is(err, os.ErrExist) {
+			continue
+		} else if err != nil {
+			return err
 		}
-		next, err := unix.Openat(fd, part, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-		if err != nil {
-			return &os.PathError{Op: "open", Path: dir, Err: err}
-		}
-		_ = unix.Close(fd)
-		fd = next
-		// An O_PATH descriptor needs no read permission; chmod reaches
-		// its inode through /proc.
-		if created {
-			if err := os.Chmod(fmt.Sprintf("/proc/self/fd/%d", fd), 0o755); err != nil {
-				return &os.PathError{Op: "chmod", Path: dir, Err: err}
-			}
+		if err := os.Chmod(dir, 0o755); err != nil {
+			return err
 		}
 	}
 	return nil

@@ -271,6 +271,12 @@ var bakedFirmware = BakedFirmware
 // bundle.
 func (r *runner) firmware() (string, error) {
 	set := r.settings.Firmware
+	if set != "" {
+		var err error
+		if set, err = r.settings.FirmwareFile(); err != nil {
+			return "", err
+		}
+	}
 	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
 		if set == "" {
 			return "", fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)

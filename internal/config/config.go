@@ -163,6 +163,16 @@ func validPassword(password string) error {
 	return nil
 }
 
+// FirmwareFile is the bundle that OGVM_FIRMWARE names, with symlinks
+// resolved.
+func (s Settings) FirmwareFile() (string, error) {
+	path, err := filepath.EvalSymlinks(s.Firmware)
+	if err != nil {
+		return "", fmt.Errorf("%s: %w", EnvFirmware, err)
+	}
+	return path, nil
+}
+
 // LoadStartupConfig returns the startup config that OGVM_STARTUP_CONFIG
 // gives, of at most limit bytes: the value itself if it has a line break
 // (as a YAML block in a containerlab topology has), else the file it names.

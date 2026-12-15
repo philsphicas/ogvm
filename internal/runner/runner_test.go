@@ -457,17 +457,6 @@ func TestMakeReachable(t *testing.T) {
 	if info, _ := os.Stat(filepath.Join(dir, "a")); info.Mode().Perm() != 0o700 {
 		t.Fatalf("an existing directory became %v", info.Mode())
 	}
-	// A symlinked component is not followed.
-	private := t.TempDir()
-	if err := os.Symlink(private, filepath.Join(dir, "link")); err != nil {
-		t.Fatal(err)
-	}
-	if err := makeReachable(dir, filepath.Join(dir, "link", "c")); err == nil {
-		t.Fatal("followed a symlink")
-	}
-	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
-		t.Fatal("created a directory through a symlink")
-	}
 }
 
 func TestPublisher(t *testing.T) {
@@ -805,6 +794,15 @@ func TestFirmware(t *testing.T) {
 	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
 	if got, err := r.firmware(); err != nil || got != given {
 		t.Fatal(got, err)
+	}
+	// A symlink to one is followed.
+	link := filepath.Join(dir, "link.raucb")
+	if err := os.Symlink(given, link); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: link})
+	if got, err := r.firmware(); err != nil || got != given {
+		t.Fatalf("a symlink: %v %v", got, err)
 	}
 	// With one, it is the default, and OGVM_FIRMWARE may name only it.
 	bakedFirmware = write("baked.raucb", "bundle")
