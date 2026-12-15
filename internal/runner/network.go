@@ -110,7 +110,8 @@ func (r *runner) wireContainerNAT(m *machine) error {
 			continue
 		}
 		nat := &qemu.NAT{Subnet: qemu.NATSubnet(i), Listen: netip.IPv4Unspecified(), Forwards: containerForwards}
-		if overlap := overlapping(nat.Subnet); overlap != "" {
+		addrs, _ := net.InterfaceAddrs()
+		if overlap := overlapping(nat.Subnet, addrs); overlap != "" {
 			r.logf("warning: %s: the NAT subnet %s overlaps the container's address %s: the guest cannot reach that network through it", m.ports[i].name, nat.Subnet, overlap)
 		}
 		m.ports[i].backend = qemu.Backend{NAT: nat}
@@ -140,13 +141,9 @@ func (r *runner) checkContainerNAT(m model.Model) error {
 	return nil
 }
 
-// overlapping returns an address of this network namespace's in subnet,
-// or "" if it has none.
-func overlapping(subnet netip.Prefix) string {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return ""
-	}
+// overlapping returns the first of addrs, such as net.InterfaceAddrs's,
+// in subnet, or "" if none is.
+func overlapping(subnet netip.Prefix, addrs []net.Addr) string {
 	for _, a := range addrs {
 		if n, ok := a.(*net.IPNet); ok {
 			if p, err := netip.ParsePrefix(n.String()); err == nil && p.Overlaps(subnet) {

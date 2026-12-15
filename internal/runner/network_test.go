@@ -508,10 +508,16 @@ func TestHelloNotWhenNATCannotListen(t *testing.T) {
 }
 
 func TestOverlapping(t *testing.T) {
-	if got := overlapping(netip.MustParsePrefix("127.0.0.0/24")); got != "127.0.0.1/8" {
+	addr := func(s string) net.Addr {
+		ip, n, _ := net.ParseCIDR(s)
+		n.IP = ip
+		return n
+	}
+	addrs := []net.Addr{addr("127.0.0.1/8"), addr("fe80::1/64"), addr("10.0.0.5/16")}
+	if got := overlapping(netip.MustParsePrefix("10.0.4.0/24"), addrs); got != "10.0.0.5/16" {
 		t.Fatal(got)
 	}
-	if got := overlapping(netip.MustParsePrefix("192.0.2.0/24")); got != "" {
+	if got := overlapping(netip.MustParsePrefix("10.1.4.0/24"), addrs); got != "" {
 		t.Fatal(got)
 	}
 }
