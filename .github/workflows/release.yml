@@ -6,9 +6,11 @@ name: Release
 # release's image. latest and X.Y move only when the promote workflow is
 # run with a candidate's digest, once it has passed the firmware tests.
 #
-# A version is published once: its GitHub release is the record. A release
-# is never changed; an image without one was never published (nor can it be
-# promoted), so a rerun after a failure builds and pushes it again.
+# A version is published once: its GitHub release is the record. A release,
+# or a draft of one, is never changed: a run stops if the tag has either.
+# An image without a release was never published (nor can it be promoted),
+# so a rerun after a failure builds and pushes it again; a draft that a
+# failed upload left must be deleted by hand first.
 
 on:
   push:
@@ -60,11 +62,11 @@ jobs:
             echo "::error::$GITHUB_REF_NAME is published already; a release is never changed"
             exit 1
           fi
-          # A draft is what a run that failed while uploading left: it was
-          # never published.
+          # A draft may be a maintainer's, or one a run that failed while
+          # uploading left: it is never removed here.
           if printf '%s\n' "$drafts" | grep -qx true; then
-            echo "removing the abandoned draft release of $GITHUB_REF_NAME"
-            gh release delete "$GITHUB_REF_NAME" --yes
+            echo "::error::$GITHUB_REF_NAME has a draft release: publish or delete it by hand, then run this again"
+            exit 1
           fi
           docker build -f container/Dockerfile --build-arg VERSION="$VERSION" \
             --label org.opencontainers.image.version="$VERSION" \
