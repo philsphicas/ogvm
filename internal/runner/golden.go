@@ -17,6 +17,9 @@ import (
 var (
 	goldenPowerOff         = 3 * time.Minute
 	goldenPowerOffEmulated = 15 * time.Minute
+	// goldenPress is how often the power button is pressed again
+	// meanwhile.
+	goldenPress = 20 * time.Second
 )
 
 // maxGoldenFile bounds a golden image's disk and TPM state, which are far

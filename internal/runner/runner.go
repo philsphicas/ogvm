@@ -1255,10 +1255,19 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// down, does not report a shutdown in time.
 	var tpmGone <-chan time.Time
 	// poweringOff: the golden image being made was asked to power off,
-	// which it must do by powerOffBy, when poweredOff fires.
+	// which it must do by powerOffBy, when poweredOff fires. Its power
+	// button is pressed again every goldenPress meanwhile: a polled
+	// button (CM8100) can miss a press.
 	poweringOff := false
 	var powerOffBy time.Time
 	var poweredOff <-chan time.Time
+	var press *time.Ticker
+	defer func() {
+		if press != nil {
+			press.Stop()
+		}
+	}()
+	var pressAgain <-chan time.Time
 	for {
 		select {
 		case err := <-prompted:
@@ -1286,6 +1295,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				wait = goldenPowerOffEmulated
 			}
 			powerOffBy, poweredOff = time.Now().Add(wait), time.After(wait)
+			press = time.NewTicker(goldenPress)
+			pressAgain = press.C
+		case <-pressAgain:
+			// The guest may be shutting down already: QEMU may be gone.
+			_, _ = call("system_powerdown", nil)
 		case <-poweredOff:
 			stopped = true
 			return 0, "", errors.New("making the golden image: the guest did not power off")
