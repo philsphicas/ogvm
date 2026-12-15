@@ -54,6 +54,11 @@ type VM struct {
 	// Resources is nil only in a LegacySchema vm.json, from an ogvm that
 	// did not record them; the next run records them.
 	Resources *Resources `json:"resources,omitempty"`
+	// NeverBooted: no slot has finished a boot since the VM was created.
+	// Until one has, a failed boot is not evidence against its firmware,
+	// whose signature was checked: the slot keeps its trial. A vm.json
+	// from an ogvm that did not record this is taken as booted.
+	NeverBooted bool `json:"never_booted,omitempty"`
 	// Provisioning records first-boot provisioning.
 	Provisioning Provisioning `json:"provisioning"`
 }
