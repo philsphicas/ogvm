@@ -302,13 +302,11 @@ func (s *Selection) Started(rundir string) error { return s.record(rundir, true)
 // Settled records that the attempt needs no more undoing.
 func Settled(rundir string) error {
 	err := os.Remove(filepath.Join(rundir, attemptFile))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	// A record that came back after a crash would undo a settled attempt.
+	// A record that came back after a crash would undo a settled attempt;
+	// this also makes an earlier removal whose sync failed durable.
 	return fsutil.SyncDir(rundir)
 }
 
@@ -319,7 +317,8 @@ func Settled(rundir string) error {
 func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (bool, error) {
 	data, err := fsutil.ReadRegular(filepath.Join(rundir, attemptFile), 64*1024)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		// Settled may have removed it without making that durable.
+		return false, Settled(rundir)
 	}
 	if err != nil {
 		return false, err
