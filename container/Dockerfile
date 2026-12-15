@@ -5,8 +5,11 @@
 #
 #   docker build -f container/Dockerfile -t ogvm .
 
-ARG GO_IMAGE=golang:1.26-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9
-ARG BASE_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# Microsoft Go, with its default system crypto: ogvm's crypto is the
+# runtime base's OpenSSL, so the binary needs glibc and libcrypto.so.3 even
+# with CGO_ENABLED=0.
+ARG GO_IMAGE=mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-azurelinux3.0@sha256:42dd2305459cb81b280e8948ee529446bc331023be00904f5c1f1c71d44f4f52
+ARG BASE_IMAGE=mcr.microsoft.com/azurelinux/base/core:3.0@sha256:3d80808f5246bec33b0ba1c13c11ae5639fb322520b4781a8ca8e061e3817cf9
 
 FROM --platform=linux/amd64 ${GO_IMAGE} AS build
 WORKDIR /src
@@ -26,9 +29,8 @@ RUN sh container/fetch-assets.sh /out/ogvm
 # The assets are x86-64 builds.
 FROM --platform=linux/amd64 ${BASE_IMAGE}
 RUN set -eu; \
-    apt-get update; \
-    apt-get install -y --no-install-recommends e2fsprogs fdisk squashfs-tools swtpm tini; \
-    rm -rf /var/lib/apt/lists/*; \
+    tdnf install -y e2fsprogs openssl-libs shadow-utils squashfs-tools swtpm tini util-linux; \
+    tdnf clean all; \
     groupadd --gid 1000 ogvm; \
     useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ogvm; \
     install -d -o 1000 -g 1000 -m 0755 /data; \

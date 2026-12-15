@@ -109,6 +109,10 @@ from the start, so nothing is done as root: that user needs a `/data` it can wri
 image's belongs to 1000) and access to `/dev/kvm`, typically with `--group-add` and the GID
 that owns `/dev/kvm` on the host (`stat -c %g /dev/kvm`).
 
+The image is based on Azure Linux 3.0, with ogvm built by Microsoft Go; both are pinned by
+digest, and the `GO_IMAGE` and `BASE_IMAGE` build arguments of
+[`container/Dockerfile`](container/Dockerfile) replace them.
+
 The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu))
 and the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) in
 `/usr/share/ogvm`, a read-only asset store that ogvm checks against the SHA256s pinned in
@@ -118,7 +122,9 @@ using the assets it was created with.
 ## Running natively
 
 ogvm needs Linux with KVM, `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and `squashfs-tools`,
-and an asset store:
+and an asset store. Built with [Microsoft Go](https://github.com/microsoft/go), as in the
+image, it uses the system's OpenSSL for its cryptography, so it also needs glibc and
+OpenSSL 3 (`libcrypto.so.3`). Built with upstream Go, it is a static binary.
 
 ```sh
 make build assets              # build/ogvm, and the assets in ~/.cache/ogvm
@@ -134,5 +140,5 @@ firmware are not part of this repository.
 
 ## License
 
-MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS and Debian
+MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS and Azure Linux
 packages under their own licenses.
