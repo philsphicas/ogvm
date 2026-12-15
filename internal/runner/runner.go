@@ -1360,7 +1360,8 @@ func progressOf(p vmdir.Provisioning) provision.Progress {
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
-		progress.Addresses = append(progress.Addresses, provision.Address{Port: a.Port, Prefix: prefix, Gateway: gateway, Applied: a.Applied})
+		progress.Addresses = append(progress.Addresses, provision.Address{Port: a.Port, Prefix: prefix, Gateway: gateway,
+			Connection: a.Connection, Applied: a.Applied})
 	}
 	return progress
 }
@@ -1373,7 +1374,7 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.AddressesDone = progress.AddressesDone
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
-		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Applied: a.Applied}
+		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
 		if a.Gateway.IsValid() {
 			v.Gateway = a.Gateway.String()
 		}

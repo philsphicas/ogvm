@@ -958,3 +958,34 @@ func TestAddressClearsAGateway(t *testing.T) {
 		t.Fatalf("net1 %v", net1)
 	}
 }
+
+func TestAddressResumesWithTheConnectionChosen(t *testing.T) {
+	needPipeline(t)
+	net3 := Plan{RootPassword: "Opengear1", Hostname: "og1", FactoryStatic: "net3", Addresses: []Address{
+		{Port: "net3", Prefix: netip.MustParsePrefix("10.0.1.2/30"), Gateway: netip.MustParseAddr("10.0.1.1")}}}
+	// An update that took the netmask, not the address: the factory's
+	// connection is no longer recognizable but by its id.
+	g := newGuest("Opengear1", false)
+	g.conns[4]["ipv4_static_settings.netmask"] = "255.255.255.252"
+	recorded := slices.Clone(net3.Addresses)
+	recorded[0].Connection = "system_net_conns-5"
+	got, _, err := runGuest(t, g, net3, Progress{RootPassword: "Opengear1", Addresses: recorded})
+	if err != nil || !got.Complete {
+		t.Fatal(err, got)
+	}
+	if static := g.static("net3"); len(static) != 1 || static[0]["id"] != "system_net_conns-5" || static[0]["ipv4_static_settings.address"] != "10.0.1.2" {
+		t.Fatalf("net3 %v", static)
+	}
+	// The connection chosen is recorded before it is updated.
+	g = newGuest("Opengear1", false)
+	_, records, err := runGuest(t, g, net3, Progress{RootPassword: "Opengear1"})
+	if err != nil || len(records) < 2 || records[1].Addresses[0].Connection != "system_net_conns-5" || records[1].Addresses[0].Applied {
+		t.Fatalf("%v: %+v", err, records)
+	}
+	// Gone, it is not replaced by another.
+	g = newGuest("Opengear1", false)
+	recorded[0].Connection = "system_net_conns-99"
+	if _, _, err := runGuest(t, g, net3, Progress{RootPassword: "Opengear1", Addresses: recorded}); err == nil || len(g.static("net3")) != 1 {
+		t.Fatal(err, g.static("net3"))
+	}
+}

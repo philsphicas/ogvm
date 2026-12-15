@@ -71,6 +71,10 @@ type Address struct {
 	Port    string
 	Prefix  netip.Prefix
 	Gateway netip.Addr
+	// Connection is the id of the connection being updated, recorded
+	// before it is, so that a resumed step updates the same one however
+	// far the update got.
+	Connection string
 	// Applied: the guest has it.
 	Applied bool
 }
@@ -155,6 +159,8 @@ type session struct {
 // been changed by an interrupted run. If it fails after logging in, it logs
 // out; if it cannot confirm that, it returns a ShellOpenError.
 func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progress) error, logf func(string, ...any)) error {
+	// The caller's record of the addresses is its own.
+	progress.Addresses = slices.Clone(progress.Addresses)
 	s := &session{c: c, t: t, progress: progress, record: record, logf: logf}
 	if progress.Complete {
 		return nil
@@ -506,7 +512,7 @@ func (s *session) addresses(plan Plan) error {
 			continue
 		}
 		s.logf("first boot: giving %s", a)
-		if err := s.address(*a, plan.FactoryStatic); err != nil {
+		if err := s.address(a, plan.FactoryStatic); err != nil {
 			return fmt.Errorf("giving %s: %w", a, err)
 		}
 		a.Applied = true
@@ -588,18 +594,27 @@ func (s *session) connections() ([]connection, error) {
 var connID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 // address gives a port a static address, and reads it back.
-func (s *session) address(a Address, factoryStatic string) error {
+func (s *session) address(a *Address, factoryStatic string) error {
 	conns, err := s.connections()
 	if err != nil {
 		return err
 	}
 	addr, mask := a.Prefix.Addr().String(), netmask(a.Prefix.Bits())
-	// The connection to update: one with this address already, whatever
-	// its netmask (an interrupted step, or an earlier configuration), else,
-	// on the factory-static port, the factory's.
+	// The connection to update: the one an interrupted step chose, else one
+	// with this address already, whatever its netmask (an earlier
+	// configuration), else, on the factory-static port, the factory's.
 	var target *connection
 	for i, c := range conns {
-		if c.physif == a.Port && c.mode == "static" && c.address == addr {
+		if a.Connection != "" && c.id == a.Connection && c.physif == a.Port && c.mode == "static" {
+			target = &conns[i]
+			break
+		}
+	}
+	if a.Connection != "" && target == nil {
+		return fmt.Errorf("the connection %s, which an earlier attempt was updating, is gone", a.Connection)
+	}
+	for i, c := range conns {
+		if target == nil && c.physif == a.Port && c.mode == "static" && c.address == addr {
 			target = &conns[i]
 			break
 		}
@@ -623,6 +638,12 @@ func (s *session) address(a Address, factoryStatic string) error {
 	if target != nil {
 		if !connID.MatchString(target.id) {
 			return fmt.Errorf("unexpected connection id %q", target.id)
+		}
+		if a.Connection != target.id {
+			a.Connection = target.id
+			if err := s.save(); err != nil {
+				return err
+			}
 		}
 		_, err = s.command(fmt.Sprintf(`ogcli update conn %s %s`, target.id, settings))
 	} else {

@@ -203,6 +203,7 @@ func TestVMRoundTrip(t *testing.T) {
 		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.2.1"}},
 		{{Port: "net1", Address: "10.0.1.2/30"}, {Port: "net1", Address: "10.0.2.2/30"}},
 		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}, {Port: "net2", Address: "10.0.2.2/30", Gateway: "10.0.2.1"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Connection: "conn; rm -rf /"}},
 	} {
 		vm.Provisioning.Addresses = bad
 		if err := vm.Save(dir); err == nil {

@@ -241,6 +241,12 @@ func TestPrepareChecksPortsFirst(t *testing.T) {
 			t.Errorf("%s: prepared %v", env, entries)
 		}
 	}
+	// A node name that cannot be the hostname, without OGVM_HOSTNAME.
+	r, _ := testRunner(t, map[string]string{config.EnvModel: "OM2248-10G"})
+	r.node = "my_vm"
+	if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), config.EnvHostname) {
+		t.Fatal(err)
+	}
 }
 
 func TestIgnoredAddressingNotes(t *testing.T) {

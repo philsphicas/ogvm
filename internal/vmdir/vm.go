@@ -102,6 +102,8 @@ type Address struct {
 	Address string `json:"address"`
 	// Gateway is the IPv4 gateway, if any.
 	Gateway string `json:"gateway,omitempty"`
+	// Connection is the guest's connection being updated, if any.
+	Connection string `json:"connection,omitempty"`
 	// Applied: the guest has it.
 	Applied bool `json:"applied,omitempty"`
 }
@@ -132,6 +134,9 @@ func checkAddresses(addrs []Address, m model.Model) error {
 			return fmt.Errorf("%q is not a port of the %s, or has two addresses", a.Port, m.Name)
 		}
 		ports[a.Port] = true
+		if !connectionPattern.MatchString(a.Connection) {
+			return fmt.Errorf("%s: invalid connection id %q", a.Port, a.Connection)
+		}
 		prefix, gw, err := a.Parse()
 		if err == nil {
 			err = config.CheckHost(prefix)
@@ -149,6 +154,9 @@ func checkAddresses(addrs []Address, m model.Model) error {
 	}
 	return nil
 }
+
+// connectionPattern is what a guest connection's id can be.
+var connectionPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{0,64}$`)
 
 var (
 	idPattern     = regexp.MustCompile(`^[0-9a-f]{24}$`)
