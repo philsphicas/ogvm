@@ -69,7 +69,15 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 	}
 	reply := message{TAPs: map[string]string{}}
 	privileged := true
-	if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
+	lock, err := lockNamespace()
+	if err == nil {
+		// Released after the TAPs are removed.
+		defer func() { _ = lock.Close() }()
+	}
+	if err != nil {
+		privileged = false
+		reply = message{Unwired: err.Error()}
+	} else if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
 		privileged = false
 		reply = message{Unwired: err.Error()}
 	} else {
@@ -108,6 +116,21 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 			cancel()
 		}
 	})
+}
+
+// namespaceLock names the abstract socket that one supervisor in a network
+// namespace holds: abstract sockets belong to their network namespace, and
+// go when their holder does.
+const namespaceLock = "@ogvm-netwire"
+
+// lockNamespace takes the network namespace's wiring, which one supervisor
+// at a time holds: another would replace its TAPs.
+func lockNamespace() (net.Listener, error) {
+	l, err := net.Listen("unix", namespaceLock)
+	if errors.Is(err, unix.EADDRINUSE) {
+		return nil, errors.New("another ogvm run already wires this network namespace's links")
+	}
+	return l, err
 }
 
 // Client is the runner's side: the TAPs, and the latest states.

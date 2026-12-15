@@ -393,3 +393,19 @@ func TestServeRejectsInvalidRequest(t *testing.T) {
 		t.Fatal(logged)
 	}
 }
+
+func TestOneSupervisorPerNamespace(t *testing.T) {
+	first, err := lockNamespace()
+	if err != nil {
+		t.Skipf("the namespace's lock is taken: %v", err)
+	}
+	if _, err := lockNamespace(); err == nil || !strings.Contains(err.Error(), "another ogvm run") {
+		t.Fatalf("a second lock: %v", err)
+	}
+	_ = first.Close()
+	again, err := lockNamespace()
+	if err != nil {
+		t.Fatal("not released:", err)
+	}
+	_ = again.Close()
+}
