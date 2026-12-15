@@ -1,0 +1,55 @@
+# An Opengear and a web server that serves it a firmware bundle to upgrade to,
+# on a link with no other way out:
+#
+#   og1 net3 (10.0.1.2/30) <-> web eth1 (10.0.1.1/30)
+#
+# Before the first deploy, next to this file:
+#   - firmware.raucb: the OM22xx firmware bundle og1 is created from (not
+#     included);
+#   - upgrade.raucb: the OM22xx bundle to upgrade to, a later version;
+#   - the bind source, which containerlab checks exists:
+#       mkdir -p clab-upgrade/og1/data
+#
+# Once og1 has logged "provisioning complete" (docker logs -f clab-upgrade-og1),
+# upgrade it from its console as root (password Opengear1):
+#
+#   docker exec -it clab-upgrade-og1 ogvm console
+#   puginstall http://10.0.1.1/upgrade.raucb
+#   reboot
+#
+# Its web UI and REST API work too, from a node linked to one of its ports;
+# this lab links only web. Then check which slot and firmware it booted, and
+# the other slot:
+#
+#   docker exec clab-upgrade-og1 ogvm show
+#
+# See the README's "Firmware upgrades" section.
+name: upgrade
+topology:
+  nodes:
+    og1:
+      kind: linux
+      image: ogvm:dev
+      # kind linux restarts a stopped container by default, which would boot
+      # an Opengear that was powered off.
+      restart-policy: "no"
+      devices: [/dev/kvm, /dev/net/tun]
+      cap-add: [NET_ADMIN]
+      env:
+        OGVM_MODEL: OM2248-10G
+        OGVM_FIRMWARE: /firmware.raucb
+        OGVM_MEMORY: "4096"
+        OGVM_NET3_ADDR: 10.0.1.2/30
+      binds:
+        - __clabNodeDir__/data:/data
+        - firmware.raucb:/firmware.raucb:ro
+    web:
+      kind: linux
+      image: busybox:1.37
+      binds:
+        - upgrade.raucb:/srv/upgrade.raucb:ro
+      exec:
+        - ip addr add 10.0.1.1/30 dev eth1
+        - httpd -p 80 -h /srv
+  links:
+    - endpoints: ["og1:net3", "web:eth1"]
