@@ -152,6 +152,12 @@ func TestParse(t *testing.T) {
 	if _, err := Parse(append(decoys.Bytes(), zImage(t, initramfs)...)); err == nil || !strings.Contains(err.Error(), "too much") {
 		t.Errorf("decoy streams: %v", err)
 	}
+	// So do what false headers read: here each claims 64 KiB of extra
+	// fields, which run into the next ones.
+	headers := bytes.Repeat([]byte{0x1f, 0x8b, 0x08, 0x04, 1, 1, 1, 1, 1, 1, 0xff, 0xff}, 12000)
+	if _, err := Parse(append(headers, zImage(t, initramfs)...)); err == nil || !strings.Contains(err.Error(), "too much") {
+		t.Errorf("false headers: %v", err)
+	}
 	// The gzip stream must be complete.
 	z := zImage(t, initramfs)
 	if _, err := Parse(z[:len(z)-len("trailing data")-4]); err == nil {
