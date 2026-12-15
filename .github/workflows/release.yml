@@ -143,7 +143,16 @@ jobs:
             echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA; its draft release is left as it is"
             exit 1
           fi
-          gh release edit "$GITHUB_REF_NAME" --draft=false --prerelease --latest=false
+          # This run's draft, by its ID, and only while it is still a draft.
+          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\" and .draft) | .id")
+          if ! printf '%s\n' "$id" | grep -Eqx '[0-9]+'; then
+            echo "::error::$GITHUB_REF_NAME does not have exactly one draft release; it is left as it is"
+            exit 1
+          fi
+          test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq .draft)" = true
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" \
+            -F draft=false -F prerelease=true -f make_latest=false --jq .html_url
 
   candidate:
     needs: publish
