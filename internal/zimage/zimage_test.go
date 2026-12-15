@@ -5,7 +5,9 @@ import (
 	"compress/gzip"
 	"fmt"
 	"os"
+	"strings"
 	"testing"
+	"time"
 )
 
 func newcEntry(name string, mode int, data []byte) []byte {
@@ -92,6 +94,28 @@ func TestParse(t *testing.T) {
 	nested := append(newcEntry("archive.cpio", 0o100644, archive("init")), newcEntry("TRAILER!!!", 0, nil)...)
 	if _, err := Parse(zImage(t, nested)); err == nil {
 		t.Error("a nested archive was taken as the initramfs")
+	}
+	// A name may be padded with NULs.
+	padded := append(newcEntry("init\x00", 0o100755, nil), newcEntry("TRAILER!!!\x00\x00", 0, nil)...)
+	if k, err := Parse(zImage(t, padded)); err != nil || !bytes.Equal(k.Initramfs, padded) {
+		t.Errorf("padded names: %v", err)
+	}
+	// An archive damaged before its init is an error, not its tail.
+	damaged := append(append(newcEntry("bin", 0o40755, nil), []byte("070701garbage")...), archive("init")...)
+	if _, err := Parse(zImage(t, damaged)); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Errorf("an archive damaged before its init: %v", err)
+	}
+	// So is one without a trailer, which is walked once.
+	var long []byte
+	for range 10000 {
+		long = append(long, newcEntry("file", 0o100644, nil)...)
+	}
+	start := time.Now()
+	if _, err := Parse(zImage(t, append(long, newcEntry("init", 0o100755, nil)...))); err == nil {
+		t.Error("an archive without a trailer was accepted")
+	}
+	if d := time.Since(start); d > 2*time.Second {
+		t.Errorf("parsing an archive without a trailer took %v", d)
 	}
 	// The gzip stream must be complete.
 	z := zImage(t, initramfs)

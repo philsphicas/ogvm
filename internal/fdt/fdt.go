@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -104,7 +105,7 @@ func Parse(data []byte) (*Tree, error) {
 		}
 		t.Reserved = append(t.Reserved, r)
 	}
-	p := &parser{data: data[structOff : structOff+structSize], strings: data[stringsOff : stringsOff+stringsSize], names: map[uint32]string{}}
+	p := newParser(data[structOff:structOff+structSize], data[stringsOff:stringsOff+stringsSize])
 	tok, err := p.skipNops()
 	if err != nil {
 		return nil, err
@@ -128,11 +129,33 @@ func Parse(data []byte) (*Tree, error) {
 }
 
 type parser struct {
-	data, strings []byte
-	pos           int
-	// names are the property names read, by offset: properties that share
-	// a name share its string, so a tree's size bounds what it allocates.
-	names map[uint32]string
+	data []byte
+	pos  int
+	// strings is the strings block, which every property name is a
+	// substring of, so a tree's size bounds what its names take, however
+	// many properties name the same bytes; nuls are the offsets of its
+	// NULs, which end the names.
+	strings string
+	nuls    []int
+}
+
+func newParser(structure, strs []byte) *parser {
+	p := &parser{data: structure, strings: string(strs)}
+	for i, b := range strs {
+		if b == 0 {
+			p.nuls = append(p.nuls, i)
+		}
+	}
+	return p
+}
+
+// name returns the property name at offset off of the strings block.
+func (p *parser) name(off uint32) (string, error) {
+	i, _ := slices.BinarySearch(p.nuls, int(off))
+	if int(off) >= len(p.strings) || i == len(p.nuls) {
+		return "", errors.New("invalid property name")
+	}
+	return p.strings[off:p.nuls[i]], nil
 }
 
 func (p *parser) u32() (uint32, error) {
@@ -183,17 +206,12 @@ func (p *parser) node(depth int) (*Node, error) {
 			if err != nil {
 				return nil, err
 			}
-			if uint64(nameOff) >= uint64(len(p.strings)) || uint64(size) > uint64(len(p.data)-p.pos) {
+			if uint64(size) > uint64(len(p.data)-p.pos) {
 				return nil, fmt.Errorf("invalid property in node %q", n.Name)
 			}
-			name, ok := p.names[nameOff]
-			if !ok {
-				nameEnd := bytes.IndexByte(p.strings[nameOff:], 0)
-				if nameEnd < 0 {
-					return nil, errors.New("unterminated property name")
-				}
-				name = string(p.strings[nameOff : int(nameOff)+nameEnd])
-				p.names[nameOff] = name
+			name, err := p.name(nameOff)
+			if err != nil {
+				return nil, fmt.Errorf("node %q: %w", n.Name, err)
 			}
 			n.Properties = append(n.Properties, Property{Name: name, Value: bytes.Clone(p.data[p.pos : p.pos+int(size)])})
 			p.skip(int(size))
@@ -374,7 +392,7 @@ func (t *Tree) Move(path, parent string) error {
 		return err
 	}
 	name := names[len(names)-1]
-	if to.Child(name) != nil {
+	if to != from && to.Child(name) != nil {
 		return fmt.Errorf("%s already has a node %s", parent, name)
 	}
 	for i, c := range from.Children {

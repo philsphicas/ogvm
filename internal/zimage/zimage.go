@@ -82,13 +82,14 @@ func decompress(zimage []byte) ([]byte, error) {
 // newcArchive walks a newc ("070701") cpio archive at offset in image and
 // returns its end and whether its last entry for the top-level init is a
 // regular file. ok is false for anything but a complete archive ending in
-// TRAILER!!!.
-func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
+// TRAILER!!!; members is then the number of complete members before what
+// is not.
+func newcArchive(image []byte, offset int) (end int, hasInit, ok bool, members int) {
 	// newc pads headers and data to four bytes from the archive's start.
 	align := func(n int) int { return offset + ((n - offset + 3) &^ 3) }
-	for pos := offset; ; {
+	for pos := offset; ; members++ {
 		if pos+110 > len(image) || string(image[pos:pos+6]) != "070701" {
-			return 0, false, false
+			return 0, false, false, members
 		}
 		field := func(i int) (int, bool) {
 			v, err := strconv.ParseUint(string(image[pos+6+8*i:pos+14+8*i]), 16, 32)
@@ -97,20 +98,24 @@ func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
 		mode, ok1 := field(1)
 		size, ok2 := field(6)
 		nameSize, ok3 := field(11)
-		if !ok1 || !ok2 || !ok3 || nameSize < 1 || nameSize > len(image)-pos-110 || image[pos+110+nameSize-1] != 0 {
-			return 0, false, false
+		if !ok1 || !ok2 || !ok3 || nameSize < 1 || nameSize > len(image)-pos-110 {
+			return 0, false, false, members
 		}
-		name := string(image[pos+110 : pos+110+nameSize-1])
+		// The name ends at its first NUL; more may pad it.
+		name, _, terminated := strings.Cut(string(image[pos+110:pos+110+nameSize]), "\x00")
+		if !terminated {
+			return 0, false, false, members
+		}
 		pos = align(pos + 110 + nameSize)
 		if size > len(image)-pos {
-			return 0, false, false
+			return 0, false, false, members
 		}
 		pos = align(pos + size)
 		if pos > len(image) {
-			return 0, false, false
+			return 0, false, false, members
 		}
 		if name == "TRAILER!!!" {
-			return pos, hasInit, true
+			return pos, hasInit, true, members
 		}
 		for strings.HasPrefix(name, "./") {
 			name = name[2:]
@@ -122,7 +127,9 @@ func newcArchive(image []byte, offset int) (end int, hasInit, ok bool) {
 }
 
 // extractInitramfs returns the one complete newc archive in image with an
-// init: the initramfs the kernel was built with.
+// init: the initramfs the kernel was built with. A header that is not the
+// start of an archive is passed over, but an archive that breaks off after
+// whole members is an error: what follows is not an archive of its own.
 func extractInitramfs(image []byte) ([]byte, error) {
 	var found []byte
 	for offset := 0; ; offset++ {
@@ -131,7 +138,10 @@ func extractInitramfs(image []byte) ([]byte, error) {
 			break
 		}
 		offset += i
-		end, hasInit, ok := newcArchive(image, offset)
+		end, hasInit, ok, members := newcArchive(image, offset)
+		if !ok && members > 0 {
+			return nil, errors.New("the firmware kernel holds a damaged cpio archive")
+		}
 		if !ok {
 			continue
 		}
