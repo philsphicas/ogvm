@@ -98,12 +98,18 @@ func (r *runner) hello() {
 		return
 	}
 	name := r.settings.Model
+	var provisioning vmdir.Provisioning
 	if vm, err := vmdir.Load(r.dir); err == nil {
-		name = vm.Model
+		name, provisioning = vm.Model, vm.Provisioning
 	}
 	m, err := model.Lookup(name)
 	if err != nil || r.settings.CheckPorts(m) != nil {
 		return
+	}
+	if !provisioning.Complete && !r.optingOut(provisioning) {
+		if _, err := r.provisioningPlan(provisioning, m); err != nil {
+			return
+		}
 	}
 	names := make([]string, len(m.Ports))
 	for i, p := range m.Ports {

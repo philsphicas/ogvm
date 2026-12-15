@@ -31,6 +31,18 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Settings that would fail the run anyway fail it before the work.
+	if err := s.CheckPorts(m); err != nil {
+		return nil, err
+	}
+	if err := s.CheckProvisioning(); err != nil {
+		return nil, err
+	}
+	if !s.OptOut {
+		if _, err := s.GuestHostname(r.node); err != nil {
+			return nil, err
+		}
+	}
 	if s.Firmware == "" {
 		return nil, fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
 	}
@@ -103,6 +115,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	if s.OptOut {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		if s.AddressingSet() {
+			r.logf("note: %s", ignoredWithOptOut)
+		}
 	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())

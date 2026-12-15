@@ -9,6 +9,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"syscall"
@@ -180,7 +181,8 @@ func testVM(t *testing.T) *VM {
 func TestVMRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
-	vm.Provisioning = Provisioning{RootPassword: "Opengear1"}
+	vm.Provisioning = Provisioning{RootPassword: "Opengear1", Addresses: []Address{
+		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}, {Port: "net1", Address: "172.16.0.5/24"}}}
 	vm.Resources.MemoryMiB = 3072
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
@@ -189,8 +191,24 @@ func TestVMRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.ID != vm.ID || got.Provisioning != vm.Provisioning || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
+	if got.ID != vm.ID || !reflect.DeepEqual(got.Provisioning, vm.Provisioning) || got.Assets != vm.Assets || *got.Resources != *vm.Resources {
 		t.Fatalf("got %+v", got)
+	}
+	for _, bad := range [][]Address{
+		{{Port: "net1", Address: "10.0.1.2"}},
+		{{Port: "eth1", Address: "10.0.1.2/30"}},
+		{{Port: "net4", Address: "10.0.1.2/30"}},
+		{{Port: "net1", Address: "10.0.0.0/24"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "fe80::1"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.2.1"}},
+		{{Port: "net1", Address: "10.0.1.2/30"}, {Port: "net1", Address: "10.0.2.2/30"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}, {Port: "net2", Address: "10.0.2.2/30", Gateway: "10.0.2.1"}},
+		{{Port: "net1", Address: "10.0.1.2/30", Connection: "conn; rm -rf /"}},
+	} {
+		vm.Provisioning.Addresses = bad
+		if err := vm.Save(dir); err == nil {
+			t.Errorf("%+v saved", bad)
+		}
 	}
 	if vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.MAC(2) != "52:01:23:45:67:02" {
 		t.Fatal(vm.Serial(), vm.MAC(2))
@@ -199,7 +217,7 @@ func TestVMRoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":                  func(vm *VM) { vm.Schema = 3 },
+		"schema":                  func(vm *VM) { vm.Schema = 4 },
 		"schema 1 with resources": func(vm *VM) { vm.Schema = LegacySchema },
 		"no resources":            func(vm *VM) { vm.Resources = nil },
 		"ID":                      func(vm *VM) { vm.ID = "../x" },
@@ -364,5 +382,27 @@ func TestLoadLegacySchema(t *testing.T) {
 	got, err := Load(dir)
 	if err != nil || got.Resources != nil {
 		t.Fatalf("got %+v, %v", got, err)
+	}
+}
+
+func TestSchemaUpgradesOnSave(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Schema = ResourcesSchema
+	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Schema != ResourcesSchema {
+		t.Fatal(got, err)
+	}
+	if err := got.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = Load(dir); err != nil || got.Schema != Schema {
+		t.Fatal(got, err)
+	}
+	if (Address{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}).String() != "net3 10.0.1.2/30 via 10.0.1.1" {
+		t.Fatal("String")
 	}
 }
