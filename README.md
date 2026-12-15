@@ -184,6 +184,61 @@ and the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-v
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
 using the assets it was created with.
 
+## In containerlab
+
+An Opengear is a `linux` node. Its consoles go in the lab's `consoles` directory, shared
+with the patch panel and the devices, so each lab has its own and labs with the same
+node names can run side by side:
+
+```
+clab-LAB/consoles/og1/console.sock    the Opengear's console
+clab-LAB/consoles/og1/port01.sock …   its serial ports
+clab-LAB/consoles/ceos1/console.sock  a device's console
+```
+
+```yaml
+og1:
+  kind: linux
+  image: ogvm:dev
+  restart-policy: "no"          # kind linux would restart an Opengear powered off
+  devices: [/dev/kvm]
+  env:
+    OGVM_MODEL: OM2248-10G
+    OGVM_FIRMWARE: /firmware.raucb
+  binds:
+    - __clabNodeDir__/data:/data
+    - __clabDir__/consoles:/consoles
+    - firmware.raucb:/firmware.raucb:ro
+xc:
+  kind: linux
+  image: ghcr.io/philsphicas/console-xconnect:1.0.0
+  network-mode: none
+  restart-policy: "no"
+  binds:
+    - __clabDir__/consoles:/consoles
+  env:
+    XC_CABLES: |
+      og1/port01 ceos1/console
+```
+
+The node name (`og1`) names its console directory and is the default hostname.
+containerlab checks that bind sources exist, so create them, next to the topology file,
+before the first deploy: `clab-LAB/consoles` and each Opengear's `clab-LAB/NODE/data`,
+here `mkdir -p clab-LAB/consoles clab-LAB/og1/data`; `containerlab destroy --cleanup`
+removes them with the VM. To recable, edit `XC_CABLES` and deploy again: containerlab
+recreates the panel, which unplugs and replugs its cables.
+
+[`examples/containerlab/serial.clab.yml`](examples/containerlab/serial.clab.yml) is a
+complete lab: two Opengears and a cEOS switch with a console socket from
+[ceos-serial-console](https://github.com/philsphicas/ceos-serial-console). Its first lines
+list what to put next to it, and the directories to create:
+
+```sh
+cd examples/containerlab
+mkdir -p clab-serial/consoles/ceos1 clab-serial/og1/data clab-serial/og2/data
+containerlab deploy -t serial.clab.yml
+```
+
 ## Running natively
 
 ogvm needs Linux with KVM, `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and `squashfs-tools`,

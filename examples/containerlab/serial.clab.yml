@@ -1,0 +1,61 @@
+# Two Opengears and a cEOS switch, with console cables through a patch panel:
+#
+#   og1 port01 -> ceos1's console
+#   og1 port02 -> og2's console
+#
+# Every console and serial port listens on a socket in clab-serial/consoles/;
+# xc (console-xconnect) joins the pairs listed in XC_CABLES. See the README's
+# "In containerlab" section.
+#
+# Before the first deploy, next to this file:
+#   - firmware.raucb: an OM22xx firmware bundle (not included);
+#   - ceos-serial-console/: a clone of
+#     https://github.com/philsphicas/ceos-serial-console, which gives cEOS a
+#     console socket;
+#   - an imported cEOS image, here ceos:4.36.2F;
+#   - the bind sources, which containerlab checks exist:
+#       mkdir -p clab-serial/consoles/ceos1 clab-serial/og1/data clab-serial/og2/data
+name: serial
+topology:
+  kinds:
+    arista_ceos:
+      image: ceos:4.36.2F
+      binds:
+        - ceos-serial-console/serial-console.py:/usr/local/lib/serial-console/serial-console.py:ro
+        - ceos-serial-console/started.sh:/usr/local/lib/serial-console/started.sh:ro
+        - ceos-serial-console/serial-console.service:/etc/systemd/system/serial-console.service:ro
+        - ceos-serial-console/serial-console-getty.service:/etc/systemd/system/serial-console-getty.service:ro
+        - ceos-serial-console/serial-console.conf:/etc/systemd/system/multi-user.target.d/serial-console.conf:ro
+  nodes:
+    og1: &opengear
+      kind: linux
+      image: ogvm:dev
+      # kind linux restarts a stopped container by default, which would boot
+      # an Opengear that was powered off.
+      restart-policy: "no"
+      devices: [/dev/kvm]
+      env:
+        OGVM_MODEL: OM2248-10G
+        OGVM_FIRMWARE: /firmware.raucb
+        OGVM_MEMORY: "4096"
+      binds:
+        - __clabNodeDir__/data:/data
+        - __clabDir__/consoles:/consoles
+        - firmware.raucb:/firmware.raucb:ro
+    og2: *opengear
+    ceos1:
+      kind: arista_ceos
+      binds:
+        - __clabDir__/consoles/ceos1:/var/serial-console
+    xc:
+      kind: linux
+      image: ghcr.io/philsphicas/console-xconnect:1.0.0
+      network-mode: none
+      restart-policy: "no"
+      binds:
+        - __clabDir__/consoles:/consoles
+      env:
+        # A (the Opengear's port) and Z (what it reaches), one cable per line.
+        XC_CABLES: |
+          og1/port01 ceos1/console
+          og1/port02 og2/console
