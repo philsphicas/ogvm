@@ -27,6 +27,30 @@ jobs:
         with:
           version: v2.16.0
 
+  # The image's toolchain: Microsoft Go with system crypto (OpenSSL), the
+  # same pin as GO_IMAGE in container/Dockerfile.
+  go-microsoft:
+    runs-on: ubuntu-latest
+    container:
+      image: mcr.microsoft.com/oss/go/microsoft/golang:1.27.5-azurelinux3.0@sha256:42dd2305459cb81b280e8948ee529446bc331023be00904f5c1f1c71d44f4f52
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the programs the tests use
+        run: |
+          # tdnf checks repository signatures with the keyring in HOME,
+          # which Actions points elsewhere in a job container.
+          HOME=/root tdnf install -y e2fsprogs squashfs-tools
+          # The checkout belongs to another user; go build stamps it with git.
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - name: make build
+        run: |
+          make build VERSION=ci && test "$(./build/ogvm version)" = "ogvm ci"
+          go version -m build/ogvm | grep -x '.*microsoft_systemcrypto=1'
+      - name: go vet
+        run: go vet ./...
+      - name: go test -race
+        run: go test -race ./...
+
   image:
     runs-on: ubuntu-latest
     steps:
