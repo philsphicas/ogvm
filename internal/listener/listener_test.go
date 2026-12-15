@@ -168,6 +168,42 @@ func TestLockFile(t *testing.T) {
 	}
 }
 
+func TestSetgidDirectory(t *testing.T) {
+	// A setgid directory's group is the socket's, as for files made there.
+	groups, _ := os.Getgroups()
+	gid := -1
+	for _, g := range groups {
+		if g != os.Getgid() {
+			gid = g
+		}
+	}
+	if gid < 0 {
+		t.Skip("needs a supplementary group")
+	}
+	dir := filepath.Join(t.TempDir(), "consoles")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(dir, -1, gid); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o755|os.ModeSetgid); err != nil {
+		t.Fatal(err)
+	}
+	l, err := Listen(filepath.Join(dir, "console.sock"), 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	info, err := os.Lstat(filepath.Join(dir, "console.sock"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := int(info.Sys().(*syscall.Stat_t).Gid); got != gid {
+		t.Fatalf("socket group %d, want %d", got, gid)
+	}
+}
+
 func TestConcurrentListenersClaimOnce(t *testing.T) {
 	// Listeners racing for one stale socket: exactly one wins.
 	path := filepath.Join(t.TempDir(), "port01.sock")

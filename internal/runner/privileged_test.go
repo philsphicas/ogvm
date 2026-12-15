@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/philsphicas/ogvm/internal/listener"
 )
 
 func TestInside(t *testing.T) {
@@ -102,5 +104,51 @@ func TestOwnCountsAFullLostAndFound(t *testing.T) {
 	// Refused for its contents, before any change of owner is tried.
 	if err := own(dir, true, 0); err == nil || !strings.Contains(err.Error(), "belongs to UID") {
 		t.Fatalf("got %v for a directory with recovered files", err)
+	}
+}
+
+func TestOwnLock(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("needs root")
+	}
+	owner := func(path string) uint32 {
+		info, err := os.Lstat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Sys().(*syscall.Stat_t).Uid
+	}
+	// A lock left by another user is the runner's.
+	dir := t.TempDir()
+	lock := filepath.Join(dir, listener.LockFile)
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(lock, 1234, 1234); err != nil {
+		t.Fatal(err)
+	}
+	if err := ownLock(dir); err != nil || owner(lock) != RunnerUID {
+		t.Fatalf("%v, owner %d", err, owner(lock))
+	}
+	// No lock is fine.
+	if err := ownLock(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
+	// A link to another file, hard or symbolic, is left alone.
+	for _, link := range []func(string, string) error{os.Link, os.Symlink} {
+		dir := t.TempDir()
+		other := filepath.Join(dir, "other")
+		if err := os.WriteFile(other, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chown(other, 1234, 1234); err != nil {
+			t.Fatal(err)
+		}
+		if err := link(other, filepath.Join(dir, listener.LockFile)); err != nil {
+			t.Fatal(err)
+		}
+		if err := ownLock(dir); err == nil || owner(other) != 1234 {
+			t.Fatalf("%v, owner %d", err, owner(other))
+		}
 	}
 }

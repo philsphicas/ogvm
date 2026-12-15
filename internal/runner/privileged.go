@@ -193,10 +193,34 @@ func inside(dir, path string) bool {
 }
 
 // ownLock gives the listeners' lock in dir, if there is one, to the runner
-// user: a run as another user may have left it. Its mode stays 0600.
+// user: a run as another user may have left it. It is reached through dir
+// opened without following symlinks, and only a regular file with no other
+// links is given away. Its mode stays 0600.
 func ownLock(dir string) error {
 	path := filepath.Join(dir, listener.LockFile)
-	if err := unix.Fchownat(unix.AT_FDCWD, path, RunnerUID, RunnerGID, unix.AT_SYMLINK_NOFOLLOW); err != nil && !errors.Is(err, unix.ENOENT) {
+	dirFD, err := unix.Open(dir, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &os.PathError{Op: "open", Path: dir, Err: err}
+	}
+	defer func() { _ = unix.Close(dirFD) }()
+	fd, err := unix.Openat(dirFD, listener.LockFile, unix.O_PATH|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil
+	} else if err != nil {
+		return &os.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer func() { _ = unix.Close(fd) }()
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
+		return &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	if st.Uid == RunnerUID && st.Gid == RunnerGID {
+		return nil
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || st.Nlink != 1 {
+		return fmt.Errorf("%s must be a regular file with no other links; remove it", path)
+	}
+	if err := unix.Fchownat(fd, "", RunnerUID, RunnerGID, unix.AT_EMPTY_PATH); err != nil {
 		return &os.PathError{Op: "chown", Path: path, Err: err}
 	}
 	return nil

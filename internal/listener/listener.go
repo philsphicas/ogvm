@@ -53,7 +53,27 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
 	dir := filepath.Dir(path)
-	lock, err := openLock(dir)
+	// Work in a private directory beside path, reached through its
+	// descriptor, so that the paths used there are short however long
+	// path is.
+	private, err := privateDir(dir)
+	if err != nil {
+		return nil, err
+	}
+	fd, err := unix.Open(private, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
+	if err != nil {
+		_ = os.Remove(private)
+		return nil, &os.PathError{Op: "open", Path: private, Err: err}
+	}
+	defer func() {
+		// Through the descriptor: dir need not be readable.
+		for _, name := range []string{"s", "l"} {
+			_ = unix.Unlinkat(fd, name, 0)
+		}
+		_ = unix.Close(fd)
+		_ = os.Remove(private)
+	}()
+	lock, err := openLock(dir, fd)
 	if err != nil {
 		return nil, err
 	}
@@ -82,26 +102,9 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 			return nil, err
 		}
 	}
-	// Bind in a private directory beside path, set the mode, then link the
-	// socket into place: nobody can connect before the mode applies, and
-	// the link fails if anything else has claimed path meanwhile. The
-	// private directory is reached through its descriptor, so the staging
-	// path is short however long path is.
-	private, err := privateDir(dir)
-	if err != nil {
-		return nil, err
-	}
-	fd, err := unix.Open(private, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
-	if err != nil {
-		_ = os.Remove(private)
-		return nil, &os.PathError{Op: "open", Path: private, Err: err}
-	}
-	defer func() {
-		// Through the descriptor: dir need not be readable.
-		_ = unix.Unlinkat(fd, "s", 0)
-		_ = unix.Close(fd)
-		_ = os.Remove(private)
-	}()
+	// Bind in the private directory, set the mode, then link the socket
+	// into place: nobody can connect before the mode applies, and the link
+	// fails if anything else has claimed path meanwhile.
 	staged := fmt.Sprintf("/proc/self/fd/%d/s", fd)
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
 	if err != nil {
@@ -125,22 +128,28 @@ func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
 	return &Listener{UnixListener: l, path: path, info: info, lock: lock}, nil
 }
 
-// openLock opens LockFile in dir, creating it if need be. Only its owner,
-// this user, may be able to open it: anyone else who could would be able
-// to hold the lock.
-func openLock(dir string) (int, error) {
+// openLock opens LockFile in dir, creating it if need be, through the
+// private directory open at private. Only its owner, this user, may be
+// able to open it: anyone else who could would be able to hold the lock.
+func openLock(dir string, private int) (int, error) {
 	path := filepath.Join(dir, LockFile)
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	// A new lock is made in the private directory and published only once
+	// its mode is 0600, whatever the umask.
+	fd, err := unix.Openat(private, "l", unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return -1, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	if err := unix.Fchmod(fd, 0o600); err != nil {
+		_ = unix.Close(fd)
+		return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
+	}
+	err = unix.Linkat(private, "l", unix.AT_FDCWD, path, 0)
 	if err == nil {
-		// Whatever the umask.
-		if err := unix.Fchmod(fd, 0o600); err != nil {
-			_ = unix.Close(fd)
-			return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
-		}
 		return fd, nil
 	}
+	_ = unix.Close(fd)
 	if !errors.Is(err, unix.EEXIST) {
-		return -1, &os.PathError{Op: "create", Path: path, Err: err}
+		return -1, &os.PathError{Op: "link", Path: path, Err: err}
 	}
 	uid := os.Geteuid()
 	fd, err = unix.Open(path, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
@@ -166,8 +175,17 @@ func privateDir(dir string) (string, error) {
 		path := filepath.Join(dir, fmt.Sprintf(".c%04x", rand.IntN(1<<16)))
 		err := os.Mkdir(path, 0o700)
 		if err == nil {
-			// Whatever the umask.
-			return path, os.Chmod(path, 0o700)
+			// 0700 whatever the umask, keeping a setgid bit inherited from
+			// dir, so the socket gets dir's group as it would there.
+			info, err := os.Lstat(path)
+			if err == nil {
+				err = os.Chmod(path, 0o700|info.Mode()&os.ModeSetgid)
+			}
+			if err != nil {
+				_ = os.Remove(path)
+				return "", err
+			}
+			return path, nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return "", err
