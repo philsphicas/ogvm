@@ -74,6 +74,30 @@ func TestParse(t *testing.T) {
 	if _, err := Parse(dir); err == nil {
 		t.Error("an init that is a directory was accepted")
 	}
+	// The archive's last init counts.
+	replaced := append(append(newcEntry("init", 0o100755, nil), newcEntry("./init", 0o40755, nil)...), newcEntry("TRAILER!!!", 0, nil)...)
+	if _, err := Parse(zImage(t, replaced)); err == nil {
+		t.Error("an init replaced by a directory was accepted")
+	}
+	dotted := append(newcEntry("./init", 0o100755, nil), newcEntry("TRAILER!!!", 0, nil)...)
+	if k, err := Parse(zImage(t, dotted)); err != nil || !bytes.Equal(k.Initramfs, dotted) {
+		t.Errorf("./init: %v", err)
+	}
+	// A name must end in its NUL: "initX" is not init.
+	unterminated := bytes.Replace(archive("init"), []byte("init\x00"), []byte("initX"), 1)
+	if _, err := Parse(zImage(t, unterminated)); err == nil {
+		t.Error("an unterminated name was accepted")
+	}
+	// An archive inside a complete archive's file is not the initramfs.
+	nested := append(newcEntry("archive.cpio", 0o100644, archive("init")), newcEntry("TRAILER!!!", 0, nil)...)
+	if _, err := Parse(zImage(t, nested)); err == nil {
+		t.Error("a nested archive was taken as the initramfs")
+	}
+	// The gzip stream must be complete.
+	z := zImage(t, initramfs)
+	if _, err := Parse(z[:len(z)-len("trailing data")-4]); err == nil {
+		t.Error("a truncated stream was accepted")
+	}
 }
 
 // TestFirmware reads a real firmware kernel, kernel.img from a CM81xx

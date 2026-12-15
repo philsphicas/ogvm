@@ -38,9 +38,11 @@ type Property struct {
 const (
 	magic = 0xd00dfeed
 	// headerSize is the size of a version 17 header, a multiple of 8, so
-	// the memory reservation block can follow it directly.
-	headerSize = 40
-	version    = 17
+	// the memory reservation block can follow it directly; a version 16
+	// header lacks its last field, size_dt_struct.
+	headerSize   = 40
+	header16Size = 36
+	version      = 17
 	// lastCompatible is the oldest version a version 17 tree is
 	// compatible with.
 	lastCompatible = 16
@@ -58,9 +60,10 @@ const MaxSize = 4 << 20
 // maxDepth bounds nesting, so that a hostile tree cannot exhaust the stack.
 const maxDepth = 64
 
-// Parse reads a flattened device tree of version 16 or later.
+// Parse reads a flattened device tree that a version 16 or 17 reader can
+// read.
 func Parse(data []byte) (*Tree, error) {
-	if len(data) < headerSize {
+	if len(data) < header16Size {
 		return nil, errors.New("too short for a device tree")
 	}
 	be := binary.BigEndian
@@ -69,14 +72,24 @@ func Parse(data []byte) (*Tree, error) {
 		return nil, errors.New("not a device tree")
 	}
 	total, structOff, stringsOff, rsvOff := field(1), field(2), field(3), field(4)
-	ver, bootCPU, stringsSize, structSize := field(5), field(7), field(8), field(9)
-	if total < headerSize || total > uint32(len(data)) || total > MaxSize {
+	ver, compatible, bootCPU, stringsSize := field(5), field(6), field(7), field(8)
+	size := uint32(header16Size)
+	if ver >= version {
+		size = headerSize
+	}
+	if total < size || total > uint32(len(data)) || total > MaxSize {
 		return nil, fmt.Errorf("invalid device tree size %d", total)
 	}
-	if ver < lastCompatible {
-		return nil, fmt.Errorf("device tree version %d is too old", ver)
+	if ver < lastCompatible || compatible > version || compatible > ver {
+		return nil, fmt.Errorf("device tree version %d (compatible with %d) is not 16 or 17", ver, compatible)
 	}
 	in := func(off, size uint32) bool { return off <= total && size <= total-off }
+	// A version 16 header does not give the structure block's size: it
+	// ends with its FDT_END token, within the tree.
+	structSize := total - min(structOff, total)
+	if ver >= version {
+		structSize = field(9)
+	}
 	if !in(structOff, structSize) || !in(stringsOff, stringsSize) || rsvOff%8 != 0 {
 		return nil, errors.New("the device tree's blocks lie outside it")
 	}
@@ -91,7 +104,7 @@ func Parse(data []byte) (*Tree, error) {
 		}
 		t.Reserved = append(t.Reserved, r)
 	}
-	p := &parser{data: data[structOff : structOff+structSize], strings: data[stringsOff : stringsOff+stringsSize]}
+	p := &parser{data: data[structOff : structOff+structSize], strings: data[stringsOff : stringsOff+stringsSize], names: map[uint32]string{}}
 	tok, err := p.skipNops()
 	if err != nil {
 		return nil, err
@@ -117,6 +130,9 @@ func Parse(data []byte) (*Tree, error) {
 type parser struct {
 	data, strings []byte
 	pos           int
+	// names are the property names read, by offset: properties that share
+	// a name share its string, so a tree's size bounds what it allocates.
+	names map[uint32]string
 }
 
 func (p *parser) u32() (uint32, error) {
@@ -170,14 +186,16 @@ func (p *parser) node(depth int) (*Node, error) {
 			if uint64(nameOff) >= uint64(len(p.strings)) || uint64(size) > uint64(len(p.data)-p.pos) {
 				return nil, fmt.Errorf("invalid property in node %q", n.Name)
 			}
-			nameEnd := bytes.IndexByte(p.strings[nameOff:], 0)
-			if nameEnd < 0 {
-				return nil, errors.New("unterminated property name")
+			name, ok := p.names[nameOff]
+			if !ok {
+				nameEnd := bytes.IndexByte(p.strings[nameOff:], 0)
+				if nameEnd < 0 {
+					return nil, errors.New("unterminated property name")
+				}
+				name = string(p.strings[nameOff : int(nameOff)+nameEnd])
+				p.names[nameOff] = name
 			}
-			n.Properties = append(n.Properties, Property{
-				Name:  string(p.strings[nameOff : int(nameOff)+nameEnd]),
-				Value: bytes.Clone(p.data[p.pos : p.pos+int(size)]),
-			})
+			n.Properties = append(n.Properties, Property{Name: name, Value: bytes.Clone(p.data[p.pos : p.pos+int(size)])})
 			p.skip(int(size))
 		case tokenBeginNode:
 			child, err := p.node(depth + 1)

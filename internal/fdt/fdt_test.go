@@ -120,6 +120,51 @@ func TestParseNops(t *testing.T) {
 	}
 }
 
+func TestParseVersion16(t *testing.T) {
+	data, err := sample().Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A version 16 header has no size_dt_struct: the field is padding.
+	be := binary.BigEndian
+	be.PutUint32(data[20:], 16)
+	be.PutUint32(data[36:], 0)
+	tree, err := Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tree.Lookup("/soc/internal-regs") == nil {
+		t.Fatal("nodes missing")
+	}
+	// A tree that only a newer reader can read is refused.
+	be.PutUint32(data[20:], 18)
+	be.PutUint32(data[24:], 18)
+	if _, err := Parse(data); err == nil {
+		t.Fatal("a version 18 tree was accepted")
+	}
+}
+
+// TestPropertyNamesShared checks that a name many properties share is
+// allocated once.
+func TestPropertyNamesShared(t *testing.T) {
+	root := &Node{}
+	for range 100 {
+		root.Properties = append(root.Properties, Property{Name: strings.Repeat("n", 1000)})
+	}
+	data, err := (&Tree{Root: root}).Encode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	allocs := testing.AllocsPerRun(10, func() {
+		if _, err := Parse(data); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs > 50 {
+		t.Fatalf("%v allocations", allocs)
+	}
+}
+
 func TestParseInvalid(t *testing.T) {
 	good, err := sample().Encode()
 	if err != nil {
