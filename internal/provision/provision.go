@@ -1,11 +1,13 @@
 // Package provision runs first-boot provisioning: one console transaction
 // that logs in as root, does the firmware's forced password change, gives
-// ports their static addresses, sets the hostname and logs out again,
-// confirming the logout.
+// ports their static addresses, sets the hostname, applies a startup config
+// and logs out again, confirming the logout.
 package provision
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -51,6 +53,15 @@ type Progress struct {
 	AddressesDone bool
 	// Hostname is the hostname set, once the hostname step is done.
 	Hostname string
+	// StartupConfig is the SHA256 of the startup config being imported,
+	// recorded just before its import starts, so that an interrupted import
+	// is known about.
+	StartupConfig string
+	// StartupConfigApplied: its import succeeded.
+	StartupConfigApplied bool
+	// StartupConfigPartial: its import was interrupted and could not be
+	// applied again, so the guest may hold only part of it.
+	StartupConfigPartial bool
 	// Complete: every step is done and the console was logged out.
 	Complete bool
 }
@@ -64,7 +75,14 @@ type Plan struct {
 	// FactoryAddress.
 	FactoryStatic string
 	Hostname      string
+	// StartupConfig is a script in the format of ogcli export, which ogcli
+	// import applies after every other step; empty for none.
+	StartupConfig []byte
 }
+
+// MaxStartupConfig bounds a startup config, which is copied to the guest
+// through the console.
+const MaxStartupConfig = 1 << 20
 
 // Address is a static IPv4 address for a port, with an optional gateway.
 type Address struct {
@@ -98,14 +116,18 @@ type Timeouts struct {
 	Step time.Duration
 	// Command bounds each shell command.
 	Command time.Duration
+	// Import bounds ogcli import, export and restore of a whole
+	// configuration.
+	Import time.Duration
 }
 
 // DefaultTimeouts suit a KVM guest.
-var DefaultTimeouts = Timeouts{Boot: 15 * time.Minute, Step: 45 * time.Second, Command: 2 * time.Minute}
+var DefaultTimeouts = Timeouts{Boot: 15 * time.Minute, Step: 45 * time.Second, Command: 2 * time.Minute, Import: 10 * time.Minute}
 
 // EmulatedTimeouts suit an emulated (TCG) guest, which boots and runs
-// commands many times slower.
-var EmulatedTimeouts = Timeouts{Boot: 45 * time.Minute, Step: 3 * time.Minute, Command: 10 * time.Minute}
+// commands many times slower: a CM8148-10G restores its whole
+// configuration in about 7 minutes.
+var EmulatedTimeouts = Timeouts{Boot: 45 * time.Minute, Step: 3 * time.Minute, Command: 10 * time.Minute, Import: 45 * time.Minute}
 
 // ShellOpenError means provisioning failed while logged in and could not
 // confirm the logout: the console may still hold a root shell, so it must
@@ -184,11 +206,18 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 			return errors.New("a root password contains a control character or invalid UTF-8")
 		}
 	}
+	if len(plan.StartupConfig) > MaxStartupConfig {
+		return fmt.Errorf("the startup config is %d bytes, more than %d", len(plan.StartupConfig), MaxStartupConfig)
+	}
 	if _, err := s.expect(t.Boot, 15*time.Second, loginPrompt); err != nil {
 		return fmt.Errorf("waiting for the login prompt: %w", err)
 	}
 	logf("first boot: logging in on the console")
 	err := s.login(plan)
+	if errors.Is(err, errRootPasswordChanged) {
+		// No shell was opened: there is nothing to log out of.
+		return s.rootPasswordChanged()
+	}
 	if err == nil {
 		err = s.configure(plan)
 	}
@@ -274,8 +303,12 @@ func (s *session) login(plan Plan) error {
 	}
 	if s.progress.RootPassword != "" {
 		candidates = []string{s.progress.RootPassword}
+		if s.progress.StartupConfig != "" {
+			// A refusal would end provisioning: be sure of it.
+			candidates = append(candidates, s.progress.RootPassword)
+		}
 	}
-	atLogin, restarts := true, 0
+	atLogin, restarts, refusals := true, 0, 0
 	for n := 0; n < len(candidates); n++ {
 		password := candidates[n]
 		if !atLogin {
@@ -298,6 +331,9 @@ func (s *session) login(plan Plan) error {
 		if err != nil {
 			// The password was sent: where the console is is unknown.
 			return s.abandon(fmt.Errorf("logging in: %w", err))
+		}
+		if i == 2 {
+			refusals++
 		}
 		if i == 4 {
 			// A getty that restarted after asking for the password took it
@@ -343,9 +379,35 @@ func (s *session) login(plan Plan) error {
 		}
 	}
 	if s.progress.RootPassword != "" {
+		if refusals == len(candidates) && s.progress.StartupConfig != "" {
+			return errRootPasswordChanged
+		}
 		return errors.New("cannot log in as root with the password provisioning recorded")
 	}
 	return errors.New("cannot log in as root with the pending, requested or factory password")
+}
+
+// errRootPasswordChanged means the password provisioning set no longer logs
+// in after the startup config's import started: the startup config changed
+// it.
+var errRootPasswordChanged = errors.New("the root password provisioning set no longer works")
+
+// rootPasswordChanged ends provisioning when the startup config has changed
+// root's password, so that it cannot log in again. Every other step is
+// done, since the startup config's comes last. If the import was
+// interrupted, it cannot be undone and applied again: the guest holds part
+// of it, at least.
+func (s *session) rootPasswordChanged() error {
+	if s.progress.StartupConfigApplied {
+		s.logf("first boot: the root password provisioning set no longer works: the startup config changed it")
+	} else {
+		s.logf("warning: first boot: the root password provisioning set no longer works, presumably changed by the interrupted import of the startup config, "+
+			"so ogvm cannot log in to undo it and apply it again; the guest keeps whatever that import applied "+
+			"(as root, ogcli restore %s restores the configuration from before it)", guestSnapshot)
+		s.progress.StartupConfigPartial = true
+	}
+	s.progress.Complete = true
+	return s.save()
 }
 
 // sendUsername sends root and waits for the password prompt. The firmware
@@ -471,22 +533,223 @@ func (s *session) configure(plan Plan) error {
 			return err
 		}
 	}
-	if s.progress.Hostname != "" {
-		return nil
+	if s.progress.Hostname == "" {
+		if err := s.hostname(plan.Hostname); err != nil {
+			return err
+		}
 	}
-	s.logf("first boot: setting the hostname to %s", plan.Hostname)
-	if _, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, plan.Hostname)); err != nil {
+	return s.startupConfig(plan.StartupConfig)
+}
+
+// hostname sets the hostname, and reads it back.
+func (s *session) hostname(hostname string) error {
+	s.logf("first boot: setting the hostname to %s", hostname)
+	if _, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, hostname)); err != nil {
 		return fmt.Errorf("setting the hostname: %w", err)
 	}
 	out, err := s.command("ogcli get system/hostname")
 	if err != nil {
 		return fmt.Errorf("reading back the hostname: %w", err)
 	}
-	if !strings.Contains(out, fmt.Sprintf(`hostname="%s"`, plan.Hostname)) {
+	if !strings.Contains(out, fmt.Sprintf(`hostname="%s"`, hostname)) {
 		return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
 	}
-	s.progress.Hostname = plan.Hostname
+	s.progress.Hostname = hostname
 	return s.save()
+}
+
+// guestStartupConfig is where the startup config is copied in the guest,
+// on a tmpfs.
+const guestStartupConfig = "/tmp/ogvm-startup-config"
+
+// uploadChunk is how many base64 characters each command line copies.
+const uploadChunk = 1024
+
+// guestSnapshot is where the guest's configuration from before the
+// startup config's import is kept, as ogcli export writes it, on the
+// guest's persistent /etc, until the import's outcome is recorded.
+const guestSnapshot = "/etc/ogvm-before-startup-config"
+
+// ConfigRefusedError means ogcli import refused the startup config. The
+// firmware rolls a refused import back.
+type ConfigRefusedError struct{ Reason string }
+
+func (e *ConfigRefusedError) Error() string {
+	return "the firmware refused the startup config: " + e.Reason
+}
+
+// startupConfig applies the startup config with ogcli import, after every
+// other step, so that it wins. The firmware commits an import in several
+// steps, and its services take some of them up only later, so an
+// interrupted import can leave part of it applied, perhaps not yet in
+// effect. So the guest's configuration is exported first, to its
+// persistent storage; the next boot restores it, which undoes whatever
+// part an interrupted import applied, then imports the startup config
+// again.
+func (s *session) startupConfig(config []byte) error {
+	if s.progress.StartupConfigPartial {
+		return nil
+	}
+	if s.progress.StartupConfigApplied {
+		// The copies may be left from a run interrupted after recording
+		// the import's success.
+		return s.removeStartupCopies(true)
+	}
+	if s.progress.StartupConfig != "" {
+		if undone, err := s.undoInterruptedImport(); err != nil || !undone {
+			return err
+		}
+		if len(config) == 0 {
+			return s.removeStartupCopies(true)
+		}
+	}
+	if len(config) == 0 {
+		return nil
+	}
+	digest := sha256.Sum256(config)
+	sum := hex.EncodeToString(digest[:])
+	s.logf("first boot: applying the startup config (%d bytes, sha256 %s)", len(config), sum)
+	if err := s.upload(config, sum); err != nil {
+		return fmt.Errorf("copying the startup config to the guest: %w", err)
+	}
+	if _, err := s.commandWithin(s.t.Import, fmt.Sprintf(`rm -f %[1]s.new && (umask 077 && ogcli --no-color export %[1]s.new) && mv %[1]s.new %[1]s && sync`, guestSnapshot)); err != nil {
+		return fmt.Errorf("saving the guest's configuration before the startup config: %w", err)
+	}
+	s.progress.StartupConfig = sum
+	if err := s.save(); err != nil {
+		return err
+	}
+	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`(set -o pipefail; ogcli --no-color import %s 2>&1 | cat)`, guestStartupConfig))
+	var exit *exitError
+	switch {
+	case err == nil:
+		s.progress.StartupConfigApplied = true
+	case errors.As(err, &exit) && importRefused(out):
+		// Nothing of it is applied; the next boot tries again.
+		s.progress.StartupConfig = ""
+		if err := s.save(); err != nil {
+			return err
+		}
+		if err := s.removeStartupCopies(true); err != nil {
+			return err
+		}
+		return &ConfigRefusedError{importErrors(out)}
+	case errors.As(err, &exit):
+		// Not a refusal the firmware rolled back: as an interrupted
+		// import, the next boot undoes it and applies it again.
+		return fmt.Errorf("applying the startup config: ogcli import failed: %s", importErrors(out))
+	default:
+		return fmt.Errorf("applying the startup config: %w", err)
+	}
+	if err := s.save(); err != nil {
+		return err
+	}
+	return s.removeStartupCopies(true)
+}
+
+var (
+	// importInvalid is how ogcli import refuses a config before applying
+	// any of it.
+	importInvalid = regexp.MustCompile(`Error detected during IMPORT operation`)
+	// importFailed is how it reports a failure applying one, which it
+	// then rolls back (rolledBack).
+	importFailed = regexp.MustCompile(`import failed with the following error`)
+	rolledBack   = regexp.MustCompile(`rollback successful`)
+)
+
+// importRefused reports whether ogcli import's output says it refused the
+// config, leaving none of it applied: before applying any, or with a
+// rollback that succeeded.
+func importRefused(output string) bool {
+	return importInvalid.MatchString(output) || importFailed.MatchString(output) && rolledBack.MatchString(output)
+}
+
+// undoInterruptedImport restores the guest's configuration from before an
+// interrupted import of the startup config, and reports whether it did. If
+// it cannot, the guest keeps what that import applied, and the step ends.
+func (s *session) undoInterruptedImport() (bool, error) {
+	s.logf("first boot: the import of the startup config (sha256 %s) was interrupted; restoring the configuration from before it", s.progress.StartupConfig)
+	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then (set -o pipefail; ogcli --no-color restore %[1]s 2>&1 | cat); `+
+		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot))
+	var exit *exitError
+	if err != nil && !errors.As(err, &exit) {
+		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: %w", err)
+	}
+	if err != nil {
+		s.logf("warning: first boot: cannot restore the configuration from before the interrupted import of the startup config: %s; "+
+			"the guest keeps whatever that import applied, perhaps none or part of it", importErrors(out))
+		s.progress.StartupConfigPartial = true
+		if err := s.save(); err != nil {
+			return false, err
+		}
+		// What was saved stays, to restore by hand.
+		return false, s.removeStartupCopies(false)
+	}
+	s.progress.StartupConfig = ""
+	return true, s.save()
+}
+
+// removeStartupCopies removes the startup config's copy from the guest,
+// and with saved, the configuration saved before it.
+func (s *session) removeStartupCopies(saved bool) error {
+	command := fmt.Sprintf(`rm -f %[1]s %[1]s.b64`, guestStartupConfig)
+	if saved {
+		command = fmt.Sprintf(`%s %[2]s %[2]s.new && sync`, command, guestSnapshot)
+	}
+	if _, err := s.command(command); err != nil {
+		return fmt.Errorf("removing the startup config's copies: %w", err)
+	}
+	return nil
+}
+
+// upload copies data, whose SHA256 is sum, to guestStartupConfig, in
+// base64 lines short enough to type, and checks the copy's SHA256.
+func (s *session) upload(data []byte, sum string) error {
+	path := guestStartupConfig
+	if _, err := s.command(fmt.Sprintf(`rm -f %[1]s %[1]s.b64 && (umask 077 && : > %[1]s.b64)`, path)); err != nil {
+		return err
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	for len(encoded) > 0 {
+		n := min(len(encoded), uploadChunk)
+		if _, err := s.command(fmt.Sprintf(`printf '%%s\n' %s >> %s.b64`, encoded[:n], path)); err != nil {
+			return err
+		}
+		encoded = encoded[n:]
+	}
+	out, err := s.command(fmt.Sprintf(`(umask 077 && base64 -d %[1]s.b64 > %[1]s) && rm %[1]s.b64 && sha256sum %[1]s`, path))
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(out, sum+" ") {
+		return fmt.Errorf("the copy's SHA256 is not %s: sha256sum reports %q", sum, strings.TrimSpace(out))
+	}
+	return nil
+}
+
+// importProgress matches the lines in which ogcli import reports progress
+// rather than errors.
+var importProgress = regexp.MustCompile(`(?i)^(running (import|restore)|importing data|rolling back config|rollback successful|(version|sku) check passed)`)
+
+// importErrors returns what ogcli import or restore said about refusing a
+// config, without its progress lines.
+func importErrors(output string) string {
+	var said []string
+	for _, line := range lines(output) {
+		// Its spinner's frames are braille patterns.
+		line = strings.TrimLeftFunc(line, func(r rune) bool { return unicode.Is(unicode.Braille, r) || unicode.IsSpace(r) })
+		if line != "" && !importProgress.MatchString(line) {
+			said = append(said, line)
+		}
+	}
+	reason := strings.Join(said, "; ")
+	if len(reason) > 1000 {
+		reason = reason[:1000] + "..."
+	}
+	if reason == "" {
+		reason = "ogcli failed without saying why"
+	}
+	return strings.ToValidUTF8(reason, "")
 }
 
 // save records the progress, as a copy.
@@ -692,6 +955,11 @@ func netmask(bits int) string {
 // command runs a shell command and returns its output; it fails unless the
 // command exits 0.
 func (s *session) command(command string) (string, error) {
+	return s.commandWithin(s.t.Command, command)
+}
+
+// commandWithin is command, bounded by timeout.
+func (s *session) commandWithin(timeout time.Duration, command string) (string, error) {
 	nonce := make([]byte, 4)
 	if _, err := rand.Read(nonce); err != nil {
 		return "", err
@@ -703,7 +971,7 @@ func (s *session) command(command string) (string, error) {
 		return "", err
 	}
 	done := regexp.MustCompile(`(?s)\n` + marker + `_([0-9]+)_END\r?\n.*root@[^\r\n]*# *$`)
-	if _, err := s.expect(s.t.Command, 0, done); err != nil {
+	if _, err := s.expect(timeout, 0, done); err != nil {
 		return "", err
 	}
 	m := done.FindStringSubmatch(s.last)
@@ -715,9 +983,16 @@ func (s *session) command(command string) (string, error) {
 		output = ""
 	}
 	if m[1] != "0" {
-		return output, fmt.Errorf("%q exited with status %s: %s", command, m[1], strings.TrimSpace(output))
+		return output, &exitError{command: command, status: m[1], output: strings.TrimSpace(output)}
 	}
 	return output, nil
+}
+
+// exitError is a shell command's exit status other than 0.
+type exitError struct{ command, status, output string }
+
+func (e *exitError) Error() string {
+	return fmt.Sprintf("%q exited with status %s: %s", e.command, e.status, e.output)
 }
 
 // logout exits the root shell and waits for the login prompt: closing the
