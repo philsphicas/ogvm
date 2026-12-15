@@ -303,7 +303,7 @@ func show(out io.Writer, dir string) error {
 		}
 		identity := ""
 		if p.IdentityRegenerated {
-			identity = ", its own SSH keys, HTTPS certificate and machine ID"
+			identity = ", SSH keys, HTTPS certificate and machine ID made anew"
 		}
 		row("Provisioning", "complete: root password set%s%s, hostname %s%s", identity, given, p.Hostname, startup)
 	default:
@@ -312,7 +312,7 @@ func show(out io.Writer, dir string) error {
 			done = append(done, "root password set")
 		}
 		if p.IdentityRegenerated {
-			done = append(done, "its own SSH keys, HTTPS certificate and machine ID")
+			done = append(done, "SSH keys, HTTPS certificate and machine ID made anew")
 		}
 		for _, a := range p.Addresses {
 			if a.Applied {

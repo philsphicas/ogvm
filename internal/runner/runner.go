@@ -1759,7 +1759,7 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 			given = ", " + text
 		}
 		if p.IdentityRegenerated {
-			given = ", its own SSH keys, HTTPS certificate and machine ID" + given
+			given = ", SSH keys, HTTPS certificate and machine ID made anew" + given
 		}
 		given += ", hostname " + p.Hostname
 		if text := startupConfigText(p); text != "" {
