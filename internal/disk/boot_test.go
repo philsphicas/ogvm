@@ -96,14 +96,17 @@ func TestBootNote(t *testing.T) {
 		slot  string
 		note  string
 	}{
-		{"a new VM", initialEnvironment(), SlotNew, "platypus_0", "its first boot since it was installed"},
-		{"the first boot of an installed slot", installed, SlotNew, "platypus_1", "its first boot since it was installed"},
+		{"a new VM", initialEnvironment(), SlotNew, "platypus_0", "on trial: not marked booted since it was installed"},
+		{"the first boot of an installed slot", installed, SlotNew, "platypus_1", "on trial: not marked booted since it was installed"},
 		{"an installed slot that booted", with("platypus_1_BOOTED", "1"), SlotBooted, "platypus_1", ""},
 		{"a failed trial", with("platypus_1_TRY", "1"), SlotFailed, "platypus_0",
 			"falling back: platypus_1 (firmware 2.0), first in the boot order, did not finish its last boot"},
 		{"an install under way", with("ORDER", "platypus_0 platypus_1", "platypus_1_OK", "0"), SlotBad, "platypus_0", ""},
 		{"a slot marked bad", with("platypus_1_OK", "0"), SlotBad, "platypus_0",
 			"falling back: platypus_1 (firmware 2.0), first in the boot order, is marked bad, as while an install into it is incomplete"},
+		// RAUC marks a slot bad as it installs into it, before the
+		// firmware clears its BOOTED.
+		{"an install into a slot that booted", with("ORDER", "platypus_0 platypus_1", "platypus_1_OK", "0", "platypus_1_BOOTED", "1"), SlotBad, "platypus_0", ""},
 	} {
 		slot, err := selectSlot(tc.env)
 		if err != nil || slot != tc.slot {
@@ -120,6 +123,12 @@ func TestBootNote(t *testing.T) {
 		if got := bootNote(tc.env, slot, slots); got != tc.note {
 			t.Errorf("%s: note %q, want %q", tc.name, got, tc.note)
 		}
+	}
+}
+
+func TestPrintable(t *testing.T) {
+	if got := printable("25.11.9\x1b]0;x\x07\xff ü"); got != "25.11.9?]0;x?? ü" {
+		t.Fatalf("got %q", got)
 	}
 }
 

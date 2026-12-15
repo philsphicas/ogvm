@@ -18,6 +18,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/fsutil"
@@ -116,13 +117,14 @@ const (
 	SlotBad SlotState = "bad"
 )
 
-// slotState is slot's state in env.
+// slotState is slot's state in env. A slot marked bad is reported so even
+// with a stale BOOTED.
 func slotState(env map[string]string, slot string) SlotState {
 	switch {
-	case env[slot+"_BOOTED"] == "1":
-		return SlotBooted
 	case env[slot+"_OK"] != "1":
 		return SlotBad
+	case env[slot+"_BOOTED"] == "1":
+		return SlotBooted
 	case env[slot+"_TRY"] != "0":
 		return SlotFailed
 	}
@@ -171,9 +173,20 @@ func bootNote(env map[string]string, slot string, slots map[string]Slot) string 
 		return fmt.Sprintf("falling back: %s, first in the boot order, %s", first, first.State.Describe())
 	}
 	if slots[slot].State == SlotNew {
-		return "its first boot since it was installed"
+		return "on trial: not marked booted since it was installed"
 	}
 	return ""
+}
+
+// printable replaces what is not printable in text from the guest's disk,
+// such as a terminal's escape sequences, so it can be reported.
+func printable(text string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsPrint(r) {
+			return r
+		}
+		return '?'
+	}, strings.ToValidUTF8(text, "?"))
 }
 
 // viewFile is the copy of the boot partition in a work directory. The
@@ -473,7 +486,7 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 				}
 			}
 		}
-		slots[name] = Slot{Name: name, Version: version, State: state}
+		slots[name] = Slot{Name: name, Version: printable(version), State: state}
 	}
 	for _, suffix := range []string{".bin", ".bin.sig", ".bin.cmdline.sig"} {
 		limit := int64(16384)
@@ -507,7 +520,7 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 		return nil, err
 	}
 	sel := &Selection{
-		Slot: slot, Kernel: kernel, Version: fields["version"], previous: current,
+		Slot: slot, Kernel: kernel, Version: printable(fields["version"]), previous: current,
 		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
 		Note:    bootNote(env, slot, slots),
 	}
