@@ -7,9 +7,9 @@
 //   - At start it removes a stale socket that nothing listens on (the
 //     connection is refused), never one that a live listener owns.
 //   - Nobody can connect before the socket has its mode.
-//   - ogvm's listeners take a lock on the socket's directory (flock) while
-//     they replace, publish or remove a socket, so two of them cannot both
-//     claim a path.
+//   - ogvm's listeners hold a lock while they replace, publish or remove a
+//     socket, so two of them cannot both claim a path: a flock on LockFile
+//     in the socket's directory, which only its owner can open.
 //
 // Admission, such as one client at a time, is the caller's job.
 package listener
@@ -30,6 +30,10 @@ import (
 
 // MaxPath is the longest socket pathname Linux takes.
 const MaxPath = 107
+
+// LockFile is the lock that ogvm's listeners share, in the directory of
+// their sockets.
+const LockFile = ".lock"
 
 // Listener is a Unix socket listener that owns its socket file.
 type Listener struct {
@@ -105,16 +109,17 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 	return &Listener{UnixListener: l, path: path, info: info}, nil
 }
 
-// lockDir takes the lock on dir that ogvm's listeners share; the returned
-// function releases it.
+// lockDir takes the lock that ogvm's listeners share in dir, creating its
+// file only for this user; the returned function releases it.
 func lockDir(dir string) (func(), error) {
-	fd, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	path := filepath.Join(dir, LockFile)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: dir, Err: err}
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
 	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
 		_ = unix.Close(fd)
-		return nil, &os.PathError{Op: "flock", Path: dir, Err: err}
+		return nil, &os.PathError{Op: "flock", Path: path, Err: err}
 	}
 	return func() { _ = unix.Close(fd) }, nil
 }
@@ -147,13 +152,19 @@ func (l *Listener) Addr() net.Addr { return &net.UnixAddr{Name: l.path, Net: "un
 func (l *Listener) Close() error {
 	var err error
 	l.once.Do(func() {
-		if unlock, lockErr := lockDir(filepath.Dir(l.path)); lockErr == nil {
-			if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
-				os.Remove(l.path)
-			}
-			unlock()
-		}
+		// Closing first frees a descriptor for the lock.
 		err = l.UnixListener.Close()
+		unlock, lockErr := lockDir(filepath.Dir(l.path))
+		if lockErr != nil {
+			err = errors.Join(err, fmt.Errorf("removing %s: %w", l.path, lockErr))
+			return
+		}
+		defer unlock()
+		if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
+			if removeErr := os.Remove(l.path); removeErr != nil {
+				err = errors.Join(err, removeErr)
+			}
+		}
 	})
 	return err
 }

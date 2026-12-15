@@ -35,9 +35,15 @@ func TestOwnership(t *testing.T) {
 	if err != nil || info.Mode().Perm() != 0o660 {
 		t.Fatalf("socket %v, %v", info, err)
 	}
-	replaced.Close()
+	if err := replaced.Close(); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
 		t.Fatal("Close left the socket")
+	}
+	// The lock is for this user only.
+	if info, err := os.Lstat(filepath.Join(filepath.Dir(stale), LockFile)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock %v, %v", info, err)
 	}
 	// Anything else is refused.
 	file := filepath.Join(t.TempDir(), "file")
@@ -46,6 +52,22 @@ func TestOwnership(t *testing.T) {
 	}
 	if _, err := Listen(file, 0o660); err == nil {
 		t.Fatal("a regular file was replaced")
+	}
+}
+
+func TestSearchOnlyDirectory(t *testing.T) {
+	// A directory others can only search (or this user cannot read) works.
+	dir := filepath.Join(t.TempDir(), "consoles")
+	if err := os.Mkdir(dir, 0o311); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	l, err := Listen(filepath.Join(dir, "console.sock"), 0o660)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
