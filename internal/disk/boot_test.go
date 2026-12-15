@@ -404,7 +404,8 @@ func TestCheckBacking(t *testing.T) {
 	ctx := context.Background()
 	overlay := func(name, backing, format string) string {
 		path := filepath.Join(dir, name)
-		if _, err := tool.Run(ctx, nil, 0, "qemu-img", "create", "-q", "-f", "qcow2", "-b", backing, "-F", format, path); err != nil {
+		// Of the right size, whatever the backing file reads as.
+		if _, err := tool.Run(ctx, nil, 0, "qemu-img", "create", "-q", "-f", "qcow2", "-b", backing, "-F", format, path, fmt.Sprint(spec.DiskBytes)); err != nil {
 			t.Fatal(err)
 		}
 		return path

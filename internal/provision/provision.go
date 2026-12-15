@@ -586,7 +586,7 @@ const regenerateIdentity = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /etc/ssh/s
 	" && /usr/libexec/openssh/sshd_check_keys" +
 	" && rm -f /etc/config/cert/default.*" +
 	" && /etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs" +
-	" && systemctl try-reload-or-restart nginx" +
+	" && systemctl reload-or-restart nginx" +
 	" && rm -f /etc/machine-id && systemd-machine-id-setup" +
 	" && sync"
 

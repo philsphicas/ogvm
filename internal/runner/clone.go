@@ -131,6 +131,12 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	}
 	tools := disk.Tools{QEMUImg: q.Bin("qemu-img"), QEMUIO: q.Bin("qemu-io")}
 	goldenDisk := filepath.Join(s.Golden, vmdir.DiskFile)
+	// A regular file, before qemu-img opens it.
+	if f, err := fsutil.OpenRegular(goldenDisk, maxGoldenFile); err != nil {
+		return nil, fmt.Errorf("the golden image: %w", err)
+	} else {
+		f.Close()
+	}
 	if err := disk.Check(ctx, goldenDisk, m.Spec(), tools, ""); err != nil {
 		return nil, fmt.Errorf("the golden image: %w", err)
 	}

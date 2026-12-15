@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -126,10 +127,7 @@ func TestPrepareClone(t *testing.T) {
 		_ = os.Chmod(golden, 0o755)
 		_ = os.Chmod(filepath.Join(golden, vmdir.TPMDir), 0o755)
 	})
-	before, err := os.ReadDir(golden)
-	if err != nil {
-		t.Fatal(err)
-	}
+	before := snapshot(t, golden)
 	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvRootPassword: "Clone123"})
 	r.store = store
 	vm, err := r.prepareClone(context.Background())
@@ -157,8 +155,8 @@ func TestPrepareClone(t *testing.T) {
 	if data, err := os.ReadFile(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)); err != nil || string(data) != "TPM state" {
 		t.Fatalf("TPM state %q, %v", data, err)
 	}
-	if after, err := os.ReadDir(golden); err != nil || len(after) != len(before) {
-		t.Fatalf("the golden image changed: %v", err)
+	if after := snapshot(t, golden); !maps.Equal(before, after) {
+		t.Fatalf("the golden image changed: %v, now %v", before, after)
 	}
 	if state, _, err := vmdir.Inspect(r.dir); err != nil || state != vmdir.Complete {
 		t.Fatalf("the clone is %v: %v", state, err)
