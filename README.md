@@ -103,30 +103,20 @@ root (the image's default): its root process stays to wire links as they come an
 while the VM runs unprivileged. Without them, the VM still runs, its ports unlinked, and a
 link that appears is reported as needing the container to be recreated with them.
 
+In containerlab, with the node as in [In containerlab](#in-containerlab):
+
 ```yaml
-name: lab
-topology:
   nodes:
     og1:
-      kind: linux
-      image: ogvm:dev
-      restart-policy: "no"         # not "always", which would restart a powered-off Opengear
+      # ... as in "In containerlab"
       devices: [/dev/kvm, /dev/net/tun]
       cap-add: [NET_ADMIN]
-      binds:
-        - /path/to/OM22xx-25.11.9-production-signed.raucb:/firmware.raucb:ro
-        - __clabNodeDir__/data:/data   # mkdir -p clab-lab/og1/data first
-      env:
-        OGVM_MODEL: OM2248-10G
-        OGVM_FIRMWARE: /firmware.raucb
     host1:
       kind: linux
       image: alpine
   links:
     - endpoints: ["og1:net3", "host1:eth1"]
 ```
-
-containerlab refuses to deploy while a bind's source is missing, hence the `mkdir -p`.
 
 ### Links natively
 
@@ -246,7 +236,8 @@ og1:
   kind: linux
   image: ogvm:dev
   restart-policy: "no"          # kind linux would restart an Opengear powered off
-  devices: [/dev/kvm]
+  devices: [/dev/kvm, /dev/net/tun]   # /dev/net/tun and NET_ADMIN: network links
+  cap-add: [NET_ADMIN]
   env:
     OGVM_MODEL: OM2248-10G
     OGVM_FIRMWARE: /firmware.raucb
