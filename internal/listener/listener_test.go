@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -41,7 +42,10 @@ func TestOwnership(t *testing.T) {
 	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
 		t.Fatal("Close left the socket")
 	}
-	// The lock is for this user only.
+	// The lock is left, for this user only; nothing else is.
+	if left, _ := os.ReadDir(filepath.Dir(stale)); len(left) != 1 || left[0].Name() != LockFile {
+		t.Fatalf("left %v", left)
+	}
 	if info, err := os.Lstat(filepath.Join(filepath.Dir(stale), LockFile)); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("lock %v, %v", info, err)
 	}
@@ -62,12 +66,22 @@ func TestSearchOnlyDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
-	l, err := Listen(filepath.Join(dir, "console.sock"), 0o660)
-	if err != nil {
+	path := filepath.Join(dir, "console.sock")
+	for range 2 {
+		l, err := Listen(path, 0o660)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// No private directory is left behind.
+	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
+	if left, _ := os.ReadDir(dir); len(left) != 1 || left[0].Name() != LockFile {
+		t.Fatalf("left %v", left)
 	}
 }
 
@@ -120,6 +134,38 @@ func TestLongPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
+}
+
+func TestLockFile(t *testing.T) {
+	// Created only for this user, whatever the umask.
+	dir := t.TempDir()
+	old := syscall.Umask(0o277)
+	l, err := Listen(filepath.Join(dir, "port01.sock"), 0o660)
+	syscall.Umask(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Lstat(filepath.Join(dir, LockFile)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("lock %v, %v", info, err)
+	}
+	// A lock others could open, and so hold, is refused, as is anything
+	// but a file.
+	if err := os.Chmod(filepath.Join(dir, LockFile), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(filepath.Join(dir, "port01.sock"), 0o660); err == nil || !strings.Contains(err.Error(), "mode 0600") {
+		t.Fatalf("got %v", err)
+	}
+	other := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, LockFile), filepath.Join(other, LockFile)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(filepath.Join(other, "port01.sock"), 0o660); err == nil {
+		t.Fatal("a symlinked lock was used")
+	}
 }
 
 func TestConcurrentListenersClaimOnce(t *testing.T) {

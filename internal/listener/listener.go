@@ -9,7 +9,7 @@
 //   - Nobody can connect before the socket has its mode.
 //   - ogvm's listeners hold a lock while they replace, publish or remove a
 //     socket, so two of them cannot both claim a path: a flock on LockFile
-//     in the socket's directory, which only its owner can open.
+//     in the socket's directory, a file that only its owner can open.
 //
 // Admission, such as one client at a time, is the caller's job.
 package listener
@@ -41,20 +41,31 @@ type Listener struct {
 	path string
 	// info identifies the socket file Listen created.
 	info os.FileInfo
+	// lock is the open LockFile, kept for Close.
+	lock int
 	once sync.Once
 }
 
 // Listen creates the socket at path, with mode, and listens on it.
-func Listen(path string, mode os.FileMode) (*Listener, error) {
+func Listen(path string, mode os.FileMode) (_ *Listener, err error) {
+	path = filepath.Clean(path)
 	if len(path) > MaxPath {
 		return nil, fmt.Errorf("the socket path %s is longer than %d bytes", path, MaxPath)
 	}
 	dir := filepath.Dir(path)
-	unlock, err := lockDir(dir)
+	lock, err := openLock(dir)
 	if err != nil {
 		return nil, err
 	}
-	defer unlock()
+	defer func() {
+		if err != nil {
+			_ = unix.Close(lock)
+		}
+	}()
+	if err := unix.Flock(lock, unix.LOCK_EX); err != nil {
+		return nil, &os.PathError{Op: "flock", Path: filepath.Join(dir, LockFile), Err: err}
+	}
+	defer func() { _ = unix.Flock(lock, unix.LOCK_UN) }()
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSocket == 0 {
 			return nil, fmt.Errorf("%s exists and is not a socket", path)
@@ -80,12 +91,17 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(private)
 	fd, err := unix.Open(private, unix.O_PATH|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if err != nil {
+		_ = os.Remove(private)
 		return nil, &os.PathError{Op: "open", Path: private, Err: err}
 	}
-	defer func() { _ = unix.Close(fd) }()
+	defer func() {
+		// Through the descriptor: dir need not be readable.
+		_ = unix.Unlinkat(fd, "s", 0)
+		_ = unix.Close(fd)
+		_ = os.Remove(private)
+	}()
 	staged := fmt.Sprintf("/proc/self/fd/%d/s", fd)
 	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
 	if err != nil {
@@ -106,22 +122,41 @@ func Listen(path string, mode os.FileMode) (*Listener, error) {
 		l.Close()
 		return nil, err
 	}
-	return &Listener{UnixListener: l, path: path, info: info}, nil
+	return &Listener{UnixListener: l, path: path, info: info, lock: lock}, nil
 }
 
-// lockDir takes the lock that ogvm's listeners share in dir, creating its
-// file only for this user; the returned function releases it.
-func lockDir(dir string) (func(), error) {
+// openLock opens LockFile in dir, creating it if need be. Only its owner,
+// this user, may be able to open it: anyone else who could would be able
+// to hold the lock.
+func openLock(dir string) (int, error) {
 	path := filepath.Join(dir, LockFile)
-	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	fd, err := unix.Open(path, unix.O_RDWR|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0o600)
+	if err == nil {
+		// Whatever the umask.
+		if err := unix.Fchmod(fd, 0o600); err != nil {
+			_ = unix.Close(fd)
+			return -1, &os.PathError{Op: "chmod", Path: path, Err: err}
+		}
+		return fd, nil
+	}
+	if !errors.Is(err, unix.EEXIST) {
+		return -1, &os.PathError{Op: "create", Path: path, Err: err}
+	}
+	uid := os.Geteuid()
+	fd, err = unix.Open(path, unix.O_RDWR|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+		return -1, fmt.Errorf("%s: %w; it must be a file of UID %d's with mode 0600", path, err, uid)
 	}
-	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+	var st unix.Stat_t
+	if err := unix.Fstat(fd, &st); err != nil {
 		_ = unix.Close(fd)
-		return nil, &os.PathError{Op: "flock", Path: path, Err: err}
+		return -1, &os.PathError{Op: "stat", Path: path, Err: err}
 	}
-	return func() { _ = unix.Close(fd) }, nil
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != uid || st.Mode&0o077 != 0 {
+		_ = unix.Close(fd)
+		return -1, fmt.Errorf("%s must be a file of UID %d's with mode 0600", path, uid)
+	}
+	return fd, nil
 }
 
 // privateDir creates a new directory, only for this user, in dir, with a
@@ -131,7 +166,8 @@ func privateDir(dir string) (string, error) {
 		path := filepath.Join(dir, fmt.Sprintf(".c%04x", rand.IntN(1<<16)))
 		err := os.Mkdir(path, 0o700)
 		if err == nil {
-			return path, nil
+			// Whatever the umask.
+			return path, os.Chmod(path, 0o700)
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return "", err
@@ -152,19 +188,18 @@ func (l *Listener) Addr() net.Addr { return &net.UnixAddr{Name: l.path, Net: "un
 func (l *Listener) Close() error {
 	var err error
 	l.once.Do(func() {
-		// Closing first frees a descriptor for the lock.
-		err = l.UnixListener.Close()
-		unlock, lockErr := lockDir(filepath.Dir(l.path))
-		if lockErr != nil {
-			err = errors.Join(err, fmt.Errorf("removing %s: %w", l.path, lockErr))
-			return
-		}
-		defer unlock()
-		if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
-			if removeErr := os.Remove(l.path); removeErr != nil {
-				err = errors.Join(err, removeErr)
+		// Removed while it still listens, under the lock: no other
+		// listener can claim the path meanwhile, and the socket's inode
+		// cannot be reused.
+		if err = unix.Flock(l.lock, unix.LOCK_EX); err == nil {
+			if info, statErr := os.Lstat(l.path); statErr == nil && os.SameFile(info, l.info) {
+				err = os.Remove(l.path)
 			}
+		} else {
+			err = fmt.Errorf("removing %s: %w", l.path, err)
 		}
+		err = errors.Join(err, l.UnixListener.Close())
+		_ = unix.Close(l.lock)
 	})
 	return err
 }

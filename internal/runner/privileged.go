@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/listener"
 )
 
 // The container's ownership contract. ogvm run starts as root (the image's
@@ -26,7 +27,8 @@ import (
 //     must already be theirs.
 //   - A console directory under a mounted /consoles (/consoles/NODE), or
 //     OGVM_CONSOLES outside the VM directory, is created with mode 0755 and
-//     given to them. Its console.sock has mode 0660: anyone in RunnerGID, or
+//     given to them, as is the lock the socket listeners share there
+//     (.lock). Its console.sock has mode 0660: anyone in RunnerGID, or
 //     root, can attach. A console directory inside the VM directory is the
 //     runner's to create.
 //   - Ownership and modes are changed through a directory opened without
@@ -82,6 +84,9 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 			return 1, err
 		}
 		if err := own(consoles, false, 0o755); err != nil {
+			return 1, err
+		}
+		if err := ownLock(consoles); err != nil {
 			return 1, err
 		}
 		if err := reachable(filepath.Dir(consoles), groups); err != nil {
@@ -185,6 +190,16 @@ func searchable(info os.FileInfo, groups []uint32) (string, bool) {
 func inside(dir, path string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
+}
+
+// ownLock gives the listeners' lock in dir, if there is one, to the runner
+// user: a run as another user may have left it. Its mode stays 0600.
+func ownLock(dir string) error {
+	path := filepath.Join(dir, listener.LockFile)
+	if err := unix.Fchownat(unix.AT_FDCWD, path, RunnerUID, RunnerGID, unix.AT_SYMLINK_NOFOLLOW); err != nil && !errors.Is(err, unix.ENOENT) {
+		return &os.PathError{Op: "chown", Path: path, Err: err}
+	}
+	return nil
 }
 
 // own gives dir, which must not be a symlink, to the runner user and, with
