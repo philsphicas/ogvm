@@ -62,10 +62,8 @@ type runner struct {
 	version     string
 	log         io.Writer
 	settings    config.Settings
-	// previous is the last run's status, if it was ogvm's.
-	previous *vmdir.Status
-	store    assets.Store
-	node     string
+	store       assets.Store
+	node        string
 	// links is the connection to the privileged supervisor, in a
 	// container, until the ports are wired.
 	links *net.UnixConn
@@ -226,13 +224,6 @@ func Run(ctx context.Context, o Options) (err error) {
 	start, err := vmdir.ProcessStart(pid)
 	if err != nil {
 		return err
-	}
-	// Before this run replaces it: for a VM that predates recorded
-	// resources, it may be all that shows them.
-	if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Program == "ogvm" {
-		r.previous = s
-	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("reading the last run's status: %w", err)
 	}
 	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
 	defer func() {
@@ -670,21 +661,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
 	}
-	// The resources are recorded first: a VM from an earlier ogvm gets
-	// those a successful run would record, while its last run's status,
-	// which they may come from, is still there.
-	if vm.Resources == nil {
-		if m.cpus, m.mem, err = r.lastRun(m.spec, m.cpus, m.mem); err != nil {
-			return err
-		}
-		next := *vm
-		next.Schema, next.Resources = vmdir.Schema, &vmdir.Resources{CPUs: m.cpus, MemoryMiB: m.mem}
-		if err := next.Save(r.dir); err != nil {
-			return err
-		}
-		*vm = next
-		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
-	}
 	// The settings are checked before wiring, which changes the
 	// container's interfaces.
 	if err := r.settings.CheckPorts(m.model); err != nil {
@@ -980,29 +956,9 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 	return plan, nil
 }
 
-// lastRun returns, for a VM created by an ogvm that did not record its
-// resources, those set now (cpus and mem, from resources), else those its
-// last run launched the guest with. It does not guess: if they are not set
-// and the last run did not launch the guest, it fails.
-func (r *runner) lastRun(spec model.Spec, cpus, mem int) (int, int, error) {
-	p := r.previous
-	known := p != nil && p.Boots > 0 && p.CPUs > 0 && p.MemoryMiB > 0
-	if (r.settings.CPUs == 0 || r.settings.MemoryMiB == 0) && !known {
-		return 0, 0, fmt.Errorf("this VM was created by an earlier ogvm, which did not record its CPUs and memory, and its last run did not launch it: "+
-			"set %s and %s to the values it was created with (the model's defaults are %d and %d MiB); they are recorded then",
-			config.EnvCPUs, config.EnvMemory, spec.DefaultCPUs, spec.DefaultMemory)
-	}
-	if r.settings.CPUs == 0 {
-		cpus = p.CPUs
-	}
-	if r.settings.MemoryMiB == 0 {
-		mem = p.MemoryMiB
-	}
-	return cpus, mem, nil
-}
-
 // resources returns the effective CPUs and memory: those recorded, which
-// the settings may only repeat, else the settings' or the model's.
+// the settings may only repeat, else (as the VM is prepared) the settings'
+// or the model's.
 func (r *runner) resources(spec model.Spec, recorded *vmdir.Resources) (int, int, error) {
 	if recorded != nil {
 		for _, c := range []struct {

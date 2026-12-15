@@ -320,10 +320,8 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
-	resources := func(cpus, mem int, fixed bool) {
-		if cpus == 0 || modelErr != nil {
-			return
-		}
+	if modelErr == nil {
+		cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
 		spec := m.Spec()
 		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
 		var overrides []string
@@ -336,13 +334,7 @@ func show(out io.Writer, dir string) error {
 		if len(overrides) > 0 {
 			text += " (" + strings.Join(overrides, "; ") + ")"
 		}
-		if fixed {
-			text += ", fixed at creation"
-		}
-		row("Resources", "%s", text)
-	}
-	if vm.Resources != nil {
-		resources(vm.Resources.CPUs, vm.Resources.MemoryMiB, true)
+		row("Resources", "%s, fixed at creation", text)
 	}
 	if status == nil {
 		row("State", "never run")
@@ -363,11 +355,6 @@ func show(out io.Writer, dir string) error {
 	row("State", "%s%s at %s", label, state, status.Updated.Local().Format(time.RFC3339))
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
-	}
-	// A VM not run since an ogvm that did not record its resources: those
-	// of its last run.
-	if vm.Resources == nil {
-		resources(status.CPUs, status.MemoryMiB, false)
 	}
 	if status.Slot != "" {
 		note := ""

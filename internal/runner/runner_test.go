@@ -523,35 +523,6 @@ func TestPublishLastIsLast(t *testing.T) {
 	}
 }
 
-func TestLastRun(t *testing.T) {
-	spec, _ := model.SpecFor(model.OM2200)
-	// Neither set nor shown by the last run: no guess.
-	r, _ := testRunner(t, map[string]string{config.EnvMemory: "3072"})
-	if _, _, err := r.lastRun(spec, 4, 3072); err == nil || !strings.Contains(err.Error(), "did not record") {
-		t.Fatalf("got %v", err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvCPUs: "4", config.EnvMemory: "3072"})
-	if cpus, mem, err := r.lastRun(spec, 4, 3072); err != nil || cpus != 4 || mem != 3072 {
-		t.Fatalf("both set: %d, %d, %v", cpus, mem, err)
-	}
-	// The last run's, unless set now.
-	r, _ = testRunner(t, map[string]string{})
-	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
-	if cpus, mem, err := r.lastRun(spec, 4, 8192); err != nil || cpus != 2 || mem != 3072 {
-		t.Fatalf("got %d, %d, %v", cpus, mem, err)
-	}
-	// A run that never launched the guest does not show its resources.
-	r.previous.Boots = 0
-	if _, _, err := r.lastRun(spec, 4, 8192); err == nil {
-		t.Fatal("trusted a run that never launched the guest")
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvMemory: "4096"})
-	r.previous = &vmdir.Status{CPUs: 2, MemoryMiB: 3072, Boots: 1}
-	if cpus, mem, err := r.lastRun(spec, 4, 4096); err != nil || cpus != 2 || mem != 4096 {
-		t.Fatalf("got %d, %d, %v", cpus, mem, err)
-	}
-}
-
 func TestBootOutput(t *testing.T) {
 	for output, want := range map[string]bool{
 		"": false,
