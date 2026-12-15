@@ -923,6 +923,15 @@ func TestAddressReadBack(t *testing.T) {
 			g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net3", "mode": "static",
 				"ipv4_static_settings.address": "10.0.1.2", "ipv4_static_settings.netmask": "255.255.255.0"})
 		}, "still has the factory address 192.168.0.1/24"},
+		// Another connection with the requested settings does not stand
+		// for the one updated.
+		"update not taken": {func(g *fakeGuest) {
+			g.ignoredFields = []string{"ipv4_static_settings.netmask"}
+			g.conns[4]["ipv4_static_settings.address"] = "10.0.1.2"
+			g.conns = append(g.conns, map[string]string{"id": "system_net_conns-8", "physif": "net3", "mode": "static",
+				"ipv4_static_settings.address": "10.0.1.2", "ipv4_static_settings.netmask": "255.255.255.252",
+				"ipv4_static_settings.gateway": "10.0.1.1"})
+		}, "does not report it"},
 	} {
 		g := newGuest("Opengear1", false)
 		tc.setup(g)

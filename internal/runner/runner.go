@@ -593,6 +593,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
+	// Ports first: nothing is recorded for a run that fails anyway.
+	if err := r.settings.CheckPorts(m.model); err != nil {
+		return err
+	}
 	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
 	}
@@ -610,9 +614,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	// Check everything before wiring, which changes the container's
 	// interfaces.
-	if err := r.settings.CheckPorts(m.model); err != nil {
-		return err
-	}
 	if err := r.planProvisioning(m); err != nil {
 		return err
 	}
@@ -787,9 +788,11 @@ func (r *runner) planProvisioning(m *machine) error {
 	}
 	// Only the steps still to do need their settings.
 	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: m.model.FactoryStatic}
-	if !p.AddressesDone && p.Addresses != nil && r.settings.AddressingSet() &&
+	// Once the addresses are recorded, or given, a changed request is not
+	// used.
+	if (p.AddressesDone || p.Addresses != nil) && r.settings.AddressingSet() &&
 		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
-		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning is already giving %s", addressesText(p.Addresses))
+		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gives %s", orNone(addressesText(p.Addresses)))
 	}
 	if !p.AddressesDone && p.Addresses == nil {
 		if err := r.settings.CheckAddressing(); err != nil {

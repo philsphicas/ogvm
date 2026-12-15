@@ -351,8 +351,14 @@ func TestPendingAddressingNotes(t *testing.T) {
 		if err := r.planProvisioning(mach); err != nil {
 			t.Fatal(err)
 		}
-		if got := strings.Contains(log.String(), "already giving net3 10.0.1.2/30 via 10.0.1.1"); got != tc.note {
+		if got := strings.Contains(log.String(), "already gives net3 10.0.1.2/30 via 10.0.1.1"); got != tc.note {
 			t.Errorf("%v: note %v: %s", tc.env, got, log.String())
 		}
+	}
+	// Done, with no addresses, and the hostname or logout still to do.
+	r, log := testRunner(t, map[string]string{"OGVM_NET1_GATEWAY": "10.0.0.1"})
+	mach := &machine{model: m, vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true}}}
+	if err := r.planProvisioning(mach); err != nil || !strings.Contains(log.String(), "already gives no static addresses") {
+		t.Fatal(err, log.String())
 	}
 }

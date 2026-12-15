@@ -639,7 +639,8 @@ func (s *session) address(a Address, factoryStatic string) error {
 		if c.physif != a.Port || c.mode != "static" {
 			continue
 		}
-		if c.address == addr && c.netmask == mask && c.gateway == gateway {
+		// An update must have taken in the connection updated.
+		if c.address == addr && c.netmask == mask && c.gateway == gateway && (target == nil || c.id == target.id) {
 			given = true
 		} else if a.Port == factoryStatic && a.Prefix != FactoryAddress &&
 			c.address == FactoryAddress.Addr().String() && c.netmask == netmask(FactoryAddress.Bits()) {
