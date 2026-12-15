@@ -200,11 +200,12 @@ func separate(dir, consoles string) bool {
 
 // insideSource reports whether path lies, in its file system, in dir or in
 // a file system mounted below dir, which a bind mount can make look
-// elsewhere. Both are absolute, with symlinks resolved.
+// elsewhere. Both are absolute, with symlinks resolved. If mountinfo does
+// not tell where either lies, it may: true.
 func insideSource(list []mount, dir, path string) bool {
 	device, src := source(list, path)
-	if device == "" {
-		return false
+	if dirDevice, _ := source(list, dir); device == "" || dirDevice == "" {
+		return true
 	}
 	roots := []string{dir}
 	for _, m := range list {
