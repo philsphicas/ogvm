@@ -18,23 +18,21 @@
 //     is discarded, never delivered afterwards.
 //   - A slow client never stalls the console: output it cannot take in time
 //     is dropped. Notices about ownership are always delivered.
-//   - The broker creates the console socket. At start it removes a stale
-//     socket that nothing listens on (the connection is refused), never one
-//     that a live listener owns.
+//   - The broker creates the console socket, by the rules of package
+//     listener.
 package console
 
 import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
+
+	"github.com/philsphicas/ogvm/internal/listener"
 )
 
 // Broker is the console broker.
@@ -47,9 +45,7 @@ type Broker struct {
 	guest    net.Conn
 	client   *client
 	session  *Session
-	listener *net.UnixListener
-	socket   os.FileInfo
-	path     string
+	listener *listener.Listener
 	// listening is set by the first Listen: a broker listens once.
 	listening bool
 	// closed is set by Close: a listener set up meanwhile is closed.
@@ -114,15 +110,9 @@ func (c *client) close() {
 	})
 }
 
-// maxSocketPath is the longest socket pathname Linux takes.
-const maxSocketPath = 107
-
 // Listen creates the console socket at path, with mode, and serves clients
 // on it until Close. A broker listens once.
 func (b *Broker) Listen(path string, mode os.FileMode) (err error) {
-	if len(path) > maxSocketPath {
-		return fmt.Errorf("the socket path %s is longer than %d bytes", path, maxSocketPath)
-	}
 	b.mu.Lock()
 	if b.listening {
 		b.mu.Unlock()
@@ -137,80 +127,19 @@ func (b *Broker) Listen(path string, mode os.FileMode) (err error) {
 			b.mu.Unlock()
 		}
 	}()
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSocket == 0 {
-			return fmt.Errorf("%s exists and is not a socket", path)
-		}
-		conn, err := net.DialTimeout("unix", path, time.Second)
-		if err == nil {
-			conn.Close()
-			return fmt.Errorf("%s is served by another process", path)
-		}
-		if !errors.Is(err, syscall.ECONNREFUSED) {
-			return fmt.Errorf("%s may be served by another process: %w", path, err)
-		}
-		if err := os.Remove(path); err != nil {
-			return err
-		}
-	}
-	// Bind in a private directory beside path, set the mode, then link the
-	// socket into place: nobody can connect before the mode applies, and
-	// the link fails if another listener has claimed path meanwhile. The
-	// staging name (DIR/.cXXXX/s) is no longer than a final name of eight
-	// bytes or more, such as console.sock.
-	private, err := privateDir(filepath.Dir(path))
+	l, err := listener.Listen(path, mode)
 	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(private)
-	staged := filepath.Join(private, "s")
-	listener, err := net.ListenUnix("unix", &net.UnixAddr{Name: staged, Net: "unix"})
-	if err != nil {
-		return err
-	}
-	listener.SetUnlinkOnClose(false)
-	if err := os.Chmod(staged, mode); err != nil {
-		listener.Close()
-		return err
-	}
-	// The socket's identity is that of the inode bound here.
-	info, err := os.Lstat(staged)
-	if err != nil {
-		listener.Close()
-		return err
-	}
-	if err := os.Link(staged, path); err != nil {
-		listener.Close()
 		return err
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.closed {
-		if current, err := os.Lstat(path); err == nil && os.SameFile(current, info) {
-			os.Remove(path)
-		}
-		listener.Close()
+		l.Close()
 		return errors.New("the console broker is closed")
 	}
-	b.listener, b.socket, b.path = listener, info, path
-	go b.serve(listener)
+	b.listener = l
+	go l.Serve(func(conn net.Conn) { b.admit(l, conn) })
 	return nil
-}
-
-// privateDir creates a new directory, only for this user, in dir, with a
-// short name.
-func privateDir(dir string) (string, error) {
-	for range 100 {
-		path := filepath.Join(dir, fmt.Sprintf(".c%04x", rand.IntN(1<<16)))
-		err := os.Mkdir(path, 0o700)
-		if err == nil {
-			return path, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", err
-		}
-	}
-	return "", fmt.Errorf("cannot create a private directory in %s", dir)
 }
 
 // Close stops serving: it removes the console socket, if it is still the
@@ -220,9 +149,6 @@ func (b *Broker) Close() {
 	defer b.mu.Unlock()
 	b.closed = true
 	if b.listener != nil {
-		if info, err := os.Lstat(b.path); err == nil && os.SameFile(info, b.socket) {
-			os.Remove(b.path)
-		}
 		b.listener.Close()
 		b.listener = nil
 	}
@@ -232,30 +158,12 @@ func (b *Broker) Close() {
 	}
 }
 
-func (b *Broker) serve(listener *net.UnixListener) {
-	delay := 10 * time.Millisecond
-	for {
-		conn, err := listener.Accept()
-		if errors.Is(err, net.ErrClosed) {
-			return
-		}
-		if err != nil {
-			// Such as EMFILE: try again later.
-			time.Sleep(delay)
-			delay = min(2*delay, time.Second)
-			continue
-		}
-		delay = 10 * time.Millisecond
-		b.admit(listener, conn)
-	}
-}
-
 // admit makes conn, accepted by listener, the client, or turns it away if
 // there is one or the broker has stopped serving.
-func (b *Broker) admit(listener *net.UnixListener, conn net.Conn) {
+func (b *Broker) admit(l *listener.Listener, conn net.Conn) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.listener != listener {
+	if b.listener != l {
 		conn.Close()
 		return
 	}

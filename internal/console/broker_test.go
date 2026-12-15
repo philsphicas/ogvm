@@ -213,42 +213,6 @@ func TestClientSurvivesQEMURelaunch(t *testing.T) {
 	readUntil(t, second, "kept\r")
 }
 
-func TestListenSocketOwnership(t *testing.T) {
-	_, path := listen(t)
-	// A live listener's socket is never taken over.
-	if err := New().Listen(path, 0o660); err == nil || !strings.Contains(err.Error(), "served by another process") {
-		t.Fatalf("got %v", err)
-	}
-	// A stale socket is replaced.
-	stale := filepath.Join(t.TempDir(), "stale.sock")
-	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: stale, Net: "unix"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.SetUnlinkOnClose(false)
-	l.Close()
-	b := New()
-	if err := b.Listen(stale, 0o660); err != nil {
-		t.Fatal(err)
-	}
-	info, err := os.Stat(stale)
-	if err != nil || info.Mode().Perm() != 0o660 {
-		t.Fatalf("socket %v, %v", info, err)
-	}
-	b.Close()
-	if _, err := os.Lstat(stale); !os.IsNotExist(err) {
-		t.Fatal("Close left the socket")
-	}
-	// Anything else is refused.
-	file := filepath.Join(t.TempDir(), "file")
-	if err := os.WriteFile(file, nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := New().Listen(file, 0o660); err == nil {
-		t.Fatal("a regular file was replaced")
-	}
-}
-
 func TestSessionWriteFailsOnceReleased(t *testing.T) {
 	b, _ := listen(t)
 	guest(t, b, io.Discard)
@@ -419,19 +383,9 @@ func TestNoticesAreNeverDropped(t *testing.T) {
 	}
 }
 
-func TestListenClaimsALongPath(t *testing.T) {
-	// A socket path close to the limit works: nothing longer is bound.
-	dir := t.TempDir()
-	path := filepath.Join(dir, strings.Repeat("c", 107-len(dir)-1))
-	b := New()
-	if err := b.Listen(path+"x", 0o660); err == nil {
-		t.Fatal("listened on a path clients cannot dial")
-	}
-	if err := b.Listen(path, 0o660); err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if err := b.Listen(filepath.Join(dir, "second.sock"), 0o660); err == nil {
+func TestListensOnce(t *testing.T) {
+	b, path := listen(t)
+	if err := b.Listen(path+"2", 0o660); err == nil {
 		t.Fatal("listened twice")
 	}
 }
