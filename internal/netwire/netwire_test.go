@@ -374,8 +374,8 @@ func TestProtocol(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.TAPs != nil || c.Unwired == "" {
-		t.Fatalf("TAPs %v, unwired %q", c.TAPs, c.Unwired)
+	if c.TAPs != nil || c.Unwired == "" || !c.Unprivileged {
+		t.Fatalf("TAPs %v, unwired %q, unprivileged %v", c.TAPs, c.Unwired, c.Unprivileged)
 	}
 	select {
 	case <-c.Changed():

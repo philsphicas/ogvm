@@ -28,7 +28,9 @@ type request struct {
 type message struct {
 	TAPs    map[string]string `json:"taps,omitempty"`
 	Unwired string            `json:"unwired,omitempty"`
-	States  []State           `json:"states,omitempty"`
+	// Unprivileged: Unwired is for want of CAP_NET_ADMIN or /dev/net/tun.
+	Unprivileged bool    `json:"unprivileged,omitempty"`
+	States       []State `json:"states,omitempty"`
 }
 
 // maxMessage bounds a message.
@@ -79,7 +81,7 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 		reply = message{Unwired: err.Error()}
 	} else if created, err := CreateTAPs(req.Ports, uid, gid); err != nil {
 		privileged = false
-		reply = message{Unwired: err.Error()}
+		reply = message{Unwired: err.Error(), Unprivileged: unprivileged()}
 	} else {
 		defer RemoveTAPs(created)
 		for _, p := range req.Ports {
@@ -118,6 +120,20 @@ func Serve(ctx context.Context, conn *net.UnixConn, uid, gid int, logf func(stri
 	})
 }
 
+// unprivileged reports whether this process lacks what creating TAPs
+// takes: CAP_NET_ADMIN, and /dev/net/tun.
+func unprivileged() bool {
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		return true
+	}
+	hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var data [2]unix.CapUserData
+	if err := unix.Capget(&hdr, &data[0]); err != nil {
+		return true
+	}
+	return data[0].Effective&(1<<unix.CAP_NET_ADMIN) == 0
+}
+
 // namespaceLock names the abstract socket that one supervisor in a network
 // namespace holds: abstract sockets belong to their network namespace, and
 // go when their holder does.
@@ -136,9 +152,10 @@ func lockNamespace() (net.Listener, error) {
 // Client is the runner's side: the TAPs, and the latest states.
 type Client struct {
 	// TAPs maps each port to its TAP; nil if there are none, and Unwired
-	// says why.
-	TAPs    map[string]string
-	Unwired string
+	// says why: for want of privileges, if Unprivileged.
+	TAPs         map[string]string
+	Unwired      string
+	Unprivileged bool
 
 	conn    *net.UnixConn
 	stop    func()
@@ -201,7 +218,7 @@ func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
 		_ = conn.Close()
 		return nil, fmt.Errorf("the supervisor's TAPs: %w", err)
 	}
-	c := &Client{Unwired: reply.Unwired, conn: conn, changed: make(chan struct{}, 1), done: make(chan struct{})}
+	c := &Client{Unwired: reply.Unwired, Unprivileged: reply.Unprivileged, conn: conn, changed: make(chan struct{}, 1), done: make(chan struct{})}
 	if reply.Unwired == "" {
 		c.TAPs = reply.TAPs
 		for _, p := range ports {

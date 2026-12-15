@@ -101,14 +101,18 @@ func (r *runner) wireContainer(m *machine) error {
 	conn := r.links
 	r.links = nil
 	if conn == nil {
-		m.links = netwire.Watch(names, "that needs ogvm run to start as root (no docker run --user), with "+privileges, r.logf)
+		m.links = netwire.Watch(names, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf)
 		return nil
 	}
 	// QEMU, as this user, opens the TAPs through /dev/net/tun.
 	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
 	if err != nil {
 		_ = conn.Close()
-		m.links = netwire.Watch(names, fmt.Sprintf("QEMU, as UID %d, cannot open /dev/net/tun (%v)", os.Getuid(), err), r.logf)
+		reason := fmt.Sprintf("QEMU, as UID %d, cannot open /dev/net/tun (%v); give that user read and write access to it", os.Getuid(), err)
+		if errors.Is(err, os.ErrNotExist) {
+			reason = "the container has no /dev/net/tun; recreate the container with " + privileges
+		}
+		m.links = netwire.Watch(names, reason, r.logf)
 		return nil
 	}
 	_ = tun.Close()
@@ -118,7 +122,9 @@ func (r *runner) wireContainer(m *machine) error {
 	}
 	m.links = client
 	if client.TAPs == nil {
-		client.Unwired = fmt.Sprintf("that needs %s (%s)", privileges, client.Unwired)
+		if client.Unprivileged {
+			client.Unwired = fmt.Sprintf("%s; recreate the container with %s", client.Unwired, privileges)
+		}
 		return nil
 	}
 	for i, p := range m.ports {
@@ -163,7 +169,7 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 		case !wired:
 			p.link = fmt.Sprintf("the container's %s, not wired", p.name)
 			if !old.Present {
-				r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s; recreate the container so", p.name, unwired)
+				r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s", p.name, unwired)
 			}
 		case !st.Wired:
 			p.link = fmt.Sprintf("the container's %s, not wired", p.name)

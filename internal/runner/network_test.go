@@ -167,7 +167,7 @@ func TestApplyLinks(t *testing.T) {
 	}
 	step(true, "ogvm: warning: net3: cannot wire the container's net3: boom",
 		netwire.State{Port: "net3", Present: true, Error: "boom"})
-	step(false, "ogvm: warning: the container has a link net1, but it cannot be wired to the VM: that needs privileges; recreate the container so",
+	step(false, "ogvm: warning: the container has a link net1, but it cannot be wired to the VM: that needs privileges",
 		netwire.State{Port: "net1", Present: true, Carrier: true}, netwire.State{Port: "net3", Present: true, Error: "boom"})
 	if mach.ports[0].linked {
 		t.Fatal("an unwired link has carrier")
