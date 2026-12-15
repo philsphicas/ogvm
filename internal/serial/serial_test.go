@@ -273,7 +273,8 @@ func TestOneClientAtATime(t *testing.T) {
 // unplugged waits until the port has no client.
 func unplugged(t *testing.T, p *Ports) {
 	t.Helper()
-	for range 100 {
+	// Unplugging may first spend up to drainTimeout flushing the guest.
+	for range 300 {
 		if len(p.Connected()) == 0 {
 			return
 		}
