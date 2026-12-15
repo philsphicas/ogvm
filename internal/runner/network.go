@@ -91,7 +91,8 @@ func (r *runner) wire(m *machine) error {
 
 // hello tells the privileged supervisor, if any, the ports it expects the
 // VM to have, from vm.json or OGVM_MODEL, before preparing it, so that it
-// can keep them quiet meanwhile.
+// can keep them quiet meanwhile. Settings that will stop the run leave
+// the container's interfaces alone.
 func (r *runner) hello() {
 	if r.links == nil {
 		return
@@ -101,7 +102,7 @@ func (r *runner) hello() {
 		name = vm.Model
 	}
 	m, err := model.Lookup(name)
-	if err != nil {
+	if err != nil || r.settings.CheckPorts(m) != nil {
 		return
 	}
 	names := make([]string, len(m.Ports))

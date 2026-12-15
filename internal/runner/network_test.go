@@ -192,3 +192,33 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestHelloOnlyForAValidStart(t *testing.T) {
+	for _, tc := range []struct {
+		env   map[string]string
+		hello bool
+	}{
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
+	} {
+		supervisor, theirs, err := netwire.Pair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.FileConn(theirs)
+		_ = theirs.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, _ := testRunner(t, tc.env)
+		r.links = conn.(*net.UnixConn)
+		r.hello()
+		_ = r.links.Close()
+		buf := make([]byte, 4096)
+		n, _ := supervisor.Read(buf)
+		_ = supervisor.Close()
+		if got := n > 0 && strings.Contains(string(buf[:n]), `"net3"`); got != tc.hello {
+			t.Errorf("%v: hello %q", tc.env, buf[:n])
+		}
+	}
+}
