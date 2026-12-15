@@ -212,15 +212,17 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
 	for _, tc := range []struct {
-		env   map[string]string
-		hello bool
+		env map[string]string
+		// ports are those the hello names; empty for no hello.
+		ports string
 	}{
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
-		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
+		// The NAT port's interface is left alone.
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, `"ports":["net1","net2"]`},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, `"ports":["net1","net2","net3"]`},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, ""},
+		{map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, ""},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
@@ -238,7 +240,7 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		buf := make([]byte, 4096)
 		n, _ := supervisor.Read(buf)
 		_ = supervisor.Close()
-		if got := n > 0 && strings.Contains(string(buf[:n]), `"net3"`); got != tc.hello {
+		if got := string(buf[:max(n, 0)]); tc.ports == "" && got != "" || tc.ports != "" && !strings.Contains(got, tc.ports) {
 			t.Errorf("%v: hello %q", tc.env, buf[:n])
 		}
 	}
@@ -423,5 +425,52 @@ func TestCarrierHold(t *testing.T) {
 		if got := carrierHold(tc.p, tc.plan, "net3"); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestWireContainerNAT(t *testing.T) {
+	m, _ := model.Lookup("OM2248-10G")
+	env := map[string]string{"OGVM_NET3_LINK": "nat"}
+	r, _ := testRunner(t, env)
+	r.inContainer = true
+	var err error
+	if r.settings, _, err = config.Parse(env, true); err != nil {
+		t.Fatal(err)
+	}
+	// Taken: the error says which port.
+	l, err := net.Listen("tcp4", "0.0.0.0:0")
+	if err != nil {
+		t.Skip(err)
+	}
+	defer func() { _ = l.Close() }()
+	taken := l.Addr().(*net.TCPAddr).Port
+	saved := containerForwards
+	defer func() { containerForwards = saved }()
+	containerForwards = []qemu.Forward{{Host: taken, Guest: 22}, {Host: 443, Guest: 443}}
+	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("OGVM_NET3_LINK: QEMU, as UID %d, cannot listen on the container's TCP port %d", os.Getuid(), taken)) {
+		t.Fatal(err)
+	}
+	free := func() int {
+		l, err := net.Listen("tcp4", "0.0.0.0:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = l.Close() }()
+		return l.Addr().(*net.TCPAddr).Port
+	}
+	ssh, https := free(), free()
+	containerForwards = []qemu.Forward{{Host: ssh, Guest: 22}, {Host: https, Guest: 443}}
+	mach := &machine{model: m}
+	if err := r.wire(mach); err != nil {
+		t.Fatal(err)
+	}
+	defer mach.links.Close()
+	nat := mach.ports[2].backend.NAT
+	if nat == nil || nat.Listen != netip.IPv4Unspecified() || nat.Subnet.String() != "10.0.4.0/24" || !mach.ports[2].linked ||
+		mach.ports[2].link != fmt.Sprintf("NAT 10.0.4.0/24, SSH on the container's port %d, HTTPS on its port %d", ssh, https) {
+		t.Fatalf("%+v", mach.ports[2])
+	}
+	if mach.ports[0].backend.NAT != nil || mach.ports[0].linked {
+		t.Fatalf("%+v", mach.ports[0])
 	}
 }

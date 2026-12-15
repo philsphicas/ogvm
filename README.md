@@ -12,7 +12,8 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
 models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models). Their
 network ports are linked to the container's interfaces `net1`-`netN` (such as containerlab
-links), or natively to host TAPs or QEMU's user-mode NAT. Their serial ports listen on Unix
+links), or one of them to QEMU's user-mode NAT with the container's ports 22 and 443
+forwarded to it; natively, to host TAPs or NAT. Their serial ports listen on Unix
 sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
 Their firmware upgrades itself as on hardware (see [Firmware upgrades](#firmware-upgrades)).
 
@@ -46,13 +47,24 @@ ports), and the CM8116, CM8132 and CM8148 without `-10G` (another board).
 make image                     # builds ogvm:dev
 docker run -d --name og1 --hostname og1 \
   --device /dev/kvm -v og1-data:/data \
+  -p 127.0.0.1:2222:22 -p 127.0.0.1:8443:443 \
   -v /path/to/OM22xx-25.11.9-production-signed.raucb:/firmware.raucb:ro \
   -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/firmware.raucb \
+  -e OGVM_NET3_LINK=nat \
   ogvm:dev
 docker logs -f og1             # preparation, boot and first-boot provisioning
 docker exec -it og1 ogvm console   # the Opengear's console; Ctrl+] detaches
 docker exec og1 ogvm show
+ssh -p 2222 root@127.0.0.1     # once provisioning is done; the web UI is https://127.0.0.1:8443
 ```
+
+`OGVM_NET3_LINK=nat` puts `net3` on QEMU's user-mode NAT, inside the container, and
+forwards the container's TCP ports 22 and 443 to the Opengear's SSH and HTTPS (see
+[NAT in the container](#nat-in-the-container)); `-p` publishes them on the host. Use the
+port with the factory static address: `net3` on the OM2248-10G and the CM8100 models,
+`net1` on the other OM2200 models. Publish on `127.0.0.1`, as here: the root password is
+well known (`Opengear1` by default), and a plain `-p 2222:22` would offer it on all the
+host's interfaces.
 
 A CM8148-10G needs no `/dev/kvm`: use a CM81xx bundle and `-e OGVM_MODEL=CM8148-10G`
 instead, and expect its first boot to take about ten minutes.
@@ -154,7 +166,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_STARTUP_CONFIG` | A startup config, in the format of `ogcli export`, that first boot applies last: the path of a file, or, if the value has a line break, the config itself; see [Startup config](#startup-config). |
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
-| `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
+| `OGVM_NETn_LINK` | In the container, unset (the default) to link port `netn` to the container's interface `netn`, if any, or `nat` for QEMU's NAT, with the container's ports 22 and 443 forwarded to the guest (one port at most); other values are ignored with a warning. See [Links in the container](#links-in-the-container) and [NAT in the container](#nat-in-the-container). Natively: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -248,6 +260,29 @@ In containerlab, with the node as in [In containerlab](#in-containerlab):
   links:
     - endpoints: ["og1:net3", "host1:eth1"]
 ```
+
+### NAT in the container
+
+`OGVM_NETn_LINK=nat` links port `netn` to QEMU's user-mode NAT instead, as natively (see
+[Links natively](#links-natively)), and forwards the container's TCP ports 22 and 443, on
+all of its addresses, to the guest's SSH and HTTPS. The guest gets its address in the port's
+NAT subnet by DHCP, which the factory configuration runs on every port, and the forwards
+lead to that address (the subnet's `.15`): changing that port's addressing in the guest can
+break them. It needs neither `NET_ADMIN` nor `/dev/net/tun`. At most one port has `nat`,
+and the container's interface `netn`, if any, is then left alone, with a warning.
+
+The container's `eth0` is still never bridged to the VM: QEMU makes the guest's
+connections from its own sockets, so the guest reaches whatever the container can reach,
+and the forwards are reachable by whatever can reach the container. So publish them on the
+host's loopback (`-p 127.0.0.1:2222:22 -p 127.0.0.1:8443:443`, as in the
+[quick start](#quick-start-container)); other containers on the same Docker network reach
+them at the container's address. In containerlab, `nat` makes SSH and HTTPS reachable at
+the node's management address. `--network host` isn't supported: it would put the forwards
+on the host's own ports 22 and 443.
+
+QEMU, running as UID 1000, listens on ports 22 and 443, which Docker allows by setting
+`net.ipv4.ip_unprivileged_port_start=0` in the container. A runtime that doesn't makes
+ogvm fail at start, saying so; `--sysctl net.ipv4.ip_unprivileged_port_start=0` fixes it.
 
 ### Links natively
 

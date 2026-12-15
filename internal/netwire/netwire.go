@@ -43,6 +43,16 @@ func CheckPorts(ports []string) error {
 	return nil
 }
 
+// checkIgnored checks the ignored ports: others than ports.
+func checkIgnored(ports []string, ignored map[string]string) error {
+	for p := range ignored {
+		if !portPattern.MatchString(p) || slices.Contains(ports, p) {
+			return fmt.Errorf("invalid ignored port %q", p)
+		}
+	}
+	return nil
+}
+
 // State is a port's link in the container.
 type State struct {
 	Port string `json:"port"`
@@ -159,6 +169,8 @@ func RemoveTAPs(taps TAPs) {
 // them.
 type Wirer struct {
 	ports []string
+	// ignored maps other ports, whose interfaces are left alone, to why.
+	ignored map[string]string
 	// taps are the TAPs the ports are wired to; QEMU holds them, so they
 	// are known by index, not by name.
 	taps       TAPs
@@ -194,8 +206,8 @@ var retry = 30 * time.Second
 
 // New returns a Wirer for ports. With taps, from CreateTAPs, it joins each
 // port's interface to the port's TAP; without, it only reports them.
-func New(ports []string, taps TAPs, logf func(string, ...any)) *Wirer {
-	return &Wirer{ports: ports, taps: taps, privileged: taps != nil, logf: logf,
+func New(ports []string, ignored map[string]string, taps TAPs, logf func(string, ...any)) *Wirer {
+	return &Wirer{ports: ports, ignored: ignored, taps: taps, privileged: taps != nil, logf: logf,
 		wired: map[string]pair{}, failed: map[string]failure{}, noted: map[string]bool{}, stale: map[int]string{}, known: map[string]int{}}
 }
 
@@ -344,6 +356,10 @@ func (w *Wirer) noteOthers(byName map[string]netlink.Link) {
 			continue
 		}
 		w.noted[name] = true
+		if why, ok := w.ignored[name]; ok {
+			w.logf("warning: the interface %s is not connected to the VM: %s", name, why)
+			continue
+		}
 		w.logf("warning: the interface %s is not connected to the VM: only interfaces named after its ports (%s) are", name, strings.Join(w.ports, ", "))
 	}
 	for name := range w.noted {

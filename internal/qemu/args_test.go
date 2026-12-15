@@ -3,6 +3,7 @@ package qemu
 import (
 	"bytes"
 	"encoding/binary"
+	"net/netip"
 	"slices"
 	"strings"
 	"testing"
@@ -154,7 +155,7 @@ func TestArgsBackends(t *testing.T) {
 	m := testMachine(t)
 	m.Backends = []Backend{
 		{NAT: &NAT{Subnet: NATSubnet(0), Forwards: []Forward{{2222, 22}, {8443, 443}}}},
-		{},
+		{NAT: &NAT{Subnet: NATSubnet(1), Listen: netip.IPv4Unspecified(), Forwards: []Forward{{22, 22}}}},
 		{TAP: "og1-net3"},
 	}
 	args, err := m.Args()
@@ -163,7 +164,7 @@ func TestArgsBackends(t *testing.T) {
 	}
 	want := []string{
 		"user,id=net1,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3,dhcpstart=10.0.2.15,ipv6=off,hostfwd=tcp:127.0.0.1:2222-:22,hostfwd=tcp:127.0.0.1:8443-:443",
-		"hubport,id=net2,hubid=1",
+		"user,id=net2,net=10.0.3.0/24,host=10.0.3.2,dns=10.0.3.3,dhcpstart=10.0.3.15,ipv6=off,hostfwd=tcp:0.0.0.0:22-:22",
 		"tap,id=net3,ifname=og1-net3,script=no,downscript=no",
 	}
 	if got := option(args, "-netdev"); strings.Join(got, " ") != strings.Join(want, " ") {
@@ -176,6 +177,7 @@ func TestArgsBackends(t *testing.T) {
 		{{TAP: "a,b"}, {}, {}},
 		{{TAP: "t0", NAT: &NAT{Subnet: NATSubnet(0)}}, {}, {}},
 		{{NAT: &NAT{Subnet: NATSubnet(0), Forwards: []Forward{{0, 22}}}}, {}, {}},
+		{{NAT: &NAT{Subnet: NATSubnet(0), Listen: netip.IPv6Loopback()}}, {}, {}},
 		{{}, {}},
 	} {
 		m.Backends = bad
