@@ -91,12 +91,14 @@ func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 		t.Fatal("a command reached an exited QEMU")
 	}
 	go q.readLoop()
+	// The reader reads to the end, then the event must be there.
+	<-q.Done()
 	select {
 	case e := <-q.Events:
 		if e.Event != "SHUTDOWN" {
 			t.Fatalf("event %+v", e)
 		}
-	case <-q.Done():
+	default:
 		t.Fatalf("the event was lost: %v", q.Err())
 	}
 	q.Close()
