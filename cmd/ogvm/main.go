@@ -327,7 +327,11 @@ func show(out io.Writer, dir string) error {
 		if status.BootNote != "" {
 			note = ": " + status.BootNote
 		}
-		row("Boot", "%s, firmware %s (boot %d of this run)%s", status.Slot, status.FirmwareVersion, status.Boots, note)
+		version := status.FirmwareVersion
+		if version == "" {
+			version = "unknown"
+		}
+		row("Boot", "%s, firmware %s (boot %d of this run)%s", status.Slot, version, status.Boots, note)
 	}
 	if o := status.OtherSlot; o != nil && o.Name != "" {
 		version := o.FirmwareVersion

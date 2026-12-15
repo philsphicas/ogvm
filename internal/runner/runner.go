@@ -1011,7 +1011,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	for i := range m.model.Ports {
 		machine.MACs = append(machine.MACs, m.vm.MAC(i))
 	}
-	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, sel.Version)
+	version := sel.Version
+	if version == "" {
+		version = "unknown"
+	}
+	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, version)
 	switch m.model.Platform {
 	case model.OM2200:
 		machine.BIOS, machine.VPD = m.bios, filepath.Join(m.rundir, "vpd.bin")
@@ -1022,10 +1026,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		release := ""
 		if machine.Kernel, machine.Initrd, release, err = r.stageKernel(m, sel.Kernel); err != nil {
 			// As after an upgrade to a firmware with a new kernel.
-			return 0, "", fmt.Errorf("booting %s (firmware %s): %w", sel.Slot, sel.Version, err)
+			return 0, "", fmt.Errorf("booting %s (firmware %s): %w", sel.Slot, version, err)
 		}
 		machine.DeviceTree, machine.UplinkMAC = m.deviceTree, m.vm.MAC(uplinkMAC)
-		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, sel.Version, release)
+		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, version, release)
 	}
 	if m.spec.KernelOptions != "" {
 		machine.Append += " " + m.spec.KernelOptions

@@ -363,7 +363,8 @@ type Selection struct {
 	Kernel string
 	// Options is the kernel command line.
 	Options string
-	// Version is the slot's firmware version, from its boot entry.
+	// Version is the slot's firmware version, from its boot entry; empty
+	// for a slot marked bad.
 	Version string
 	// Note says how the boot order led to this slot, if not as usual: a
 	// fall back past a slot that did not boot, or a new slot's first boot.
@@ -473,14 +474,18 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 	if err != nil {
 		return nil, err
 	}
+	// A slot marked bad gets no version: an install into it may not have
+	// replaced its entry yet.
 	slots := map[string]Slot{}
 	for _, name := range Slots {
-		state, version := slotState(env, name), fields["version"]
-		if name != slot {
-			// Only reported, and not for a slot marked bad, whose entry
-			// an install may not have replaced yet.
-			version = ""
-			if entry, err := debugfs(ctx, work, "cat /loader/entries/"+name+".conf", false, bundle.MaxBLS); err == nil && state != SlotBad {
+		state, version := slotState(env, name), ""
+		switch {
+		case state == SlotBad:
+		case name == slot:
+			version = fields["version"]
+		default:
+			// Only reported: an unreadable entry is not an error.
+			if entry, err := debugfs(ctx, work, "cat /loader/entries/"+name+".conf", false, bundle.MaxBLS); err == nil {
 				if other, err := bundle.ParseBLS(entry, name); err == nil {
 					version = other["version"]
 				}
@@ -520,7 +525,7 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 		return nil, err
 	}
 	sel := &Selection{
-		Slot: slot, Kernel: kernel, Version: printable(fields["version"]), previous: current,
+		Slot: slot, Kernel: kernel, Version: slots[slot].Version, previous: current,
 		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
 		Note:    bootNote(env, slot, slots),
 	}
