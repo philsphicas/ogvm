@@ -600,6 +600,12 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
 		return err
 	}
+	// The provisioning plan is checked before anything is recorded for
+	// a run that fails anyway, and before wiring, which changes the
+	// container's interfaces.
+	if err := r.planProvisioning(m); err != nil {
+		return err
+	}
 	if vm.Resources == nil {
 		if m.cpus, m.mem, err = r.lastRun(m.spec, m.cpus, m.mem); err != nil {
 			return err
@@ -611,11 +617,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		*vm = next
 		r.logf("recorded %d CPUs and %d MiB in %s: they are this VM's from now on", m.cpus, m.mem, vmdir.VMFile)
-	}
-	// Check everything before wiring, which changes the container's
-	// interfaces.
-	if err := r.planProvisioning(m); err != nil {
-		return err
 	}
 	if err := r.wire(m); err != nil {
 		return err
