@@ -298,3 +298,23 @@ func TestLastRun(t *testing.T) {
 		t.Fatalf("got %d, %d, %v", cpus, mem, err)
 	}
 }
+
+func TestBootOutput(t *testing.T) {
+	for output, want := range map[string]bool{
+		"":                              false,
+		"reboot: Restarting system\r\n": false,
+		"[    2.345678] dm: error\r\nreboot: Restarting system\r\n": false,
+		"\r\r\r\nom2248-10g login: ":                                true,
+		"Welcome\r\n":                                               true,
+		strings.Repeat("x", 300):                                    true,
+	} {
+		o := &bootOutput{}
+		// Output arrives in pieces.
+		for i := 0; i < len(output); i += 3 {
+			_, _ = o.Write([]byte(output[i:min(i+3, len(output))]))
+		}
+		if got := o.spoke(); got != want {
+			t.Errorf("%q: got %v", output, got)
+		}
+	}
+}
