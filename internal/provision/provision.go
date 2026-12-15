@@ -687,7 +687,7 @@ func (s *session) undoInterruptedImport() (bool, error) {
 	out, err := s.commandWithin(s.t.Import, fmt.Sprintf(`if test -s %[1]s; then %[2]s; `+
 		`else echo "the configuration from before it was not saved"; false; fi`, guestSnapshot, bounded("ogcli --no-color restore "+guestSnapshot)))
 	var exit *exitError
-	if err != nil && !errors.As(err, &exit) {
+	if err != nil && (!errors.As(err, &exit) || exit.status == notRun) {
 		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: %w", err)
 	}
 	if err != nil {
@@ -707,11 +707,15 @@ func (s *session) undoInterruptedImport() (bool, error) {
 // bounded is a shell command that runs command, with its output in
 // guestOutput, and prints that output, but only its first 6 KiB and its
 // last 2 KiB if it is longer, where ogcli import and restore put what
-// importRefused looks for. Its status is command's.
+// importRefused looks for. Its status is command's, or notRun if it could
+// not run command, for want of a file for its output.
 func bounded(command string) string {
-	return fmt.Sprintf(`{ { %[1]s; } > %[2]s 2>&1; rc=$?; if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
-		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); }`, command, guestOutput)
+	return fmt.Sprintf(`{ if : > %[2]s; then { %[1]s; } > %[2]s 2>&1; rc=$?; if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
+		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); else (exit %[3]s); fi; }`, command, guestOutput, notRun)
 }
+
+// notRun is bounded's status when it could not run its command.
+const notRun = "125"
 
 // removeStartupCopies removes the startup config's copy from the guest,
 // and with saved, the configuration saved before it.

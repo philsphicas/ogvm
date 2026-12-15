@@ -88,6 +88,9 @@ type fakeGuest struct {
 	// it fails, as on a full /tmp; dirFails: making the directory for it
 	// fails.
 	corruptUpload, chunkFails, dirFails bool
+	// outputFails: ogcli restore cannot run, for want of a file for its
+	// output.
+	outputFails bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -136,6 +139,9 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		data, err := os.ReadFile(snapshot)
 		if err != nil {
 			return "the configuration from before it was not saved\r\n", "1", true
+		}
+		if g.outputFails {
+			return "bash: " + guestOutput + ": No space left on device\r\n", notRun, true
 		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err.Error(), "1", true
@@ -1361,7 +1367,8 @@ func TestStartupConfigRestoreInterrupted(t *testing.T) {
 }
 
 func TestStartupConfigRestoreNotStarted(t *testing.T) {
-	// The restore cannot start: the next boot tries again.
+	// The restore cannot start, for want of its directory, or of a file
+	// for its output: the next boot tries again.
 	g := startupGuest(t, "Opengear1")
 	g.importHangs, g.importApplies = true, true
 	got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
@@ -1369,6 +1376,12 @@ func TestStartupConfigRestoreNotStarted(t *testing.T) {
 	g.dirFails = true
 	got, _, err := runGuest(t, g, startupPlan, got)
 	if err == nil || !strings.Contains(err.Error(), "preparing to restore") || got.StartupConfigPartial || got.Complete || got.StartupConfig != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	g = rebooted(t, g)
+	g.outputFails = true
+	got, _, err = runGuest(t, g, startupPlan, got)
+	if err == nil || !strings.Contains(err.Error(), "No space left") || got.StartupConfigPartial || got.Complete || got.StartupConfig != startupConfigSum() {
 		t.Fatalf("got %v, progress %+v", err, got)
 	}
 	g = rebooted(t, g)
