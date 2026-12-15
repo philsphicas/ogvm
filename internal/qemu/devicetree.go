@@ -153,6 +153,17 @@ func DeviceTree(dumped []byte, id Identity) ([]byte, error) {
 	button.SetCells("linux,input-type", 5)
 	button.SetCells("linux,code", 1)
 
+	// QEMU's power button (QMP system_powerdown) is a 100 ms pulse on
+	// another pin of the PL061, for the gpio-keys driver, which the ogvm
+	// kernel does not have: it polls the button instead, often enough to
+	// see the pulse. The firmware's logind powers off on it.
+	power := t.Lookup("/gpio-keys")
+	if power == nil || t.Lookup("/gpio-keys/poweroff") == nil {
+		return nil, errors.New("the machine has no power button")
+	}
+	power.SetString("compatible", "gpio-keys-polled")
+	power.SetCells("poll-interval", 20)
+
 	// QEMU adds the TPM to the platform bus of the tree it generates, not
 	// to one it is given: as the first dynamic device, at the bus's start.
 	tpm, err := platformBus(t)
