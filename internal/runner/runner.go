@@ -337,11 +337,13 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
 		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
 	}
-	if requested := addressesText(toRecorded(r.settings.Addressing())); requested != "" {
+	// Invalid ones count too: they no longer matter, but are not used.
+	if s.AddressingSet() {
+		requested := addressesText(toRecorded(s.Addressing()))
 		switch {
 		case p.OptedOut:
 			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: this VM was created with provisioning opted out")
-		case requested != addressesText(p.Addresses):
+		case s.CheckAddressing() != nil || requested != addressesText(p.Addresses):
 			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gave %s", orNone(addressesText(p.Addresses)))
 		}
 	}

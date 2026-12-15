@@ -14,6 +14,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/qemu"
+	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
 func TestWire(t *testing.T) {
@@ -237,6 +238,30 @@ func TestPrepareChecksPortsFirst(t *testing.T) {
 		}
 		if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
 			t.Errorf("%s: prepared %v", env, entries)
+		}
+	}
+}
+
+func TestIgnoredAddressingNotes(t *testing.T) {
+	vm := testVM()
+	vm.Provisioning.Addresses = []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}}
+	for _, tc := range []struct {
+		env  map[string]string
+		note bool
+	}{
+		{map[string]string{}, false},
+		{map[string]string{"OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1"}, false},
+		{map[string]string{"OGVM_NET3_ADDR": "10.0.1.2/30"}, true},
+		{map[string]string{"OGVM_NET1_ADDR": "bad"}, true},
+		{map[string]string{"OGVM_NET1_GATEWAY": "10.0.0.1"}, true},
+		{map[string]string{"OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1", "OGVM_NET1_GATEWAY": "x"}, true},
+	} {
+		r, log := testRunner(t, tc.env)
+		if err := r.checkIdentity(vm); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(log.String(), "OGVM_NETn_ADDR and _GATEWAY are ignored"); got != tc.note {
+			t.Errorf("%v: note %v: %s", tc.env, got, log.String())
 		}
 	}
 }

@@ -71,6 +71,8 @@ type Settings struct {
 	Ports map[int]Port
 	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
 	addressing error
+	// addressingSet: one of them is set.
+	addressingSet bool
 }
 
 // Environ turns os.Environ-style entries into a map; the first entry of a

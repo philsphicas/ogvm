@@ -14,6 +14,7 @@ import (
 	"os"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -523,43 +524,61 @@ type connection struct {
 	address, netmask, gateway string
 }
 
-// connFields are the fields of ogcli's connections that provisioning reads.
-var connFields = regexp.MustCompile(`^  (id|mode|physif|ipv4_static_settings\.(?:address|netmask|gateway))="([^"]*)"$`)
+// listConns lists the network connections compactly, one line each
+// ("C id=... mode=... physif=..." and the static settings), then their
+// count ("N 7"), so that a long list cannot be cut short unnoticed. With
+// pipefail, it fails if ogcli does.
+const listConns = `(set -o pipefail; ogcli get conns | awk -F'"' '` +
+	`/^ogcli get conn /{if(n++)print c; c="C"; next} ` +
+	`/^  (id|mode|physif|ipv4_static_settings[.](address|netmask|gateway))="[^" ]*"$/{k=$1; sub(/^  /,"",k); sub(/=$/,"",k); c=c" "k"="$2} ` +
+	`END{if(n)print c; print "N " n+0}')`
+
+var (
+	connLine  = regexp.MustCompile(`^C(?: [a-z0-9_.]+=[^ ]*)*$`)
+	countLine = regexp.MustCompile(`^N ([0-9]+)$`)
+)
 
 // connections lists the guest's network connections.
 func (s *session) connections() ([]connection, error) {
-	out, err := s.command(`ogcli get conns | grep -E '^ogcli get conn |^  (id|mode|physif|ipv4_static_settings\.(address|netmask|gateway))='`)
+	out, err := s.command(listConns)
 	if err != nil {
 		return nil, err
 	}
 	var conns []connection
+	count := -1
 	for _, line := range strings.Split(out, "\n") {
 		line = strings.TrimRight(line, "\r")
-		if strings.HasPrefix(line, "ogcli get conn ") {
-			conns = append(conns, connection{})
+		if m := countLine.FindStringSubmatch(line); m != nil {
+			count, _ = strconv.Atoi(m[1])
 			continue
 		}
-		m := connFields.FindStringSubmatch(line)
-		if m == nil || len(conns) == 0 {
+		if !connLine.MatchString(line) {
 			continue
 		}
-		c := &conns[len(conns)-1]
-		switch m[1] {
-		case "id":
-			c.id = m[2]
-		case "mode":
-			c.mode = m[2]
-		case "physif":
-			c.physif = m[2]
-		case "ipv4_static_settings.address":
-			c.address = m[2]
-		case "ipv4_static_settings.netmask":
-			c.netmask = m[2]
-		case "ipv4_static_settings.gateway":
-			c.gateway = m[2]
+		var c connection
+		for _, field := range strings.Fields(line)[1:] {
+			key, value, _ := strings.Cut(field, "=")
+			switch key {
+			case "id":
+				c.id = value
+			case "mode":
+				c.mode = value
+			case "physif":
+				c.physif = value
+			case "ipv4_static_settings.address":
+				c.address = value
+			case "ipv4_static_settings.netmask":
+				c.netmask = value
+			case "ipv4_static_settings.gateway":
+				c.gateway = value
+			}
 		}
+		conns = append(conns, c)
 	}
-	if len(conns) == 0 {
+	switch {
+	case count < 0 || count != len(conns):
+		return nil, fmt.Errorf("the list of network connections was cut short (%d of %d)", len(conns), count)
+	case count == 0:
 		return nil, errors.New("ogcli lists no network connections")
 	}
 	return conns, nil

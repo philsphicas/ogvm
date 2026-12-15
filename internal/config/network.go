@@ -124,10 +124,12 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 				return warnings, fmt.Errorf("%s=%q: %w", name, value, err)
 			}
 		case suffixAddr:
+			s.addressingSet = true
 			if port.Addr, err = parseAddr(value); err != nil {
 				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
 			}
 		case suffixGateway:
+			s.addressingSet = true
 			if port.Gateway, err = parseGateway(value); err != nil {
 				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
 			}
@@ -337,6 +339,10 @@ func (s Settings) CheckPorts(m model.Model) error {
 	}
 	return nil
 }
+
+// AddressingSet reports whether any OGVM_NETn_ADDR or OGVM_NETn_GATEWAY is
+// set, valid or not.
+func (s Settings) AddressingSet() bool { return s.addressingSet }
 
 // CheckAddressing checks OGVM_NETn_ADDR and OGVM_NETn_GATEWAY.
 func (s Settings) CheckAddressing() error { return s.addressing }

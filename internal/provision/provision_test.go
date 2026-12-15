@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os"
+	"os/exec"
 	"reflect"
 	"regexp"
 	"slices"
@@ -54,6 +55,8 @@ type fakeGuest struct {
 	connsIgnored bool
 	// createFails: ogcli create conn exits 1.
 	createFails bool
+	// listFails: ogcli get conns lists two connections, then exits 1.
+	listFails bool
 }
 
 // factoryConns are the factory's network connections on an OM2248-10G.
@@ -91,20 +94,33 @@ func (g *fakeGuest) ogcliConns(command string) (string, string, bool) {
 		return fields
 	}
 	switch {
-	case strings.HasPrefix(command, "ogcli get conns | grep "):
+	case command == listConns:
+		// The real pipeline, on what ogcli prints.
 		var out strings.Builder
 		for i, c := range g.conns {
-			fmt.Fprintf(&out, "ogcli get conn \"conn-%d\"\r\n", i+1)
+			fmt.Fprintf(&out, "ogcli get conn \"conn-%d\"\n  description=\"A connection, with spaces\"\n", i+1)
 			var keys []string
 			for k := range c {
 				keys = append(keys, k)
 			}
 			sort.Strings(keys)
 			for _, k := range keys {
-				fmt.Fprintf(&out, "  %s=\"%s\"\r\n", k, c[k])
+				fmt.Fprintf(&out, "  %s=\"%s\"\n", k, c[k])
 			}
+			fmt.Fprintf(&out, "  runtime_status.addresses[0].id=\"%s-address-1\"\n  runtime_status.status=\"running\"\n", c["id"])
 		}
-		return out.String(), "0", true
+		fail := "0"
+		if g.listFails {
+			fail = "1"
+		}
+		cmd := exec.Command("bash", "-c", `ogcli() { if [ "$FAIL" = 1 ]; then printf '%s' "$OUT" | head -8; return 1; fi; printf '%s' "$OUT"; }; `+command)
+		cmd.Env = append(os.Environ(), "OUT="+out.String(), "FAIL="+fail)
+		listed, err := cmd.Output()
+		rc := "0"
+		if err != nil {
+			rc = "1"
+		}
+		return strings.ReplaceAll(string(listed), "\n", "\r\n"), rc, true
 	case ogcliUpdate.MatchString(command):
 		m := ogcliUpdate.FindStringSubmatch(command)
 		for _, c := range g.conns {
@@ -812,4 +828,49 @@ func TestAddressFailures(t *testing.T) {
 			t.Errorf("%s: progress %+v, guest %s", name, got, g.state)
 		}
 	}
+}
+
+func TestAddressesNeedTheWholeList(t *testing.T) {
+	g := newGuest("Opengear1", false)
+	g.listFails = true
+	_, _, err := runGuest(t, g, addressPlan, Progress{RootPassword: "Opengear1"})
+	if err == nil || !strings.Contains(err.Error(), "exited with status 1") || len(g.static("net1")) != 0 {
+		t.Fatalf("%v; net1 %v", err, g.static("net1"))
+	}
+}
+
+func TestConnectionsCountsTheList(t *testing.T) {
+	for out, ok := range map[string]bool{
+		"C id=a mode=dhcp physif=net1\r\nN 1\r\n": true,
+		"C id=a mode=dhcp physif=net1\r\nN 2\r\n": false, // cut short
+		"C id=a mode=dhcp physif=net1\r\n":        false, // no count
+		"N 0\r\n":                                 false,
+	} {
+		g := &listGuest{out: out}
+		_, err := (&session{c: g, t: testTimeouts}).connections()
+		if (err == nil) != ok {
+			t.Errorf("%q: %v", out, err)
+		}
+	}
+}
+
+// listGuest answers every command with out.
+type listGuest struct {
+	out     string
+	pending []byte
+}
+
+func (g *listGuest) Read(time.Duration) ([]byte, error) {
+	if g.pending == nil {
+		return nil, os.ErrDeadlineExceeded
+	}
+	data := g.pending
+	g.pending = nil
+	return data, nil
+}
+
+func (g *listGuest) Write(data []byte) (int, error) {
+	m := commandLine.FindStringSubmatch(strings.TrimSuffix(string(data), "\r"))
+	g.pending = []byte(m[1] + "\r\n" + g.out + "\r\n" + m[2] + "_0_END\r\nroot@og1:~# ")
+	return len(data), nil
 }
