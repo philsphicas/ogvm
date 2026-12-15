@@ -132,6 +132,26 @@ func TestPrintable(t *testing.T) {
 	}
 }
 
+func TestTrial(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		slot string
+		want bool
+	}{
+		// A new VM's first boot has nothing to fall back to.
+		{"a new VM", initialEnvironment(), "platypus_0", false},
+		{"a slot that booted", map[string]string{"ORDER": "platypus_0 platypus_1", "platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1"}, "platypus_0", false},
+		{"a new slot", map[string]string{"ORDER": "platypus_1 platypus_0", "platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+			"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}, "platypus_1", true},
+		{"both booted", map[string]string{"ORDER": "platypus_1 platypus_0", "platypus_0_BOOTED": "1", "platypus_1_BOOTED": "1"}, "platypus_1", false},
+	} {
+		if got := trial(tc.env, tc.slot); got != tc.want {
+			t.Errorf("%s: trial = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestLayoutFitsTheDisk(t *testing.T) {
 	spec, _ := model.SpecFor(model.OM2200)
 	end := int64(0)
