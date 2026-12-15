@@ -13,7 +13,7 @@ func virtTree(t *testing.T) []byte {
 	t.Helper()
 	tree := &fdt.Tree{Root: &fdt.Node{}}
 	tree.Root.SetString("model", "linux,dummy-virt")
-	for _, name := range []string{"platform-bus@c000000", "pcie@10000000", "pl061@9030000"} {
+	for _, name := range []string{"platform-bus@c000000", "pcie@10000000", "pl061@9030000", "gpio-keys/poweroff"} {
 		if _, err := tree.Create("/" + name); err != nil {
 			t.Fatal(err)
 		}
@@ -79,6 +79,7 @@ func TestDeviceTree(t *testing.T) {
 		{"/virtio_mmio@a000800", "ogvm,phys-port-name", "p9\x00"},
 		{"/virtio_mmio@a000a00", "ogvm,disk-name", "mmcblk0\x00"},
 		{"/config-erase-button", "compatible", "gpio-keys-polled\x00"},
+		{"/gpio-keys", "compatible", "gpio-keys-polled\x00"},
 		{"/platform-bus@c000000/tpm_tis@0", "compatible", "tcg,tpm-tis-mmio\x00"},
 	} {
 		if got := str(t, tree, c.path, c.prop); got != c.want {
