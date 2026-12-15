@@ -170,7 +170,8 @@ them unset (or set them to the recorded values); a different value is an error. 
 directory from an earlier ogvm records its values on its next run: those set then, else
 those its last run launched it with; if neither is known, it asks for them. An earlier
 ogvm refuses a VM directory whose `vm.json` records them; likewise, an ogvm that predates
-static addresses, or startup configs, refuses one whose `vm.json` this version has written.
+static addresses, startup configs or golden images refuses one whose `vm.json` this version
+has written.
 
 ## Network ports
 

@@ -266,6 +266,30 @@ func TestLoadRejects(t *testing.T) {
 			vm.Provisioning.StartupConfig = strings.Repeat("0", 64)
 			vm.Provisioning.StartupConfigApplied, vm.Provisioning.StartupConfigPartial = true, true
 		},
+		"golden image with provisioning": func(vm *VM) { vm.Golden = madeGolden() },
+		"golden image with a hostname": func(vm *VM) {
+			vm.Golden, vm.Provisioning = madeGolden(), Provisioning{OptedOut: true, Complete: true, Hostname: "lab"}
+		},
+		"golden image in an older schema": func(vm *VM) {
+			vm.Schema, vm.Golden, vm.Provisioning = StartupConfigSchema, madeGolden(), Provisioning{OptedOut: true, Complete: true}
+		},
+		"golden image and clone": func(vm *VM) {
+			vm.Golden, vm.Clone, vm.Provisioning = madeGolden(), testClone(), Provisioning{OptedOut: true, Complete: true}
+		},
+		"golden image made without its sums": func(vm *VM) {
+			vm.Golden, vm.Provisioning = &Golden{State: GoldenMade, Made: time.Unix(1, 0)}, Provisioning{OptedOut: true, Complete: true}
+		},
+		"golden image being made with sums": func(vm *VM) {
+			g := madeGolden()
+			g.State = GoldenMaking
+			vm.Golden, vm.Provisioning = g, Provisioning{OptedOut: true, Complete: true}
+		},
+		"golden image state": func(vm *VM) {
+			vm.Golden, vm.Provisioning = &Golden{State: "ready"}, Provisioning{OptedOut: true, Complete: true}
+		},
+		"clone of a relative path": func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "golden" },
+		"clone of an unclean path": func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "/golden/" },
+		"clone without a disk sum": func(vm *VM) { vm.Clone = testClone(); vm.Clone.DiskSHA256 = "" },
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)
@@ -276,6 +300,54 @@ func TestLoadRejects(t *testing.T) {
 		if _, err := Load(dir); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+}
+
+func madeGolden() *Golden {
+	return &Golden{State: GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: strings.Repeat("cd", 32), TPMSHA256: strings.Repeat("ef", 32)}
+}
+
+func testClone() *Clone {
+	return &Clone{Golden: "/golden", InstanceID: "fedcba9876543210fedcba98", DiskSHA256: strings.Repeat("cd", 32),
+		DiskSize: 1 << 30, DiskModTime: time.Unix(1, 0).UTC()}
+}
+
+func TestGoldenRoundTrip(t *testing.T) {
+	for _, golden := range []*Golden{{State: GoldenMaking}, madeGolden()} {
+		dir := t.TempDir()
+		vm := testVM(t)
+		vm.Golden, vm.Provisioning = golden, Provisioning{OptedOut: true, Complete: true}
+		if err := vm.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		got, err := Load(dir)
+		if err != nil || !reflect.DeepEqual(got.Golden, golden) || got.Clone != nil {
+			t.Fatalf("got %+v, %v", got, err)
+		}
+	}
+}
+
+func TestCloneSerial(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Clone = testClone()
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || !reflect.DeepEqual(got.Clone, vm.Clone) {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+	// An OM2200 clone keeps its golden image's serial number, which its
+	// disk keys are sealed against; its MACs are its own.
+	if got.Serial() != "VM-LAB-fedcba9876543210fedcba98" || got.MAC(0) != "52:01:23:45:67:00" {
+		t.Fatalf("serial %s, MAC %s", got.Serial(), got.MAC(0))
+	}
+	// A CM8100's disk keys are not sealed against it.
+	cm := testVM(t)
+	cm.Model, cm.Platform, cm.Clone = "CM8148-10G", "cm8100", testClone()
+	if cm.Serial() != "VM-LAB-"+cm.ID {
+		t.Fatalf("CM8100 clone serial %s", cm.Serial())
 	}
 }
 
@@ -442,6 +514,22 @@ func TestSchemaUpgradesOnSave(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got, err = Load(dir); err != nil || got.Schema != Schema {
+		t.Fatal(got, err)
+	}
+	// A startup config recorded under schema 4 loads, and is kept.
+	vm = testVM(t)
+	vm.Schema = StartupConfigSchema
+	vm.Provisioning = Provisioning{StartupConfig: strings.Repeat("0", 64), StartupConfigApplied: true, Complete: true}
+	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = Load(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := got.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = Load(dir); err != nil || got.Schema != Schema || !got.Provisioning.StartupConfigApplied {
 		t.Fatal(got, err)
 	}
 	if (Address{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}).String() != "net3 10.0.1.2/30 via 10.0.1.1" {

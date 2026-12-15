@@ -227,8 +227,20 @@ func show(out io.Writer, dir string) error {
 	}
 	row("Directory", "%s", dir)
 	row("Model", "%s (%s)", vm.Model, vm.Platform)
-	row("Instance", "%s (serial number %s)", vm.ID, vm.Serial())
+	serial := vm.Serial()
+	if vm.Serial() != "VM-LAB-"+vm.ID {
+		serial += ", its golden image's"
+	}
+	row("Instance", "%s (serial number %s)", vm.ID, serial)
 	row("Created", "%s by %s, from firmware %s (bundle SHA256 %s)", vm.Created.Format(time.RFC3339), vm.CreatedBy, vm.Firmware.Version, vm.Firmware.BundleSHA256)
+	switch g, c := vm.Golden, vm.Clone; {
+	case g != nil && g.State == vmdir.GoldenMade:
+		row("Golden image", "made %s (disk SHA256 %s); it never runs", g.Made.Format(time.RFC3339), g.DiskSHA256)
+	case g != nil:
+		row("Golden image", "being made, or its making did not finish")
+	case c != nil:
+		row("Clone", "of the golden image %s (instance %s, disk SHA256 %s)", c.Golden, c.InstanceID, c.DiskSHA256)
+	}
 	pins := []string{"QEMU " + vm.Assets.QEMU}
 	if vm.Assets.BIOSSHA256 != "" {
 		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))

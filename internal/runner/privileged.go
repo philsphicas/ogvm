@@ -64,6 +64,12 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	// and start the child from the same thread.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// A made golden image, typically read-only, is refused before its
+	// ownership or the console directory changes; the runner refuses one
+	// being made, once its lock shows whether it is running.
+	if vm, err := vmdir.Load(dir); err == nil && vm.Golden != nil && vm.Golden.State == vmdir.GoldenMade {
+		return 1, refuseGolden(dir, vm)
+	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 1, err
 	}

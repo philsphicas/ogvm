@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/netip"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"time"
@@ -23,13 +24,16 @@ import (
 // LegacySchema, which has no resources: an ogvm that predates them must
 // not run a VM whose hardware it would not keep; ResourcesSchema, which
 // has no static addresses: an ogvm that predates them must not take over a
-// first boot that is giving them; and AddressesSchema, which has no
-// startup config: likewise.
+// first boot that is giving them; AddressesSchema, which has no startup
+// config: likewise; and StartupConfigSchema, which has no golden images:
+// an ogvm that predates them must not run a golden image, which would
+// change it under its clones, or a clone.
 const (
-	Schema          = 4
-	AddressesSchema = 3
-	ResourcesSchema = 2
-	LegacySchema    = 1
+	Schema              = 5
+	StartupConfigSchema = 4
+	AddressesSchema     = 3
+	ResourcesSchema     = 2
+	LegacySchema        = 1
 )
 
 // readable reports whether this ogvm reads vm.json's schema.
@@ -61,6 +65,50 @@ type VM struct {
 	NeverBooted bool `json:"never_booted,omitempty"`
 	// Provisioning records first-boot provisioning.
 	Provisioning Provisioning `json:"provisioning"`
+	// Golden is set on a golden image: a VM in its factory state, which
+	// clones are made from and which never runs again.
+	Golden *Golden `json:"golden,omitempty"`
+	// Clone is set on a VM cloned from a golden image.
+	Clone *Clone `json:"clone,omitempty"`
+}
+
+// Golden image states.
+const (
+	// GoldenMaking: the golden image's first boot has not finished.
+	GoldenMaking = "making"
+	// GoldenMade: the golden image is ready to clone.
+	GoldenMade = "made"
+)
+
+// Golden records a golden image.
+type Golden struct {
+	// State is GoldenMaking or GoldenMade.
+	State string `json:"state"`
+	// Made is when it was made.
+	Made time.Time `json:"made,omitzero"`
+	// DiskSHA256 and TPMSHA256 are the SHA256s of its disk and of its
+	// software TPM's state (TPMStateFile) when it was made.
+	DiskSHA256 string `json:"disk_sha256,omitempty"`
+	TPMSHA256  string `json:"tpm_sha256,omitempty"`
+}
+
+// TPMStateFile is the software TPM's state in TPMDir.
+const TPMStateFile = "tpm2-00.permall"
+
+// Clone records the golden image a VM was cloned from. The clone's disk is
+// an overlay on the golden image's, which must not change.
+type Clone struct {
+	// Golden is the golden image's directory, an absolute path: its disk is
+	// the clone disk's backing file, by that path.
+	Golden string `json:"golden"`
+	// InstanceID is the golden image's instance ID. An OM2200 clone keeps
+	// its serial number, which its disk keys are sealed against.
+	InstanceID string `json:"golden_instance_id"`
+	// DiskSHA256, DiskSize and DiskModTime are the golden image's disk's
+	// when the clone was made; later runs check its size and time.
+	DiskSHA256  string    `json:"disk_sha256"`
+	DiskSize    int64     `json:"disk_size"`
+	DiskModTime time.Time `json:"disk_mtime"`
 }
 
 // Firmware identifies the bundle the VM was created from.
@@ -214,8 +262,14 @@ func NewID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// Serial is the SMBIOS serial number.
-func (vm *VM) Serial() string { return "VM-LAB-" + vm.ID }
+// Serial is the serial number. An OM2200 clone has its golden image's: its
+// disk keys are sealed against firmware measurements that include it.
+func (vm *VM) Serial() string {
+	if vm.Clone != nil && vm.Platform == string(model.OM2200) {
+		return "VM-LAB-" + vm.Clone.InstanceID
+	}
+	return "VM-LAB-" + vm.ID
+}
 
 // MAC is the MAC address of network port i (0 for net1): locally
 // administered and unicast (0x52), then 32 bits of the instance ID, then
@@ -270,13 +324,16 @@ func (vm *VM) validate() error {
 	if err := checkAddresses(vm.Provisioning.Addresses, m); err != nil {
 		return fmt.Errorf("provisioning addresses: %w", err)
 	}
-	if p := vm.Provisioning; p.StartupConfig != "" && (!sha256Pattern.MatchString(p.StartupConfig) || p.OptedOut || vm.Schema < Schema) ||
+	if p := vm.Provisioning; p.StartupConfig != "" && (!sha256Pattern.MatchString(p.StartupConfig) || p.OptedOut || vm.Schema < StartupConfigSchema) ||
 		p.StartupConfig == "" && (p.StartupConfigApplied || p.StartupConfigPartial) || p.StartupConfigApplied && p.StartupConfigPartial ||
 		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial {
 		return errors.New("invalid startup config progress")
 	}
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
+	}
+	if err := vm.validateGolden(); err != nil {
+		return err
 	}
 	for release, sum := range vm.Assets.Kernels {
 		if !assets.ReleasePattern.MatchString(release) || !sha256Pattern.MatchString(sum) {
@@ -299,6 +356,31 @@ func (vm *VM) validate() error {
 	}
 	if bundle.CertPin(cert) != vm.Firmware.SignerSHA256 {
 		return errors.New("the signer certificate does not match its pin")
+	}
+	return nil
+}
+
+// validateGolden checks the golden image or clone records.
+func (vm *VM) validateGolden() error {
+	g, c := vm.Golden, vm.Clone
+	switch {
+	case g == nil && c == nil:
+		return nil
+	case vm.Schema <= StartupConfigSchema:
+		return fmt.Errorf("schema %d with a golden image or clone record", vm.Schema)
+	case g != nil && c != nil:
+		return errors.New("both a golden image and a clone")
+	case g != nil && !reflect.DeepEqual(vm.Provisioning, Provisioning{OptedOut: true, Complete: true}):
+		return errors.New("a golden image with first-boot provisioning")
+	case g != nil && g.State == GoldenMaking && (!g.Made.IsZero() || g.DiskSHA256 != "" || g.TPMSHA256 != ""):
+		return errors.New("a golden image being made with a made time, disk_sha256 or tpm_sha256")
+	case g != nil && g.State == GoldenMade && (g.Made.IsZero() || !sha256Pattern.MatchString(g.DiskSHA256) || !sha256Pattern.MatchString(g.TPMSHA256)):
+		return errors.New("a made golden image without a valid made time, disk_sha256 or tpm_sha256")
+	case g != nil && g.State != GoldenMaking && g.State != GoldenMade:
+		return fmt.Errorf("unknown golden image state %q", g.State)
+	case c != nil && (!filepath.IsAbs(c.Golden) || filepath.Clean(c.Golden) != c.Golden || !idPattern.MatchString(c.InstanceID) ||
+		!sha256Pattern.MatchString(c.DiskSHA256) || c.DiskSize <= 0 || c.DiskModTime.IsZero()):
+		return errors.New("invalid clone record")
 	}
 	return nil
 }

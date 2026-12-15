@@ -11,6 +11,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"maps"
 	"math/big"
 	"os"
@@ -880,4 +882,110 @@ func TestQuietRestartErrorAfterARetry(t *testing.T) {
 	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
 		t.Fatal(err)
 	}
+}
+
+func TestGoldenImagesNeverRun(t *testing.T) {
+	for _, golden := range []*vmdir.Golden{
+		{State: vmdir.GoldenMaking},
+		{State: vmdir.GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: strings.Repeat("1", 64), TPMSHA256: strings.Repeat("2", 64)},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		vm := testVM()
+		vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+		vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+		vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+		vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+		vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, golden
+		if err := vm.Save(r.dir); err != nil {
+			t.Fatal(err)
+		}
+		for name, data := range map[string]string{vmdir.DiskFile: "disk", filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile): "TPM state"} {
+			if err := os.MkdirAll(filepath.Dir(filepath.Join(r.dir, name)), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(r.dir, name), []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := snapshot(t, r.dir)
+		if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("%s: %v", golden.State, err)
+		}
+		if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+			t.Fatalf("%s: open changed the directory: %v, now %v", golden.State, before, after)
+		}
+		options := Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: io.Discard}
+		if golden.State == vmdir.GoldenMaking {
+			// One being made may still be running: Run says so, rather
+			// than that its making did not finish.
+			lock, err := vmdir.Lock(r.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := Run(context.Background(), options); !errors.Is(err, vmdir.ErrLocked) {
+				t.Fatalf("a running making: %v", err)
+			}
+			lock.Close()
+			if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "did not finish") {
+				t.Fatalf("an interrupted making: %v", err)
+			}
+			continue
+		}
+		// So does the container's root supervisor, before it owns the
+		// directory or makes the console directory.
+		consoles := filepath.Join(t.TempDir(), "consoles")
+		if _, err := Supervise(r.dir, map[string]string{config.EnvConsoles: consoles}, nil); err == nil || !strings.Contains(err.Error(), "golden image") {
+			t.Fatalf("Supervise: %v", err)
+		}
+		if _, err := os.Lstat(consoles); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("Supervise made the console directory: %v", err)
+		}
+		if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+			t.Fatalf("Supervise changed the directory: %v, now %v", before, after)
+		}
+		// Run refuses a made one before taking the lock, which it would
+		// create in a directory that is typically read-only: with no lock,
+		// and with one.
+		for range 2 {
+			if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "golden image") {
+				t.Fatalf("Run: %v", err)
+			}
+			if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+				t.Fatalf("Run changed the directory: %v, now %v", before, after)
+			}
+			if err := os.WriteFile(filepath.Join(r.dir, vmdir.LockFile), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before = snapshot(t, r.dir)
+		}
+	}
+}
+
+// snapshot describes every file and directory in dir: its mode,
+// modification time and contents.
+func snapshot(t *testing.T, dir string) map[string]string {
+	t.Helper()
+	files := map[string]string{}
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		files[path] = fmt.Sprint(info.Mode(), info.ModTime().UnixNano())
+		if info.Mode().IsRegular() {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return err
+			}
+			files[path] += fmt.Sprintf(" %x", sha256.Sum256(data))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return files
 }
