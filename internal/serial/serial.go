@@ -158,7 +158,10 @@ type Ports struct {
 	// but none is lost.
 	Change func()
 
-	ports []*port
+	// ports is set by Listen, under lifecycle and, for Connected, which
+	// does not take lifecycle, under portsMu.
+	ports   []*port
+	portsMu sync.RWMutex
 	// lifecycle serializes Listen, Attach, Detach and Close; closed is set
 	// by Close.
 	lifecycle sync.Mutex
@@ -219,7 +222,9 @@ func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
 		}
 		ports = append(ports, &port{n: n, ports: p, l: l})
 	}
+	p.portsMu.Lock()
 	p.ports = ports
+	p.portsMu.Unlock()
 	p.notices, p.changes, p.stop = make(chan func(), maxNotices), make(chan struct{}, 1), make(chan struct{})
 	p.notifier.Go(p.notify)
 	for _, port := range ports {
@@ -354,6 +359,8 @@ func (p *Ports) detach() {
 
 // Connected lists the ports that have a client; none once closed.
 func (p *Ports) Connected() []int {
+	p.portsMu.RLock()
+	defer p.portsMu.RUnlock()
 	var connected []int
 	for _, port := range p.ports {
 		port.mu.Lock()

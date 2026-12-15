@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -423,6 +424,7 @@ func TestOutputStaysInOrderAcrossQEMURelaunch(t *testing.T) {
 
 func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 	release := make(chan struct{})
+	var releaseOnce sync.Once
 	var events, changes atomic.Int32
 	p := &Ports{
 		// A log that blocks.
@@ -430,6 +432,9 @@ func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 		Change: func() { changes.Add(1) },
 	}
 	dir := listen(t, p, 1)
+	// On failure too, before listen's cleanup closes the ports, which
+	// waits for the notifier: cleanups run last first.
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	q := newQEMU(t, 1)
 	p.Attach(q.rundir)
 	first := dial(t, dir, 1)
@@ -438,7 +443,7 @@ func TestNoCallbackHoldsUpAPortOrFollowsClose(t *testing.T) {
 	readUntil(t, guest, "typed")
 	second := dial(t, dir, 1)
 	closed(t, second)
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	p.Close()
 	e, c := events.Load(), changes.Load()
 	time.Sleep(50 * time.Millisecond)
@@ -452,6 +457,7 @@ func TestChangesAreNeverLost(t *testing.T) {
 	// The notifier is held up while more events are queued than fit; the
 	// change queued after them still arrives.
 	release := make(chan struct{})
+	var releaseOnce sync.Once
 	held := make(chan struct{}, 1)
 	changed := make(chan struct{}, 1)
 	p := &Ports{
@@ -470,13 +476,14 @@ func TestChangesAreNeverLost(t *testing.T) {
 		},
 	}
 	listen(t, p, 1)
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 	p.event("first")
 	<-held
 	for range maxNotices + 10 {
 		p.event("more")
 	}
 	p.changed()
-	close(release)
+	releaseOnce.Do(func() { close(release) })
 	select {
 	case <-changed:
 	case <-time.After(5 * time.Second):
