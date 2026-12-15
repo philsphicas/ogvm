@@ -1004,7 +1004,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 	}
 	machine := qemu.Machine{Name: "ogvm-" + m.vm.ID, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
-		Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), Backends: m.backends(), SerialSockets: m.serialPorts != nil}
+		Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), SerialSockets: m.serialPorts != nil}
 	for i := range m.model.Ports {
 		machine.MACs = append(machine.MACs, m.vm.MAC(i))
 	}
