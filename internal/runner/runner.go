@@ -1586,7 +1586,11 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 			given += ", " + text
 		}
 		r.logf("first boot: provisioning complete: root password set%s; console logged out", given)
-		if p.StartupConfigPartial {
+		switch {
+		case p.StartupConfigPartial && p.StartupConfig == p.CrashedStartupConfig:
+			r.logf("warning: first boot: the guest may hold part of the startup config sha256 %s: the firmware's ogcli import crashed on it twice (%s), "+
+				"and what it applied could not be undone: recreate the VM with a fixed one", p.StartupConfig, p.StartupConfigCrash)
+		case p.StartupConfigPartial:
 			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
 		}
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })

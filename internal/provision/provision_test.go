@@ -1685,6 +1685,21 @@ func TestATracebackLostFromTheMiddleIsStillACrash(t *testing.T) {
 	if !crashed("1", string(out)) || exception(string(out)) != crashException {
 		t.Fatalf("crashed %v, exception %q", crashed("1", string(out)), exception(string(out)))
 	}
+	for _, tc := range []struct{ output, want string }{
+		// The exception is in the middle, before flushed output.
+		{strings.Repeat("noise\n", 1250) + "Traceback (most recent call last):\n  File \"a.py\", line 1, in f\n    f()\n" +
+			crashException + "\n" + strings.Repeat("progress\n", 500), crashException},
+		// Not a traceback: the last line, past the cut.
+		{strings.Repeat("noise\n", 2000) + "Segmentation fault\n", "Segmentation fault"},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "out"), []byte(tc.output), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, _ := exec.Command("sh", "-c", command).CombinedOutput()
+		if got := exception(string(out)); got != tc.want {
+			t.Errorf("exception = %q, want %q", got, tc.want)
+		}
+	}
 }
 
 func TestTheExceptionIsTheTracebacksLastLine(t *testing.T) {
@@ -1715,6 +1730,27 @@ func TestAnImportCrashWithARefusalIsACrash(t *testing.T) {
 	var refused *ConfigRefusedError
 	if err == nil || errors.As(err, &refused) || got.ImportCrashed != startupConfigSum() {
 		t.Fatalf("got %v, progress %+v", err, got)
+	}
+}
+
+func TestAFirstCrashStaysCountedThroughAnotherConfig(t *testing.T) {
+	// A crashes once; B, given before the next boot, is refused; A, given
+	// again, crashes a second time: it is not imported again.
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 1, t: t}
+	got, _ := c.boot(beforeStartupConfig)
+	c.g = rebooted(t, c.g)
+	c.g.importRefuses = true
+	b := startupPlan
+	b.StartupConfig = append([]byte("# B\n"), startupConfig...)
+	got, _, _ = runGuest(t, c.g, b, got)
+	if got.ImportCrashed != startupConfigSum() {
+		t.Fatalf("B: progress %+v", got)
+	}
+	c.imports = 1
+	got, err := c.boot(got)
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || !refused.Crashed || got.CrashedStartupConfig != startupConfigSum() {
+		t.Fatalf("A again: got %v, progress %+v", err, got)
 	}
 }
 

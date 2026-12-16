@@ -605,11 +605,13 @@ func (e *ConfigRefusedError) Error() string {
 	return "the firmware refused the startup config: " + e.Reason
 }
 
-// traceback starts a Python traceback, and bounded prints tracebackMarker
-// first for output with one, which its middle may otherwise lose.
+// traceback starts a Python traceback. bounded prints a line with
+// tracebackMarker first for output with one, which its middle may
+// otherwise lose: "[MARKER: EXCEPTION]", with the last traceback's
+// exception, from all of the output.
 const (
 	traceback       = "Traceback (most recent call last)"
-	tracebackMarker = "[ogvm: the output has a Python traceback]"
+	tracebackMarker = "[ogvm: the output has a Python traceback"
 )
 
 // crashed reports whether a command that exited with status, printing
@@ -621,34 +623,32 @@ func crashed(status, output string) bool {
 }
 
 // exception is the line of a crash's output that names its exception, in
-// at most 200 bytes: the first unindented line after its last traceback's
-// start (output flushed later may follow it), or after bounded's cut if
-// that start is lost; else its last line.
+// at most 200 bytes: as bounded's marker gives it, or else the first
+// unindented line after the last traceback's start (output flushed later
+// may follow it), or else the output's last line.
 func exception(output string) string {
-	raw := strings.Split(output, "\n")
-	from := -1
-	for i := len(raw) - 1; i >= 0 && from < 0; i-- {
-		if strings.HasPrefix(raw[i], traceback) {
-			from = i + 1
-		}
-	}
-	for i := len(raw) - 1; i >= 0 && from < 0; i-- {
-		if strings.TrimSpace(raw[i]) == "[...]" {
-			// Past the line the cut may start in.
-			from = i + 2
-		}
-	}
 	line := ""
-	for i := max(from, 0); from >= 0 && i < len(raw); i++ {
-		if strings.TrimSpace(raw[i]) == "[...]" {
-			// The cut, and the line it may start in.
-			i++
-			continue
-		}
-		if r := raw[i]; r != "" && r[0] != ' ' && r[0] != '\t' && len(lines(r)) == 1 {
-			line = lines(r)[0]
+	for _, l := range lines(output) {
+		if after, ok := strings.CutPrefix(l, tracebackMarker+": "); ok {
+			line = strings.TrimSuffix(after, "]")
 			break
 		}
+	}
+	raw := strings.Split(output, "\n")
+	for i := len(raw) - 1; i >= 0 && line == ""; i-- {
+		if !strings.HasPrefix(raw[i], traceback) {
+			continue
+		}
+		for j := i + 1; j < len(raw); j++ {
+			if r := raw[j]; strings.TrimSpace(r) == "[...]" {
+				// bounded's cut, and the line it may start in.
+				j++
+			} else if r != "" && r[0] != ' ' && r[0] != '\t' && len(lines(r)) == 1 {
+				line = lines(r)[0]
+				break
+			}
+		}
+		break
 	}
 	if line == "" {
 		all := lines(output)
@@ -708,9 +708,6 @@ func (s *session) startupConfig(config []byte) error {
 	if _, err := s.commandWithin(s.t.Import, fmt.Sprintf(`rm -f %[1]s.new && (umask 077 && ogcli --no-color export %[1]s.new) && mv %[1]s.new %[1]s && sync`, guestSnapshot)); err != nil {
 		return fmt.Errorf("saving the guest's configuration before the startup config: %w", err)
 	}
-	if s.progress.ImportCrashed != sum {
-		s.progress.ImportCrashed = ""
-	}
 	s.progress.StartupConfig = sum
 	if err := s.save(); err != nil {
 		return err
@@ -751,7 +748,7 @@ func (s *session) startupConfig(config []byte) error {
 		return &ConfigRefusedError{Reason: crash, Crashed: true}
 	case errors.As(err, &exit) && importRefused(out):
 		// Nothing of it is applied; the next boot tries again.
-		s.progress.StartupConfig, s.progress.ImportCrashed = "", ""
+		s.progress.StartupConfig = ""
 		if err := s.save(); err != nil {
 			return err
 		}
@@ -837,7 +834,9 @@ func (s *session) undoInterruptedImport() (bool, error) {
 // not run command, for want of a file for its output.
 func bounded(command string) string {
 	return fmt.Sprintf(`{ if : > %[2]s; then { %[1]s; } > %[2]s 2>&1; rc=$?; `+
-		`if grep -q '`+traceback+`' %[2]s; then echo '`+tracebackMarker+`'; fi; if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
+		`t=$(grep -n '`+traceback+`' %[2]s | tail -n 1); if [ -n "$t" ]; then t=${t%%%%:*}; `+
+		`printf '%%s: %%s]\n' '`+tracebackMarker+`' "$(tail -n +$((t + 1)) %[2]s | grep -v '^[[:space:]]' | grep -m 1 .)"; fi; `+
+		`if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
 		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); else (exit %[3]s); fi; }`, command, guestOutput, notRun)
 }
 
