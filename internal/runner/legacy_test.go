@@ -41,3 +41,20 @@ func TestLegacyUnsealCause(t *testing.T) {
 		t.Error(got)
 	}
 }
+
+// A golden image on the legacy BIOS fixes its clones' CPUs and memory.
+func TestLegacyCloneConflict(t *testing.T) {
+	golden := testVM()
+	golden.Platform, golden.Resources = "om2200", &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	golden.Assets.BIOSSHA256 = legacyBIOS
+	for cpus, ok := range map[string]bool{"": true, "4": true, "2": false} {
+		env := map[string]string{config.EnvGolden: "/golden", config.EnvRootPassword: ""}
+		if cpus != "" {
+			env[config.EnvCPUs] = cpus
+		}
+		r, _ := testRunner(t, env)
+		if err := r.cloneConflict(golden); (err == nil) != ok || err != nil && !strings.Contains(err.Error(), "which its clones keep") {
+			t.Errorf("%s=%q: %v", config.EnvCPUs, cpus, err)
+		}
+	}
+}

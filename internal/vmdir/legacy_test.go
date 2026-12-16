@@ -27,3 +27,13 @@ func TestLegacyBIOS(t *testing.T) {
 		}
 	}
 }
+
+// A clone of a golden image on the legacy BIOS keeps its serial number,
+// which its disk keys are sealed against.
+func TestLegacyCloneSerial(t *testing.T) {
+	vm := testVM(t)
+	vm.Assets.BIOSSHA256, vm.Clone = legacyBIOS, testClone()
+	if vm.Serial() != "VM-LAB-fedcba9876543210fedcba98" {
+		t.Fatalf("serial %s", vm.Serial())
+	}
+}
