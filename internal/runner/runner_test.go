@@ -945,6 +945,12 @@ func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
 	}
 }
 
+// initializedOnly makes a VM that only its record of the TPM's state shows
+// to have run.
+func initializedOnly(vm *vmdir.VM) {
+	vm.NeverBooted, vm.TPMInitialized, vm.Provisioning = true, true, vmdir.Provisioning{}
+}
+
 func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 	state := filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile)
 	for _, c := range []struct {
@@ -959,10 +965,12 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		}, map[string]string{vmdir.TPMDir + "/": ""}, true},
 		{"initialized, complete", func(vm *vmdir.VM) { vm.NeverBooted, vm.TPMInitialized = true, true }, map[string]string{state: "state"}, true},
 		{"booted, complete", func(vm *vmdir.VM) {}, map[string]string{state: "state"}, true},
-		{"initialized, no tpm/", func(vm *vmdir.VM) { vm.NeverBooted, vm.TPMInitialized = true, true }, nil, false},
-		{"initialized, an empty tpm/", func(vm *vmdir.VM) { vm.TPMInitialized = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},
-		{"initialized, an empty state", func(vm *vmdir.VM) { vm.TPMInitialized = true }, map[string]string{state: ""}, false},
-		{"initialized, a directory for a state", func(vm *vmdir.VM) { vm.TPMInitialized = true }, map[string]string{state + "/": ""}, false},
+		// Only the record says the TPM made its state: no boot, no
+		// provisioning, an empty logs/.
+		{"initialized, no tpm/", initializedOnly, nil, false},
+		{"initialized, an empty tpm/", initializedOnly, map[string]string{vmdir.TPMDir + "/": ""}, false},
+		{"initialized, an empty state", initializedOnly, map[string]string{state: ""}, false},
+		{"initialized, a directory for a state", initializedOnly, map[string]string{state + "/": ""}, false},
 		// From an ogvm that did not record the TPM's initialization: the
 		// guest has run if it booted or got past provisioning's login.
 		{"booted, no tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} }, nil, false},
