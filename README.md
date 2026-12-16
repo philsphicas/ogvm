@@ -155,6 +155,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
+| `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
