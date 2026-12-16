@@ -135,7 +135,8 @@ func TestPrepareClone(t *testing.T) {
 		_ = os.Chmod(filepath.Join(golden, vmdir.TPMDir), 0o755)
 	})
 	before := snapshot(t, golden)
-	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvRootPassword: "Clone123"})
+	// The golden image has 4 CPUs; this clone is created with 2.
+	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvRootPassword: "Clone123", config.EnvCPUs: "2"})
 	r.store = store
 	vm, err := r.prepareClone(context.Background())
 	if err != nil {
@@ -144,7 +145,7 @@ func TestPrepareClone(t *testing.T) {
 	r.golden.Close()
 	c := vm.Clone
 	if c == nil || c.Golden != golden || c.InstanceID != "0123456789abcdef01234567" || vm.ID == c.InstanceID ||
-		vm.Serial() != "VM-LAB-0123456789abcdef01234567" || vm.Provisioning.Complete || vm.Resources.MemoryMiB != 2048 {
+		vm.Serial() != "VM-LAB-"+vm.ID || vm.Provisioning.Complete || *vm.Resources != (vmdir.Resources{CPUs: 2, MemoryMiB: 2048}) {
 		t.Fatalf("vm %+v, clone %+v", vm, c)
 	}
 	m, err := model.Lookup(vm.Model)
@@ -230,7 +231,7 @@ func TestPrepareCloneRefuses(t *testing.T) {
 		"an unmade image": {change: func(vm *vmdir.VM) { vm.Golden = &vmdir.Golden{State: vmdir.GoldenMaking} }, want: "did not finish"},
 		"a VM":            {change: func(vm *vmdir.VM) { vm.Golden = nil }, want: "is a VM, not a golden image"},
 		"another model":   {env: map[string]string{config.EnvModel: "OM2216"}, want: "is a OM2248-10G"},
-		"other resources": {env: map[string]string{config.EnvCPUs: "2"}, want: "which its clones keep"},
+		"too many CPUs":   {env: map[string]string{config.EnvCPUs: "17"}, want: "out of range"},
 		"a missing asset": {change: func(vm *vmdir.VM) { vm.Assets.BIOSSHA256 = other }, want: "needs an ogvm whose asset store has it"},
 		"another firmware image": {
 			prepare: func(t *testing.T, golden string) {
@@ -397,6 +398,25 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	if vm.Serial() != "VM-LAB-"+vm.ID || vm.Assets.Kernels["6.18.33-og"] != ksum {
 		t.Fatalf("serial %s, kernels %v", vm.Serial(), vm.Assets.Kernels)
 	}
+	// Its disk keys are not sealed against its CPUs and memory, so the
+	// settings may change the golden image's, within the model's range.
+	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvCPUs: "1"})
+	r.dir, r.store = t.TempDir(), store
+	vm, err = r.prepareClone(context.Background())
+	r.golden.Close()
+	if err != nil || *vm.Resources != (vmdir.Resources{CPUs: 1, MemoryMiB: 2048}) {
+		t.Fatalf("got %+v, %v", vm, err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvMemory: "4096"})
+	r.store = store
+	_, err = r.prepareClone(context.Background())
+	r.golden.Close()
+	if err == nil || !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("too much memory: %v", err)
+	}
+	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
+		t.Fatalf("a refused clone left %v", entries)
+	}
 	// A kernel this ogvm's store does not have.
 	golden = testGoldenOf(t, "CM8148-10G", pins, cm(strings.Repeat("1", 64)))
 	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden})
@@ -413,5 +433,17 @@ func TestPrepareCM8100Clone(t *testing.T) {
 func TestOpenGoldenExplainsAnEmptyDirectory(t *testing.T) {
 	if _, _, err := openGolden(t.TempDir()); err == nil || !strings.Contains(err.Error(), "holds no VM") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// A golden image on the normalized BIOS does not fix its clones' CPUs and
+// memory.
+func TestCloneConflictNormalizedBIOS(t *testing.T) {
+	golden := testVM()
+	golden.Platform, golden.Resources = "om2200", &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	golden.Assets.BIOSSHA256 = assets.Pinned().CurrentBIOS().SHA256
+	r, _ := testRunner(t, map[string]string{config.EnvGolden: "/golden", config.EnvCPUs: "2", config.EnvMemory: "4096", config.EnvRootPassword: ""})
+	if err := r.cloneConflict(golden); err != nil {
+		t.Fatal(err)
 	}
 }

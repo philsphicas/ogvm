@@ -29,3 +29,14 @@ func (r *runner) legacyResources(recorded *vmdir.Resources) (int, int, error) {
 	}
 	return recorded.CPUs, recorded.MemoryMiB, nil
 }
+
+// legacyCloneResources refuses settings that change the CPUs and memory of
+// a golden image on the legacy BIOS, which its clones keep.
+func (r *runner) legacyCloneResources(golden *vmdir.VM) error {
+	s := r.settings
+	if s.CPUs != 0 && s.CPUs != golden.Resources.CPUs || s.MemoryMiB != 0 && s.MemoryMiB != golden.Resources.MemoryMiB {
+		return fmt.Errorf("the golden image %s has %d CPUs and %d MiB, which its clones keep: it is on the legacy BIOS, so its disk keys are sealed to its virtual hardware; unset %s and %s",
+			s.Golden, golden.Resources.CPUs, golden.Resources.MemoryMiB, config.EnvCPUs, config.EnvMemory)
+	}
+	return nil
+}
