@@ -729,20 +729,13 @@ func (s *session) startupConfig(config []byte) error {
 		}
 		return fmt.Errorf("applying the startup config: the firmware's ogcli import crashed (%s); the next boot undoes what it applied and tries once more", exception(out))
 	case errors.As(err, &exit) && crashed(exit.status, out):
-		// Twice: on this startup config. What it applied is undone now,
-		// and it is never imported again.
-		// Recorded first: whatever happens to the undo, it is not
-		// imported again.
+		// Twice: on this startup config, which is never imported again.
+		// What it applied is undone at the next boot, as for an
+		// interrupted import: the firmware refuses a restore until then,
+		// for the rollback file the crash left.
 		crash := exception(out)
 		s.progress.CrashedStartupConfig, s.progress.StartupConfigCrash, s.progress.ImportCrashed = sum, crash, ""
 		if err := s.save(); err != nil {
-			return err
-		}
-		s.logf("warning: first boot: the firmware's ogcli import crashed again on the startup config (%s); undoing what it applied", crash)
-		if undone, err := s.undoInterruptedImport(); err != nil || !undone {
-			return err
-		}
-		if err := s.removeStartupCopies(true); err != nil {
 			return err
 		}
 		return &ConfigRefusedError{Reason: crash, Crashed: true}

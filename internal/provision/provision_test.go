@@ -86,10 +86,11 @@ type fakeGuest struct {
 	importCrashes, restoreCrashes int
 	// importCrashOutput, if set, is what a crashing ogcli import prints.
 	importCrashOutput string
-	// importTries counts the imports run; restoreCrashAfterImport: ogcli
-	// restore crashes once an import has run.
-	importTries             int
-	restoreCrashAfterImport bool
+	// rollback: a crashed import left its rollback file, for which ogcli
+	// restore refuses to run until the guest reboots.
+	rollback bool
+	// importTries counts the imports run.
+	importTries int
 	// importKilled: ogcli import dies, after applying the config, without
 	// refusing it.
 	importKilled bool
@@ -129,6 +130,7 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		if g.importCrashes > 0 {
 			g.importCrashes--
 			g.imported = append(g.imported, data)
+			g.rollback = true
 			if g.importCrashOutput != "" {
 				return g.importCrashOutput, "1", true
 			}
@@ -161,6 +163,10 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		if g.outputFails {
 			return "bash: " + guestOutput + ": No space left on device\r\n", notRun, true
 		}
+		if g.rollback {
+			return "A rollback file '/tmp/rollback.db' was found on the system.\r\n" +
+				"This may indicate that a restore or import process is in progress.\r\n", "1", true
+		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return err.Error(), "1", true
 		}
@@ -170,9 +176,8 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		if g.restoreFails {
 			return "running restore\r\nrestore failed with the following error(s):\r\n* Error: no\r\n", "1", true
 		}
-		if g.restoreCrashes > 0 || g.restoreCrashAfterImport && g.importTries > 0 {
+		if g.restoreCrashes > 0 {
 			g.restoreCrashes--
-			g.restoreCrashAfterImport = false
 			return crashOutput, "1", true
 		}
 		n, _ := strconv.Atoi(string(data))
@@ -1581,15 +1586,17 @@ func TestStartupConfigImportCrashingTwiceIsNotTriedAgain(t *testing.T) {
 	if !errors.As(err, &refused) || !refused.Crashed || !strings.HasSuffix(err.Error(), "twice: "+crashException) {
 		t.Fatalf("got %v", err)
 	}
-	// Undone: the guest holds none of it, and nothing is left of it.
-	if got.CrashedStartupConfig != startupConfigSum() || got.StartupConfigCrash != crashException || got.StartupConfig != "" ||
-		got.ImportCrashed != "" || got.Complete || len(c.g.imported) != 0 || len(leftovers(c.g)) != 0 {
-		t.Fatalf("progress %+v, imported %d, left %v", got, len(c.g.imported), leftovers(c.g))
+	// Recorded; what it applied is undone at the next boot.
+	if got.CrashedStartupConfig != startupConfigSum() || got.StartupConfigCrash != crashException || got.StartupConfig != startupConfigSum() ||
+		got.ImportCrashed != "" || got.Complete {
+		t.Fatalf("progress %+v", got)
 	}
-	// Later boots do not import it again.
-	tries := c.g.importTries
+	// The next boot undoes it, and does not import it again.
 	if got, err = c.boot(got); !errors.As(err, &refused) || !refused.Crashed || c.g.importTries != 0 || got.Complete {
-		t.Fatalf("got %v, imports %d (had %d), progress %+v", err, c.g.importTries, tries, got)
+		t.Fatalf("got %v, imports %d, progress %+v", err, c.g.importTries, got)
+	}
+	if got.StartupConfig != "" || len(c.g.imported) != 0 || len(leftovers(c.g)) != 0 {
+		t.Fatalf("progress %+v, imported %d, left %v", got, len(c.g.imported), leftovers(c.g))
 	}
 	// Another startup config is imported.
 	c.g = rebooted(t, c.g)
@@ -1629,18 +1636,14 @@ func TestStartupConfigRestoreCrashIsTriedOnceMore(t *testing.T) {
 }
 
 func TestStartupConfigCrashedTwiceStaysRecordedThroughAFailedUndo(t *testing.T) {
-	// The second crash's undo crashes too: the next boot undoes it, and
-	// imports the startup config no third time.
-	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 99, t: t}
+	// The undo after the second crash crashes too: the boot after undoes
+	// it, and the startup config is imported no third time.
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 2, t: t}
 	got, _ := c.boot(beforeStartupConfig)
-	imports := c.g.importTries
-	c.restores = 0
-	c.g = rebooted(t, c.g)
-	c.g.importCrashes = 99
-	// The restore before the second import works; the one after it
-	// crashes.
-	c.g.restoreCrashAfterImport = true
-	got, _, err := runGuest(t, c.g, startupPlan, got)
+	got, _ = c.boot(got)
+	imports := 2
+	c.restores = 1
+	got, err := c.boot(got)
 	imports += c.g.importTries
 	if err == nil || !strings.Contains(err.Error(), "ogcli restore crashed") || got.CrashedStartupConfig != startupConfigSum() {
 		t.Fatalf("got %v, progress %+v", err, got)

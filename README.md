@@ -390,8 +390,9 @@ configuration, if there is one, with `ogcli restore /etc/ogvm-before-startup-con
 
 **If the firmware's `ogcli` crashes** (a Python traceback, rather than a refusal) on the
 import or on that restore, the next boot tries once more. An import that crashes again
-is taken as a crash on that startup config: ogvm restores the configuration from before
-it, fails provisioning with the exception, as `ogvm show` reports, and doesn't import
+is taken as a crash on that startup config: ogvm fails provisioning with the exception,
+as `ogvm show` reports, restores the configuration from before it at the next boot (the
+firmware refuses a restore after a crash until the guest reboots), and doesn't import
 that startup config again. Fix it as for a refused one. A restore that crashes again
 ends as one that fails.
 
