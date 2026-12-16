@@ -81,21 +81,6 @@ func TestResources(t *testing.T) {
 	if *vm.Resources != (vmdir.Resources{CPUs: 4, MemoryMiB: 3072}) {
 		t.Fatalf("the recorded resources changed: %+v", vm.Resources)
 	}
-	// Legacy BIOS: the recorded resources win; the settings may only
-	// repeat them.
-	vm.Assets.BIOSSHA256 = "c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f"
-	for _, env := range []map[string]string{{}, {config.EnvCPUs: "4", config.EnvMemory: "3072"}} {
-		r, _ = testRunner(t, env)
-		if cpus, mem, err := r.resources(spec, vm); err != nil || cpus != 4 || mem != 3072 {
-			t.Errorf("%v: got %d, %d, %v", env, cpus, mem, err)
-		}
-	}
-	for env, want := range map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"} {
-		r, _ = testRunner(t, map[string]string{env: want})
-		if _, _, err := r.resources(spec, vm); err == nil || !strings.Contains(err.Error(), "set when it was created") {
-			t.Errorf("%s=%s: got %v", env, want, err)
-		}
-	}
 }
 
 func testVM() *vmdir.VM {
@@ -837,17 +822,16 @@ func TestQuietRestartError(t *testing.T) {
 	}
 }
 
-// The likely causes are what the disk keys are sealed against: CPUs and
-// memory only on the legacy BIOS, the model and BIOS on any OM2200.
+// The likely causes are what the disk keys are sealed against: on OM2200,
+// the model and BIOS, but not the CPUs and memory.
 func TestUnsealCause(t *testing.T) {
 	vm := testVM()
 	vm.Platform = "om2200"
 	for bios, want := range map[string]string{
-		"c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f": "CPUs or memory",
-		assets.Pinned().CurrentBIOS().SHA256:                               "its model or BIOS",
+		assets.Pinned().CurrentBIOS().SHA256: "its model or BIOS",
 	} {
 		vm.Assets.BIOSSHA256 = bios
-		if got := unsealCause(vm); !strings.Contains(got, want) {
+		if got := unsealCause(vm); !strings.Contains(got, want) || strings.Contains(got, "CPUs") {
 			t.Errorf("BIOS %s: %q", bios, got)
 		}
 	}

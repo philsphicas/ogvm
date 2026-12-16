@@ -45,7 +45,7 @@ func TestResources(t *testing.T) {
 	vm := func(bios string, cpus, mem int) *vmdir.VM {
 		return &vmdir.VM{Platform: "om2200", Assets: vmdir.Assets{BIOSSHA256: bios}, Resources: &vmdir.Resources{CPUs: cpus, MemoryMiB: mem}}
 	}
-	legacy := vm("c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f", 2, 8192)
+	legacy := vm("c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f", 2, 8192) // Legacy BIOS
 	normalized := vm("99bdb7e21fbfbc18a1cec1b82def298fcb581874a9fa660671586565f39bc843", 4, 8192)
 	ran := &vmdir.Status{CPUs: 2, MemoryMiB: 4096}
 	for _, tc := range []struct {
@@ -54,7 +54,8 @@ func TestResources(t *testing.T) {
 		alive  bool
 		want   string
 	}{
-		{legacy, ran, true, "2 CPUs, 8192 MiB (the model has 4), fixed at creation (legacy BIOS)"},
+		{legacy, ran, true, // Legacy BIOS
+			"2 CPUs, 8192 MiB (the model has 4), fixed at creation (legacy BIOS)"},
 		{normalized, nil, false, "4 CPUs, 8192 MiB at creation, set per run"},
 		// A run that failed before it set them.
 		{normalized, &vmdir.Status{State: vmdir.StateFailed}, false, "4 CPUs, 8192 MiB at creation, set per run"},
