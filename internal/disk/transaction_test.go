@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,6 +34,13 @@ const testOptions = "root=PARTLABEL=rootfs quiet"
 // both slots, their kernels and command lines signed with the key of the
 // certificate it returns. It skips the test without the tools.
 func slotDisk(t *testing.T, dir string, env map[string]string) (string, *x509.Certificate, Tools) {
+	t.Helper()
+	return slotDiskBlocks(t, dir, env, 0)
+}
+
+// slotDiskBlocks is slotDisk with a boot partition of blockSize blocks, or
+// mkfs.ext4's choice for 0.
+func slotDiskBlocks(t *testing.T, dir string, env map[string]string, blockSize int) (string, *x509.Certificate, Tools) {
 	t.Helper()
 	tools := Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
 	if err := tool.Require("qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"); err != nil {
@@ -86,7 +94,11 @@ func slotDisk(t *testing.T, dir string, env map[string]string) (string, *x509.Ce
 	if err := sparseFile(boot, model.BootSectors*512); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-d", tree, boot); err != nil {
+	mkfs := []string{"-q", "-F", "-d", tree}
+	if blockSize != 0 {
+		mkfs = append(mkfs, "-b", strconv.Itoa(blockSize))
+	}
+	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", append(mkfs, boot)...); err != nil {
 		t.Fatal(err)
 	}
 	if err := sparseFile(raw, (model.BootStart+model.BootSectors)*512); err != nil {
@@ -452,12 +464,18 @@ func checkRaw(t *testing.T, diskPath, mode string, tools Tools) error {
 }
 
 func TestRecoverAfterATornSuperblock(t *testing.T) {
-	// A write torn within a block: of the superblock's two sectors, only
-	// the first, with its timestamps, reached the disk, so the checksum,
-	// in the second, no longer matches.
+	for _, size := range []int{1024, 2048, 4096} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) { tornSuperblock(t, size) })
+	}
+}
+
+// tornSuperblock is TestRecoverAfterATornSuperblock with blockSize blocks.
+func tornSuperblock(t *testing.T, blockSize int) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	diskPath, cert, tools := slotDisk(t, dir, booted)
+	diskPath, cert, tools := slotDiskBlocks(t, dir, booted, blockSize)
+	// The guest's file, which it changes below, in the journal only.
+	guestWrites(t, diskPath, tools, nil, "/guest")
 	rundir := filepath.Join(dir, "run")
 	if err := os.Mkdir(rundir, 0o700); err != nil {
 		t.Fatal(err)
@@ -482,6 +500,7 @@ func TestRecoverAfterATornSuperblock(t *testing.T) {
 	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil {
 		t.Fatal(err)
 	}
+	journaled(t, diskPath, tools, "/guest", "THE GUEST'S")
 	abs, _ := filepath.Abs(diskPath)
 	if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, "-f", "qcow2",
 		"-c", fmt.Sprintf("write -q -s torn %d 512", model.BootStart*512+1024), abs); err != nil {
@@ -502,9 +521,77 @@ func TestRecoverAfterATornSuperblock(t *testing.T) {
 	if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
 		t.Fatalf("the environment is %v, want %v", env, booted)
 	}
+	// The journaled change was replayed, and written back.
+	if out, err := debugfs(ctx, extracted(t, diskPath, tools), "cat /guest", false, 0); err != nil || string(out) != "THE GUEST'S" {
+		t.Fatalf("the guest's file: %q, %v", out, err)
+	}
 	if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
 		t.Fatalf("the next Prepare = %+v, %v", next, err)
 	}
+}
+
+// journaled changes the disk's boot partition as a guest stopped before
+// its journal was checkpointed would leave it: file name's first block
+// holds data in the journal only.
+func journaled(t *testing.T, diskPath string, tools Tools, name, data string) {
+	t.Helper()
+	ctx := context.Background()
+	work, done := scratch(t)
+	defer done()
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := debugfs(ctx, work, "bmap "+name+" 0", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stats, err := debugfs(ctx, work, "stats", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := 0
+	for _, line := range strings.Split(string(stats), "\n") {
+		if after, ok := strings.CutPrefix(line, "Block size:"); ok {
+			size, _ = strconv.Atoi(strings.TrimSpace(after))
+		}
+	}
+	block := make([]byte, size)
+	copy(block, data)
+	if err := os.WriteFile(filepath.Join(work, "block"), block, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("jo\njw -b %s block\njc\n", strings.TrimSpace(string(out)))
+	if _, err := tool.RunIn(ctx, work, strings.NewReader(script), 0, "debugfs", "-w", "-f", "-", viewFile); err != nil {
+		t.Fatal(err)
+	}
+	commands, err := v.changes(ctx)
+	if err != nil || len(commands) == 0 {
+		t.Fatalf("changes %v, %v", commands, err)
+	}
+	abs, _ := filepath.Abs(diskPath)
+	args := []string{"-f", "qcow2"}
+	for _, c := range commands {
+		args = append(args, "-c", c)
+	}
+	if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, append(args, abs)...); err != nil {
+		t.Fatal(err)
+	}
+	// On the disk, only the journal has it.
+	if out, err := debugfs(ctx, extracted(t, diskPath, tools), "cat "+name, false, 0); err != nil || string(out) == data {
+		t.Fatalf("the change is not only in the journal: %q, %v", out, err)
+	}
+}
+
+// extracted is a directory with the disk's boot partition, as it is, as
+// viewFile.
+func extracted(t *testing.T, diskPath string, tools Tools) string {
+	t.Helper()
+	work := t.TempDir()
+	if err := os.Rename(rawPartition(t, diskPath, work, tools), filepath.Join(work, viewFile)); err != nil {
+		t.Fatal(err)
+	}
+	return work
 }
 
 func TestOtherDamageIsNotRepaired(t *testing.T) {

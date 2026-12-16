@@ -281,12 +281,21 @@ func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, e
 	// block of the second group for each block size, which it also writes
 	// back as the primary. Only a write of the environment writes the
 	// repairs back.
+	// These are where e2fsck itself looks for a backup, given none.
+	unopened := func(err error) bool {
+		return err != nil && !repaired(err) && strings.Contains(err.Error(), "while trying to open")
+	}
 	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
-	for _, backup := range [][2]string{{"32768", "4096"}, {"8193", "1024"}, {"16384", "2048"}} {
-		if err == nil || repaired(err) || !strings.Contains(err.Error(), "while trying to open") {
-			break
+	if primary := err; unopened(err) {
+		for _, backup := range [][2]string{{"32768", "4096"}, {"8193", "1024"}, {"16384", "2048"}} {
+			if _, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", "-b", backup[0], "-B", backup[1], viewFile); !unopened(err) {
+				break
+			}
 		}
-		_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", "-b", backup[0], "-B", backup[1], viewFile)
+		if unopened(err) {
+			// No backup either: the primary's error says why.
+			err = primary
+		}
 	}
 	if err != nil && !repaired(err) {
 		return nil, fmt.Errorf("the boot partition is damaged: %w", err)
