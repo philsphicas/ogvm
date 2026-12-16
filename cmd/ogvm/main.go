@@ -419,7 +419,10 @@ func biosPin(sum string) string {
 }
 
 // resources describes the VM's CPUs and memory: those it was created with,
-// and, if they can change, those of its last run, if it got that far.
+// and, if they can change, those of the run status describes, if it got
+// that far. alive: that run is this one, its runner checked alive; without
+// that, it is only the run last observed, as when its runner is in another
+// PID namespace.
 func resources(vm *vmdir.VM, spec model.Spec, status *vmdir.Status, alive bool) string {
 	cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
 	text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
@@ -438,7 +441,7 @@ func resources(vm *vmdir.VM, spec model.Spec, status *vmdir.Status, alive bool) 
 	}
 	text += " at creation, set per run"
 	if status != nil && status.CPUs > 0 && status.MemoryMiB > 0 {
-		run := "the last run had"
+		run := "the run last observed had"
 		if alive {
 			run = "this run has"
 		}

@@ -362,7 +362,7 @@ func TestLegacyBIOS(t *testing.T) {
 	}{
 		{"om2200", legacyBIOS, true},
 		{"om2200", assets.Pinned().CurrentBIOS().SHA256, false},
-		{"cm8100", "", false},
+		{"cm8100", legacyBIOS, false},
 	} {
 		vm := testVM(t)
 		vm.Platform, vm.Assets.BIOSSHA256 = tc.platform, tc.bios

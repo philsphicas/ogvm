@@ -58,7 +58,7 @@ func TestResources(t *testing.T) {
 		{normalized, nil, false, "4 CPUs, 8192 MiB at creation, set per run"},
 		// A run that failed before it set them.
 		{normalized, &vmdir.Status{State: vmdir.StateFailed}, false, "4 CPUs, 8192 MiB at creation, set per run"},
-		{normalized, ran, false, "4 CPUs, 8192 MiB at creation, set per run; the last run had 2 CPUs, 4096 MiB"},
+		{normalized, ran, false, "4 CPUs, 8192 MiB at creation, set per run; the run last observed had 2 CPUs, 4096 MiB"},
 		{normalized, ran, true, "4 CPUs, 8192 MiB at creation, set per run; this run has 2 CPUs, 4096 MiB"},
 	} {
 		if got := resources(tc.vm, spec, tc.status, tc.alive); got != tc.want {
