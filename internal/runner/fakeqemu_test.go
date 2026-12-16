@@ -563,15 +563,22 @@ func TestACrashUnwindsTheAttempt(t *testing.T) {
 }
 
 func TestAStartWithoutAReplyUnwindsTheAttempt(t *testing.T) {
-	// The guest may have run: a new slot's trial stays used.
-	dir, log, qemu, err := fakeRun(t, installed, nil, fakeBoot{Say: "Welcome\n", ContNoReply: true})
-	if err == nil || strings.Count(qemu, "launch") != 1 || !strings.Contains(qemu, "cont without a reply") {
-		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
-	}
-	want := with(installed, "platypus_0_TRY", "1")
-	got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
-	if recorded, _ := attempted(t, dir); !maps.Equal(got, want) || recorded {
-		t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, want, recorded)
+	// The guest may have run: unwound, as after a crash. An established
+	// slot's boot is undone; a new slot's trial stays used.
+	for _, c := range []struct {
+		env, want map[string]string
+	}{
+		{booted, booted},
+		{installed, with(installed, "platypus_0_TRY", "1")},
+	} {
+		dir, log, qemu, err := fakeRun(t, c.env, nil, fakeBoot{Say: "Welcome\n", ContNoReply: true})
+		if err == nil || strings.Count(qemu, "launch") != 1 || !strings.Contains(qemu, "cont without a reply") {
+			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+		}
+		got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
+		if recorded, _ := attempted(t, dir); !maps.Equal(got, c.want) || recorded {
+			t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, c.want, recorded)
+		}
 	}
 }
 
