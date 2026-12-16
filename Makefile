@@ -1,7 +1,8 @@
 .DEFAULT_GOAL := help
 GO ?= go
 VERSION ?= dev
-COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+# This checkout's commit; none outside one, as in an unpacked tarball.
+COMMIT ?= $(shell test -e .git && git rev-parse --verify 'HEAD^{commit}' 2>/dev/null)
 IMAGE ?= ogvm:$(VERSION)
 
 BASE ?= $(IMAGE)
