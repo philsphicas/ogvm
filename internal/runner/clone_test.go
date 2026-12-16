@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -64,12 +65,18 @@ func writeFile(t *testing.T, path string, data []byte, mode os.FileMode) {
 // changed by change before it is saved, with the assets pins.
 func testGolden(t *testing.T, pins vmdir.Assets, change func(vm *vmdir.VM)) string {
 	t.Helper()
+	return testGoldenOf(t, "OM2248-10G", pins, change)
+}
+
+// testGoldenOf is testGolden for the model name.
+func testGoldenOf(t *testing.T, name string, pins vmdir.Assets, change func(vm *vmdir.VM)) string {
+	t.Helper()
 	dir := filepath.Join(t.TempDir(), "golden")
 	booted := map[string]string{"ORDER": "platypus_0 platypus_1",
 		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
 		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
 	built := disktest.BootDisk(t, t.TempDir(), booted)
-	m, err := model.Lookup("OM2248-10G")
+	m, err := model.Lookup(name)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +98,7 @@ func testGolden(t *testing.T, pins vmdir.Assets, change func(vm *vmdir.VM)) stri
 		t.Fatal(err)
 	}
 	vm := testVM()
-	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Schema, vm.ID, vm.Model, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", m.Name, string(m.Platform)
 	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
 	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
 	vm.Assets = pins
@@ -149,8 +156,10 @@ func TestPrepareClone(t *testing.T) {
 	if err := disk.Check(context.Background(), filepath.Join(r.dir, vmdir.DiskFile), spec, tools, filepath.Join(golden, vmdir.DiskFile)); err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(filepath.Join(r.dir, vmdir.DiskFile)); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("the clone's disk: %v, %v", info.Mode(), err)
+	if info, err := os.Stat(filepath.Join(r.dir, vmdir.DiskFile)); err != nil {
+		t.Fatal(err)
+	} else if info.Mode().Perm() != 0o600 {
+		t.Fatalf("the clone's disk has mode %v", info.Mode())
 	}
 	if data, err := os.ReadFile(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)); err != nil || string(data) != "TPM state" {
 		t.Fatalf("TPM state %q, %v", data, err)
@@ -304,6 +313,105 @@ func TestGoldenNeedsAnEmptyDirectoryOrAClone(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{config.EnvGolden: "/golden"})
 	r.dir = vm
 	if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "not a clone") {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestPrepareCloneSettings(t *testing.T) {
+	if err := tool.Require(disk.HostTools...); err != nil {
+		t.Skip(err)
+	}
+	store, pins := testStore(t)
+	bundle := filepath.Join(t.TempDir(), "firmware.raucb")
+	writeFile(t, bundle, []byte("the golden image's bundle"), 0o444)
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("the golden image's bundle")))
+	golden := testGolden(t, pins, func(vm *vmdir.VM) { vm.Firmware.BundleSHA256 = sum })
+	startup := "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\n"
+	prepare := func(env map[string]string) (*runner, *vmdir.VM, error) {
+		env[config.EnvGolden] = golden
+		r, _ := testRunner(t, env)
+		r.store = store
+		vm, err := r.prepareClone(context.Background())
+		if r.golden != nil {
+			r.golden.Close()
+		}
+		return r, vm, err
+	}
+	// The golden image's own bundle, and a startup config for its firmware,
+	// which first boot applies.
+	r, vm, err := prepare(map[string]string{config.EnvFirmware: bundle, config.EnvStartupConfig: startup})
+	if err != nil || string(r.prepared) != startup || vm.Provisioning.Complete {
+		t.Fatalf("%v, prepared %q, %+v", err, r.prepared, vm)
+	}
+	// Opted out: complete as it is, with the golden image's identity.
+	r, vm, err = prepare(map[string]string{config.EnvRootPassword: ""})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded, err := vmdir.Load(r.dir); err != nil || !reflect.DeepEqual(loaded.Provisioning, vmdir.Provisioning{OptedOut: true, Complete: true}) || loaded.Clone == nil {
+		t.Fatalf("%+v, %v", loaded, err)
+	}
+	m := &machine{vm: vm}
+	if err := r.planProvisioning(m); err != nil || m.plan.RegenerateIdentity {
+		t.Fatalf("%v, %+v", err, m.plan)
+	}
+	// What contradicts the golden image.
+	other := filepath.Join(t.TempDir(), "other.raucb")
+	writeFile(t, other, []byte("another bundle"), 0o444)
+	for name, env := range map[string]map[string]string{
+		"another bundle":         {config.EnvFirmware: other},
+		"another startup config": {config.EnvStartupConfig: "VERSION=\"22.11.0\"\nSKU=\"OM2248-10G\"\n"},
+	} {
+		if r, _, err := prepare(env); err == nil {
+			t.Errorf("%s: cloned", name)
+		} else if state, _, _ := vmdir.Inspect(r.dir); state == vmdir.Complete {
+			t.Errorf("%s: made a clone", name)
+		}
+	}
+}
+
+func TestPrepareCM8100Clone(t *testing.T) {
+	if err := tool.Require(disk.HostTools...); err != nil {
+		t.Skip(err)
+	}
+	store, pins := testStore(t)
+	kernel := []byte("ogvm kernel")
+	ksum := fmt.Sprintf("%x", sha256.Sum256(kernel))
+	writeFile(t, filepath.Join(store.Dir, "kernels", ksum+".zImage"), kernel, 0o444)
+	cm := func(kernel string) func(vm *vmdir.VM) {
+		return func(vm *vmdir.VM) {
+			vm.Firmware.Version = "26.11.0"
+			vm.Assets.BIOSSHA256 = ""
+			vm.Assets.Kernels = map[string]string{"6.18.33-og": kernel}
+		}
+	}
+	golden := testGoldenOf(t, "CM8148-10G", pins, cm(ksum))
+	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden})
+	r.store = store
+	vm, err := r.prepareClone(context.Background())
+	r.golden.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Its own serial number, and the golden image's kernel.
+	if vm.Serial() != "VM-LAB-"+vm.ID || vm.Assets.Kernels["6.18.33-og"] != ksum {
+		t.Fatalf("serial %s, kernels %v", vm.Serial(), vm.Assets.Kernels)
+	}
+	// A kernel this ogvm's store does not have.
+	golden = testGoldenOf(t, "CM8148-10G", pins, cm(strings.Repeat("1", 64)))
+	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden})
+	r.store = store
+	_, err = r.prepareClone(context.Background())
+	if r.golden != nil {
+		r.golden.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "needs an ogvm whose asset store has it") {
+		t.Fatalf("a missing kernel: %v", err)
+	}
+}
+
+func TestOpenGoldenExplainsAnEmptyDirectory(t *testing.T) {
+	if _, _, err := openGolden(t.TempDir()); err == nil || !strings.Contains(err.Error(), "holds no VM") {
 		t.Fatalf("got %v", err)
 	}
 }

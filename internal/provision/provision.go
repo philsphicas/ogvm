@@ -82,7 +82,8 @@ type Plan struct {
 	StartupConfig []byte
 	// RegenerateIdentity: a clone of a golden image replaces the identity
 	// it shares with the golden image's other clones (see
-	// regenerateIdentity), before every other step.
+	// regenerateIdentity), right after the root password step and before
+	// the other steps.
 	RegenerateIdentity bool
 }
 

@@ -23,6 +23,13 @@ import (
 // the returned lock is open, and returns it, made.
 func openGolden(dir string) (*os.File, *vmdir.VM, error) {
 	lock, err := vmdir.LockShared(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		// No lock: most likely not a golden image at all, which loadGolden
+		// explains.
+		if _, loadErr := loadGolden(dir); loadErr != nil {
+			return nil, nil, loadErr
+		}
+	}
 	if errors.Is(err, vmdir.ErrLocked) {
 		return nil, nil, fmt.Errorf("the golden image %s is in use: it is being made, or is not a golden image but a running VM", dir)
 	} else if err != nil {
