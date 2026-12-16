@@ -77,6 +77,13 @@ carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" =
 status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 # status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
 status() { status_json | jq -e "$1" >/dev/null; }
+# over: fail at once if og1's run is over.
+over() {
+	snap=$(status_json) || return 0
+	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped"' >/dev/null 2>&1; then
+		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	fi
+}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -134,6 +141,7 @@ log "deploying $LAB in $work"
 # address; net1 has carrier as the guest starts. The first status snapshot
 # with net1's carrier, and provisioning under way or done, settles it.
 snapshot() {
+	over
 	status_json >"$work/status" &&
 		jq -e "$(port net1).carrier and (.provisioning_state == \"in_progress\" or .provisioning_state == \"complete\")" "$work/status" >/dev/null
 }
@@ -175,7 +183,7 @@ wait_for 120 "og1 to see peer1 on net2 by LLDP" guest_has peer3 10.0.1.2 "lldpcl
 log "the link's peer going down and up"
 node peer1 ip link set eth2 down
 wait_for 30 "net2's carrier to go" carrier peer3 10.0.1.2 net2 0
-status "$(port net2) | .wired and (.linked | not) and (.carrier | not)" || fail "net2's peer going down was not reported"
+wait_for 30 "net2's peer going down to be reported" status "$(port net2) | .wired and (.linked | not) and (.carrier | not)"
 node peer1 ip link set eth2 up
 wait_for 30 "net2's carrier to return" carrier peer3 10.0.1.2 net2 1
 

@@ -111,6 +111,13 @@ status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
+# over: fail at once if og1's run is over.
+over() {
+	snap=$(status_json) || return 0
+	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped"' >/dev/null 2>&1; then
+		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	fi
+}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -209,10 +216,12 @@ log "waiting for the import to start"
 end=$(($(date +%s) + LIMIT))
 until vm_json_has '"startup_config"'; do
 	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the import to start"
+	over
 	sleep 0.2
 done
-killed=$(field .run_id)
 docker kill "clab-$LAB-og1" >/dev/null
+# SIGKILL leaves the run's last snapshot.
+killed=$(field .run_id)
 if vm_json_has '"startup_config_applied"'; then fail "the import was done before the kill: the interruption was missed"; fi
 log "killed as the import started"
 destroy
@@ -263,7 +272,8 @@ sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
 mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
 sed 's/^  enabled=true$/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
 deploy
-wait_for "$LIMIT" "the refusal" status '.provisioning_state == "failed"'
+refusal() { over && status '.provisioning_state == "failed"'; }
+wait_for "$LIMIT" "the refusal" refusal
 logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
 node og1 ogvm show | grep -q "^Provisioning *pending: root password set" || fail "ogvm show does not report provisioning pending"
 console_shows 'og1 login:' || fail "the console is not back at the login prompt"

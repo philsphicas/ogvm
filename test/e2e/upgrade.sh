@@ -97,6 +97,13 @@ status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
+# over [RUN]: fail at once if og1's run (not RUN) is over.
+over() {
+	snap=$(status_json) || return 0
+	if printf '%s' "$snap" | jq -e --arg old "${1:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped")' >/dev/null 2>&1; then
+		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	fi
+}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -110,9 +117,15 @@ provisioned() {
 }
 # boot_mark: og1's run and its boots so far, from its status snapshot.
 boot_mark() { status_json | jq -ce '(.run_id // "") != "" and .state == "running"' >/dev/null && status_json | jq -c '{run_id, boots: (.boots // 0)}'; }
-# booted_since MARK: og1 has booted since MARK, in that run or a later one.
-booted_since() {
-	status_json | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and (.run_id != $m.run_id or (.boots // 0) > $m.boots)' >/dev/null
+# rebooted_since MARK: MARK's run, og1's, has booted again since MARK.
+rebooted_since() {
+	over
+	status_json | jq -e --argjson m "$1" '.state == "running" and .run_id == $m.run_id and (.boots // 0) > $m.boots' >/dev/null
+}
+# restarted_since MARK: a run of og1 after MARK's has booted.
+restarted_since() {
+	over "$(printf '%s' "$1" | jq -r .run_id)"
+	status_json | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and .run_id != $m.run_id' >/dev/null
 }
 logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
@@ -142,7 +155,7 @@ up() { wait_for 600 "og1 to answer SSH" guest true; }
 reboot_guest() {
 	mark=$(boot_mark)
 	guest 'reboot' >/dev/null 2>&1 || true
-	wait_for 300 "og1 to boot again" booted_since "$mark"
+	wait_for 300 "og1 to boot again" rebooted_since "$mark"
 	up
 }
 # restart stop|kill: stop (or kill) og1's container, start it again with the
@@ -164,7 +177,7 @@ restart() {
 	docker start "$og1" >/dev/null
 	sudo containerlab tools veth create -a "$og1:net3" -b "clab-$LAB-web:eth1" >/dev/null 2>&1
 	node web sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'
-	wait_for 300 "og1 to boot again" booted_since "$mark"
+	wait_for 300 "og1 to boot again" restarted_since "$mark"
 	# What ogvm said about the boots since the stop.
 	docker logs "$og1" 2>&1 | tail -n +"$((lines + 1))" | grep -E '^ogvm: (booting|undid|the guest rebooted|the previous run)' >&2 || true
 	up
@@ -277,7 +290,7 @@ stop_in_first_boot() {
 	wait_for 600 "the install" installed
 	mark=$(boot_mark)
 	guest 'reboot' >/dev/null 2>&1 || true
-	wait_for 300 "og1 to boot the new slot" booted_since "$mark"
+	wait_for 300 "og1 to boot the new slot" rebooted_since "$mark"
 	status '.slot == "platypus_1"' || fail "og1 did not boot the new slot"
 	sleep "$1"
 	restart stop

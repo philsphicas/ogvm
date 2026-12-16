@@ -977,6 +977,15 @@ const (
 
 // boot runs one QEMU launch of the guest.
 func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
+	// The supervisor's connection may have ended since the last boot.
+	if m.links != nil && !m.linksLost {
+		select {
+		case <-m.links.Done():
+			r.updateLinks(m)
+			r.lostLinks(m)
+		default:
+		}
+	}
 	// A stop cuts the boot's preparation short, but not its write to the
 	// disk; a recorded attempt is undone at the next start.
 	sel, err := disk.Prepare(ctx, m.disk, m.rundir, m.cert, m.spec.Console, m.tools)
@@ -1288,11 +1297,27 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if m.links != nil && !m.linksLost {
 		linksChanged, linksDone = m.links.Changed(), m.links.Done()
 	}
+	// follow applies the links' latest states, and their carrier. Its
+	// error, but for a stop, is QMP's refusal: QMP closing or stuck is
+	// closed, its end handled below either way.
+	follow := func() error {
+		if !r.updateLinks(m) {
+			return nil
+		}
+		err := r.setCarrier(m, call)
+		var refused *qemu.Error
+		if err != nil && ctx.Err() == nil && !errors.As(err, &refused) {
+			q.Close()
+			return nil
+		}
+		return err
+	}
 	tpmDone := tpm.Done()
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
 	// down, does not report a shutdown in time.
 	var tpmGone <-chan time.Time
 	for {
+		var linkErr error
 		select {
 		case <-ctx.Done():
 			return stop()
@@ -1302,30 +1327,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 		case <-linksDone:
 			// The links are no longer followed, for the rest of the run: as
-			// when the supervisor is gone. Their last change, if not yet
-			// taken, still is (linksChanged).
-			linksDone = nil
+			// when the supervisor is gone. Their last states are taken
+			// first.
+			linksChanged, linksDone = nil, nil
 			if ctx.Err() == nil {
+				linkErr = follow()
 				r.lostLinks(m)
 			}
 		case <-linksChanged:
-			if r.updateLinks(m) {
-				if err := r.setCarrier(m, call); err != nil {
-					if ctx.Err() != nil {
-						return stop()
-					}
-					var refused *qemu.Error
-					if !errors.As(err, &refused) {
-						// QMP is closing or stuck: closed, its end is
-						// handled below either way.
-						q.Close()
-						continue
-					}
-					// QEMU is stopped by the cleanup: the attempt is undone.
-					stopped = true
-					return 0, "", err
-				}
-			}
+			linkErr = follow()
 		case res := <-provisioned:
 			provisioned = nil
 			r.finishProvisioning(res, m)
@@ -1399,6 +1409,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// Not the guest's doing: the attempt is undone.
 			stopped = true
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
+		}
+		if linkErr != nil {
+			if ctx.Err() != nil {
+				return stop()
+			}
+			// QEMU is stopped by the cleanup: the attempt is undone.
+			stopped = true
+			return 0, "", linkErr
 		}
 	}
 }
@@ -1589,6 +1607,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 			return err
 		}
 		*m.vm = next
+		partial := next.Provisioning.StartupConfigPartial
+		r.publish(func(s *vmdir.Status) { s.StartupConfigPartial = partial })
 		return nil
 	}
 	progress := progressOf(p)
@@ -1680,7 +1700,7 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		publish("interrupted; it resumes at the next boot", vmdir.ProvisioningPending)
 	case errors.As(res.err, &open):
 		r.logf("warning: first-boot provisioning failed: %v; the console stays closed to clients until the guest reboots; provisioning resumes then", res.err)
-		publish("failed: "+res.err.Error()+"; it resumes when the guest reboots", vmdir.ProvisioningFailed)
+		publish("failed; it resumes when the guest reboots: "+res.err.Error(), vmdir.ProvisioningFailed)
 		// Released by the boot's cleanup, once the guest is gone.
 		m.held = res.session
 		return
@@ -1688,10 +1708,10 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
 			res.err, config.EnvStartupConfig)
-		publish("failed: "+res.err.Error()+"; fix "+config.EnvStartupConfig+", then start ogvm again", vmdir.ProvisioningFailed)
+		publish("failed; fix "+config.EnvStartupConfig+", then start ogvm again: "+res.err.Error(), vmdir.ProvisioningFailed)
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
-		publish("failed: "+res.err.Error()+"; it resumes at the next boot", vmdir.ProvisioningFailed)
+		publish("failed; it resumes at the next boot: "+res.err.Error(), vmdir.ProvisioningFailed)
 	}
 	res.session.Release()
 }

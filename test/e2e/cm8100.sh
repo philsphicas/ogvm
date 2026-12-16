@@ -91,6 +91,13 @@ status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
+# over: fail at once if og1's run is over.
+over() {
+	snap=$(status_json) || return 0
+	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped"' >/dev/null 2>&1; then
+		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	fi
+}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -187,10 +194,14 @@ log "waiting for the password change"
 end=$(($(date +%s) + 2400))
 until vm_json_has '"pending_root_password"'; do
 	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the password change"
+	if vm_json_has '"root_password"'; then fail "the password change was done before it could be interrupted"; fi
+	over
 	sleep 0.2
 done
-killed=$(field .run_id)
 docker kill "clab-$LAB-og1" >/dev/null
+vm_json_has '"pending_root_password"' || fail "the password change was done before the kill: the interruption was missed"
+# SIGKILL leaves the run's last snapshot.
+killed=$(field .run_id)
 recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')
 log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
 destroy
