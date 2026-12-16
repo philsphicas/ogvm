@@ -51,7 +51,7 @@ func (r *runner) finishGolden(ctx context.Context, m *machine, slot string) erro
 		sums = append(sums, sum)
 	}
 	if err := fsutil.SyncDir(filepath.Join(r.dir, vmdir.TPMDir)); err != nil {
-		return err
+		return fmt.Errorf("making the golden image: %w", err)
 	}
 	// Hashing ignores a stop, which must not make the golden image.
 	if ctx.Err() != nil {
