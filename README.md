@@ -431,7 +431,8 @@ first-boot provisioning resumes where it stopped.
 
 `status.json`, in the VM directory, is the runner's status snapshot. Tests and pipelines
 can wait on it rather than on ogvm's log messages, which are for people and may change.
-`ogvm show --json` prints it, as in `docker exec og1 ogvm show --json | jq -e '.provisioning_state == "complete"'`.
+`ogvm show --json` prints it, as in `docker exec og1 ogvm show --json | jq -e '.state == "running" and .provisioning_state == "complete"'`;
+a waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
 The runner replaces it atomically whenever something in it changes. Within its
 `status_version` (1), fields are only ever added, never changed or removed. Fields that
 don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.

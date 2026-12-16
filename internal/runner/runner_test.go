@@ -1141,7 +1141,8 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 func TestLinksEndedTakesTheLastStates(t *testing.T) {
 	r, log := testRunner(t, map[string]string{})
 	r.publishing = true
-	// As last seen: present. The watcher, in this namespace, finds no net1.
+	// As last seen: present and wired. The watcher, in this namespace, has
+	// no supervisor to wire it.
 	m := &machine{ports: []port{{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true,
 		state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}}}}
 	m.links = netwire.Watch([]string{"net1"}, "unwired", func(string, ...any) {})
@@ -1161,8 +1162,11 @@ func TestLinksEndedTakesTheLastStates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || s.Ports[0].Present || s.Ports[0].Linked {
-		t.Fatalf("%+v", s)
+	// The watcher's final state was applied.
+	final := m.links.States()
+	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || len(final) != 1 ||
+		s.Ports[0].Present != final[0].Present || s.Ports[0].Wired || s.Ports[0].Linked {
+		t.Fatalf("%+v, final %+v", s, final)
 	}
 	if n := strings.Count(log.String(), "no longer followed"); n != 1 {
 		t.Fatalf("warned %d times: %q", n, log.String())
