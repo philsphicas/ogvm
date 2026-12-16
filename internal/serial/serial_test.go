@@ -634,3 +634,91 @@ func unreachable(p *Ports) []int {
 	_, unreachable := p.Connected()
 	return unreachable
 }
+
+func TestRetriesBackOffUpToTheirCap(t *testing.T) {
+	fastRetries(t)
+	retryFirst, retryMax = time.Hour, 4*time.Hour
+	port := &port{n: 1, ports: &Ports{}, qemu: "/nonexistent"}
+	client := &end{}
+	var backoffs []time.Duration
+	for range 4 {
+		port.mu.Lock()
+		port.retryLater(client)
+		backoffs = append(backoffs, port.backoff)
+		port.retry.Stop()
+		port.retry = nil
+		port.mu.Unlock()
+	}
+	if want := []time.Duration{2 * time.Hour, 4 * time.Hour, 4 * time.Hour, 4 * time.Hour}; !slices.Equal(backoffs, want) {
+		t.Fatalf("backoffs %v, want %v", backoffs, want)
+	}
+	// A new QEMU or client starts again.
+	port.mu.Lock()
+	port.stopRetry()
+	port.mu.Unlock()
+	if port.backoff != 0 {
+		t.Fatal("the backoff stayed")
+	}
+}
+
+func TestABackoffStaysAcrossAShortLivedConnection(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	dial(t, dir, 1)
+	q.carrier(t).Close()
+	q.carrier(t)
+	port := p.ports[0]
+	port.mu.Lock()
+	defer port.mu.Unlock()
+	if port.backoff == 0 {
+		t.Fatal("a reconnection reset the backoff")
+	}
+}
+
+func TestARetryForARetiredQEMUNeverReachesTheNext(t *testing.T) {
+	fastRetries(t)
+	// The next QEMU's retry stays pending throughout.
+	retryFirst, retryMax = time.Hour, time.Hour
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	dial(t, dir, 1)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	port := p.ports[0]
+	port.mu.Lock()
+	client, retired := port.client, port.gen
+	port.mu.Unlock()
+	// The next QEMU, at the same path, which is not yet listening either.
+	p.Detach()
+	p.Attach(rundir)
+	port.mu.Lock()
+	next := port.retry
+	port.mu.Unlock()
+	if next == nil {
+		t.Fatal("no retry for the next QEMU")
+	}
+	q := &fakeQEMU{rundir: rundir, conns: make(chan net.Conn, 8)}
+	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+			q.conns <- conn
+		}
+	}()
+	// The retired QEMU's retry runs late.
+	port.reconnect(client, retired)
+	q.noCarrier(t)
+	port.mu.Lock()
+	defer port.mu.Unlock()
+	if port.retry != next || port.guest != nil {
+		t.Fatal("the retired QEMU's retry disturbed the next QEMU's")
+	}
+}
