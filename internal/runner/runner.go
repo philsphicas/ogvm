@@ -61,8 +61,11 @@ type runner struct {
 	version     string
 	log         io.Writer
 	settings    config.Settings
-	store       assets.Store
-	node        string
+	// golden is a clone's hold on its golden image (vmdir.LockShared),
+	// which the clone's children inherit.
+	golden *os.File
+	store  assets.Store
+	node   string
 	// links is the connection to the privileged supervisor, in a
 	// container, until the ports are wired.
 	links *net.UnixConn
@@ -219,6 +222,11 @@ func Run(ctx context.Context, o Options) (err error) {
 		return err
 	}
 	defer lock.Close()
+	defer func() {
+		if r.golden != nil {
+			r.golden.Close()
+		}
+	}()
 	pid := os.Getpid()
 	start, err := vmdir.ProcessStart(pid)
 	if err != nil {
@@ -305,6 +313,10 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		if r.settings.GoldenMake {
 			return nil, goldenMakeOnAVM(r.dir)
 		}
+		if r.settings.Golden != "" && vm.Clone == nil {
+			return nil, fmt.Errorf("%s clones a golden image into an empty directory, but %s holds a VM that is not a clone; unset %s or use another directory",
+				config.EnvGolden, r.dir, config.EnvGolden)
+		}
 	}
 	// The directory is ogvm's: clean up after interruptions, and publish.
 	if err := vmdir.CheckTmp(r.dir); err != nil {
@@ -326,6 +338,9 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		}
 		fallthrough
 	case vmdir.Empty:
+		if r.settings.Golden != "" {
+			return r.prepareClone(ctx)
+		}
 		return r.prepare(ctx)
 	}
 	if err := vmdir.FinishedStaging(r.dir); err != nil {
@@ -333,6 +348,11 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	}
 	if err := r.checkIdentity(vm); err != nil {
 		return nil, err
+	}
+	if vm.Clone != nil {
+		if err := r.checkClone(vm); err != nil {
+			return nil, err
+		}
 	}
 	return vm, nil
 }
@@ -556,6 +576,9 @@ type machine struct {
 	// making: this run makes a golden image, which it powers off at its
 	// first login prompt.
 	making bool
+	// backing is a clone's golden image's disk, which its disk is an
+	// overlay on.
+	backing string
 	// hold is the port whose carrier waits for first-boot provisioning,
 	// if any: see carrierHold.
 	hold string
@@ -583,7 +606,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
-	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
+	if m.cpus, m.mem, err = r.resources(m.spec, vm); err != nil {
 		return err
 	}
 	// The settings are checked before wiring, which changes the
@@ -633,6 +656,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	m.rundir = filepath.Join(r.dir, vmdir.TmpDir)
 	m.disk = filepath.Join(r.dir, vmdir.DiskFile)
+	if vm.Clone != nil {
+		m.backing = filepath.Join(vm.Clone.Golden, vmdir.DiskFile)
+	}
 	if err := os.MkdirAll(m.rundir, 0o700); err != nil {
 		return err
 	}
@@ -651,7 +677,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 	}
-	if err := disk.Check(ctx, m.disk, m.spec, m.tools); err != nil {
+	if err := disk.Check(ctx, m.disk, m.spec, m.tools, m.backing); err != nil {
 		return err
 	}
 	// Clean up after a runner that died: its disk work directories, the
@@ -763,7 +789,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		if !good && m.output != nil && !m.output.spoke() {
 			if unsealFailure(m.wrote) {
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried)
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried, unsealCause(m.vm))
 			}
 			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
@@ -821,6 +847,7 @@ func (r *runner) planProvisioning(m *machine) error {
 	if err != nil {
 		return err
 	}
+	plan.RegenerateIdentity = m.vm.Clone != nil
 	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
 		// Saved in this ogvm's schema, so that an ogvm without startup
 		// configs does not take over its first boot.
@@ -892,27 +919,17 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 	return plan, nil
 }
 
-// resources returns the effective CPUs and memory: those recorded, which
-// the settings may only repeat, else (as the VM is prepared) the settings'
-// or the model's.
-func (r *runner) resources(spec model.Spec, recorded *vmdir.Resources) (int, int, error) {
-	if recorded != nil {
-		for _, c := range []struct {
-			name      string
-			set, have int
-			unit      string
-		}{
-			{config.EnvCPUs, r.settings.CPUs, recorded.CPUs, " CPUs"},
-			{config.EnvMemory, r.settings.MemoryMiB, recorded.MemoryMiB, " MiB"},
-		} {
-			if c.set != 0 && c.set != c.have {
-				return 0, 0, fmt.Errorf("%s=%d, but this VM has %d%s, set when it was created: its disk keys are sealed to its virtual hardware, so it cannot change. Unset %s",
-					c.name, c.set, c.have, c.unit, c.name)
-			}
-		}
-		return recorded.CPUs, recorded.MemoryMiB, nil
+// resources returns the CPUs and memory of a run: the settings', each
+// unset one defaulting to what base, the VM, records, or as the VM is
+// prepared (base nil), to the model's.
+func (r *runner) resources(spec model.Spec, base *vmdir.VM) (int, int, error) {
+	if base != nil && base.LegacyBIOS() { // Legacy BIOS
+		return r.legacyResources(base.Resources)
 	}
 	cpus, mem := spec.DefaultCPUs, spec.DefaultMemory
+	if base != nil {
+		cpus, mem = base.Resources.CPUs, base.Resources.MemoryMiB
+	}
 	if n := r.settings.CPUs; n != 0 {
 		if n < spec.MinCPUs || n > spec.MaxCPUs {
 			return 0, 0, fmt.Errorf("%s=%d is out of range: use %d-%d", config.EnvCPUs, n, spec.MinCPUs, spec.MaxCPUs)
@@ -1080,7 +1097,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		cmd := exec.Command(name, args...)
 		cmd.Stdout, cmd.Stderr = processes.w, processes.w
 		cmd.Env = append(os.Environ(), "TMPDIR="+m.rundir)
-		c, err := qemu.Start(cmd, graceful, m.lock)
+		inherit := []*os.File{m.lock}
+		if r.golden != nil {
+			inherit = append(inherit, r.golden)
+		}
+		c, err := qemu.Start(cmd, graceful, inherit...)
 		if err == nil {
 			children = append(children, c)
 		}
@@ -1608,8 +1629,8 @@ func (r *runner) booted(m *machine) error {
 
 // quietRestartError explains a stop after a quiet restart, in which the
 // guest, as wrote says, did not write to its disk. retried: the slot kept
-// its trial, as the VM had never booted.
-func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error {
+// its trial, as the VM had never booted. changed is unsealCause's.
+func quietRestartError(slot, logs string, wrote diskWrites, retried bool, changed string) error {
 	stopped := "Stopped so as not to use up the other slot's trial too"
 	next := "the next start boots the other slot if it is still good"
 	if retried {
@@ -1621,10 +1642,23 @@ func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error 
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
 	}
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
-		"Likely causes: the firmware could not unseal its disk keys from the TPM, because the VM's virtual hardware (such as its CPUs or memory) "+
-		"or its TPM state is not what it was when it sealed them; or the firmware restarted itself early in its boot. "+
+		"Likely causes: the firmware could not unseal its disk keys from the TPM, because %s not what it was when it sealed them; "+
+		"or the firmware restarted itself early in its boot. "+
 		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
-		slot, what, logs, stopped, next)
+		slot, what, logs, changed, stopped, next)
+}
+
+// unsealCause says what, changed, would keep the firmware of vm from
+// unsealing its disk keys: what they are sealed against.
+func unsealCause(vm *vmdir.VM) string {
+	switch {
+	case vm.LegacyBIOS(): // Legacy BIOS
+		return "the VM's virtual hardware (such as its CPUs or memory) or its TPM state is"
+	case vm.Platform == string(model.OM2200):
+		// The normalized BIOS still measures the SKU and its own version.
+		return "the VM's TPM state, or its model or BIOS, is"
+	}
+	return "the VM's TPM state is"
 }
 
 // stampDisk returns the disk image's stamp.
@@ -1678,7 +1712,7 @@ func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
 		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
 		StartupConfigPartial: p.StartupConfigPartial, ImportCrashed: p.ImportCrashed, RestoreCrashed: p.RestoreCrashed,
-		CrashedStartupConfig: p.CrashedStartupConfig, StartupConfigCrash: p.StartupConfigCrash}
+		CrashedStartupConfig: p.CrashedStartupConfig, StartupConfigCrash: p.StartupConfigCrash, IdentityRegenerated: p.IdentityRegenerated}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1699,6 +1733,7 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.StartupConfigPartial = progress.StartupConfigPartial
 	p.ImportCrashed, p.RestoreCrashed = progress.ImportCrashed, progress.RestoreCrashed
 	p.CrashedStartupConfig, p.StartupConfigCrash = progress.CrashedStartupConfig, progress.StartupConfigCrash
+	p.IdentityRegenerated = progress.IdentityRegenerated
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
 		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
@@ -1728,6 +1763,9 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		given := ""
 		if text := addressesText(p.Addresses); text != "" {
 			given = ", " + text
+		}
+		if p.IdentityRegenerated {
+			given = ", SSH keys, HTTPS certificate and machine ID made anew" + given
 		}
 		given += ", hostname " + p.Hostname
 		if text := startupConfigText(p); text != "" {

@@ -72,6 +72,8 @@ type Progress struct {
 	// import crashed on twice, which is not imported again, and
 	// StartupConfigCrash the exception it crashed with.
 	CrashedStartupConfig, StartupConfigCrash string
+	// IdentityRegenerated: the identity step is done.
+	IdentityRegenerated bool
 	// Complete: every step is done and the console was logged out.
 	Complete bool
 }
@@ -88,6 +90,11 @@ type Plan struct {
 	// StartupConfig is a script in the format of ogcli export, which ogcli
 	// import applies after every other step; empty for none.
 	StartupConfig []byte
+	// RegenerateIdentity: a clone of a golden image replaces the identity
+	// it shares with the golden image's other clones (see
+	// regenerateIdentity), right after the root password step and before
+	// the other steps.
+	RegenerateIdentity bool
 }
 
 // MaxStartupConfig bounds a startup config, which is copied to the guest
@@ -550,6 +557,11 @@ func (s *session) passwd(password string) error {
 
 // configure applies the steps that need a root shell.
 func (s *session) configure(plan Plan) error {
+	if plan.RegenerateIdentity && !s.progress.IdentityRegenerated {
+		if err := s.regenerateIdentity(); err != nil {
+			return err
+		}
+	}
 	if !s.progress.AddressesDone {
 		if err := s.addresses(plan); err != nil {
 			return err
@@ -562,6 +574,32 @@ func (s *session) configure(plan Plan) error {
 	}
 	return s.startupConfig(plan.StartupConfig)
 }
+
+// regenerateIdentity has the firmware make a new SSH certificate authority
+// and SSH host keys signed by it, a new self-signed HTTPS certificate and a
+// new machine ID, the way its first boot made those of the golden image,
+// and has the web server use the new certificate (sshd reads its host keys
+// for each connection). Running it again, after an interruption, makes
+// them anew.
+func (s *session) regenerateIdentity() error {
+	s.logf("first boot: making the clone's own SSH keys, HTTPS certificate and machine ID")
+	if _, err := s.commandWithin(s.t.Import, regenerateIdentityCommand); err != nil {
+		return fmt.Errorf("making the clone's own SSH keys, HTTPS certificate and machine ID: %w", err)
+	}
+	s.progress.IdentityRegenerated = true
+	return s.save()
+}
+
+// regenerateIdentityCommand is the command regenerateIdentity runs: the
+// firmware's own first-boot scripts, after removing what they would keep.
+const regenerateIdentityCommand = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /etc/ssh/ssh_host_*" +
+	" && /etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files" +
+	" && /usr/libexec/openssh/sshd_check_keys" +
+	" && rm -f /etc/config/cert/default.*" +
+	" && /etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs" +
+	" && systemctl reload-or-restart nginx" +
+	" && rm -f /etc/machine-id && systemd-machine-id-setup" +
+	" && sync"
 
 // hostname sets the hostname, and reads it back.
 func (s *session) hostname(hostname string) error {
