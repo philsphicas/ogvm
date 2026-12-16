@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -145,6 +146,15 @@ func WriteJSON(path string, value any, mode os.FileMode) error {
 		return err
 	}
 	return WriteAtomic(path, append(data, '\n'), mode)
+}
+
+// SyncFile makes the regular file at path durable.
+func SyncFile(path string) error {
+	f, err := OpenRegular(path, math.MaxInt64)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 // SyncDir makes the directory's entries durable.

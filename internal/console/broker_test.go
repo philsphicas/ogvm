@@ -182,6 +182,28 @@ func TestSessionHoldsInput(t *testing.T) {
 	readUntil(t, qemu, "after\r")
 }
 
+func TestSessionNotices(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "console.sock")
+	b := New()
+	b.HeldNotice, b.ReleasedNotice = "[held]", "[released]"
+	if err := b.Listen(path, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(b.Close)
+	guest(t, b, io.Discard)
+	client := dial(t, path)
+	waitClient(t, b)
+	s, err := b.Acquire()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := readUntil(t, client, "[held]"); strings.Contains(got, "provisioning") {
+		t.Fatalf("got %q", got)
+	}
+	s.Release()
+	readUntil(t, client, "[released]")
+}
+
 func TestSessionEndsWithTheGuest(t *testing.T) {
 	b, _ := listen(t)
 	qemu, done := guest(t, b, io.Discard)

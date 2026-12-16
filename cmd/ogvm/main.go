@@ -27,8 +27,11 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
-// version is set at build time.
-var version = "dev"
+// version and commit, the commit built, are set at build time.
+var (
+	version = "dev"
+	commit  = ""
+)
 
 const usage = `ogvm runs an Opengear console server as a VM from its unmodified, signed
 firmware. A VM is a directory.
@@ -104,6 +107,9 @@ func run(args []string) int {
 		return 0
 	case "version", "--version":
 		fmt.Println("ogvm", version)
+		if commit != "" {
+			fmt.Println("commit", commit)
+		}
 		return 0
 	case "run", "console", "show":
 	default:

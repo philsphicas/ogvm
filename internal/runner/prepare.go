@@ -155,6 +155,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 			r.logf("note: %s", ignoredWithOptOut)
 		}
 	}
+	if s.GoldenMake {
+		vm.Golden = &vmdir.Golden{State: vmdir.GoldenMaking}
+	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())
 	}
