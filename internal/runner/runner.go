@@ -1679,7 +1679,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
 		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
-		StartupConfigPartial: p.StartupConfigPartial, IdentityRegenerated: p.IdentityRegenerated}
+		StartupConfigPartial: p.StartupConfigPartial, ImportCrashed: p.ImportCrashed, RestoreCrashed: p.RestoreCrashed,
+		CrashedStartupConfig: p.CrashedStartupConfig, StartupConfigCrash: p.StartupConfigCrash, IdentityRegenerated: p.IdentityRegenerated}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1698,6 +1699,8 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.StartupConfig = progress.StartupConfig
 	p.StartupConfigApplied = progress.StartupConfigApplied
 	p.StartupConfigPartial = progress.StartupConfigPartial
+	p.ImportCrashed, p.RestoreCrashed = progress.ImportCrashed, progress.RestoreCrashed
+	p.CrashedStartupConfig, p.StartupConfigCrash = progress.CrashedStartupConfig, progress.StartupConfigCrash
 	p.IdentityRegenerated = progress.IdentityRegenerated
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
@@ -1737,7 +1740,11 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 			given += ", " + text
 		}
 		r.logf("first boot: provisioning complete: root password set%s; console logged out", given)
-		if p.StartupConfigPartial {
+		switch {
+		case p.StartupConfigPartial && p.StartupConfig == p.CrashedStartupConfig:
+			r.logf("warning: first boot: the guest may hold part of the startup config sha256 %s: the firmware's ogcli import crashed on it twice (%s), "+
+				"and what it applied could not be undone: recreate the VM with a fixed one", p.StartupConfig, p.StartupConfigCrash)
+		case p.StartupConfigPartial:
 			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
 		}
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
@@ -1751,9 +1758,13 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		m.held = res.session
 		return
 	case errors.As(res.err, &refused):
-		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
+		undone := "the firmware rolled it back"
+		if refused.Crashed {
+			undone = "ogvm undoes what it applied, at the next boot if it has not yet, and does not import that startup config again"
+		}
+		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
-			res.err, config.EnvStartupConfig)
+			res.err, undone, config.EnvStartupConfig)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
