@@ -1073,6 +1073,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var (
 		children     []*qemu.Child
 		serialLog    *logFile
+		processes    *processLog
 		guestConsole net.Conn
 		attached     <-chan struct{}
 		provisioned  <-chan provisioning
@@ -1081,6 +1082,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		if processes != nil {
+			processes.Close(2 * time.Second)
+		}
 		if m.serialPorts != nil {
 			m.serialPorts.Detach()
 		}
@@ -1168,12 +1172,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if m.spec.KernelOptions != "" {
 		machine.Append += " " + m.spec.KernelOptions
 	}
-	processLog, err := os.OpenFile(filepath.Join(logs, stamp+"-qemu.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
+	if processes, err = startProcessLog(filepath.Join(logs, stamp+"-qemu.log"), maxProcessLog,
+		func(err error) { r.logf("warning: %v; this boot's QEMU log is incomplete", err) }); err != nil {
 		return 0, "", err
 	}
-	defer processLog.Close()
-	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
+	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log"), maxSerialLog, ""); err != nil {
 		return 0, "", err
 	}
 	m.output, m.wrote = &bootOutput{}, diskUnknown
@@ -1182,7 +1185,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
-		cmd.Stdout, cmd.Stderr = processLog, processLog
+		cmd.Stdout, cmd.Stderr = processes.w, processes.w
 		cmd.Env = append(os.Environ(), "TMPDIR="+m.rundir)
 		c, err := qemu.Start(cmd, graceful, m.lock)
 		if err == nil {
@@ -1217,7 +1220,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if ctx.Err() != nil {
 			return stop()
 		}
-		return 0, "", fmt.Errorf("QEMU: %w (see %s)", err, processLog.Name())
+		return 0, "", fmt.Errorf("QEMU: %w (see %s)", err, processes.path)
 	}
 	q, err := openQMP(ctx, filepath.Join(m.rundir, qemu.QMPSocket), name)
 	if err != nil {
@@ -1459,7 +1462,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			// Not the guest's doing: the attempt is undone.
 			stopped = true
-			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processLog.Name())
+			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processes.path)
 		}
 	}
 }
@@ -1849,11 +1852,11 @@ func removeRuntimeTemps(rundir string) error {
 
 // bootLog matches the name of a boot's log; its first group is the boot's
 // time stamp.
-var bootLog = regexp.MustCompile(`^([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)-(?:qemu\.log|serial\.log(?:\.1)?)$`)
+var bootLog = regexp.MustCompile(`^([0-9]{8}T[0-9]{6}\.[0-9]{6}Z)-(?:qemu|serial)\.log(?:\.1)?$`)
 
 // pruneLogs keeps the logs of the newest keep boots. A boot's logs are
-// named after its start time: STAMP-qemu.log, STAMP-serial.log and
-// STAMP-serial.log.1.
+// named after its start time: STAMP-qemu.log and STAMP-serial.log, each
+// with a NAME.1 once it has been rotated.
 func pruneLogs(dir string, keep int) {
 	// Only ogvm's own logs are counted and removed.
 	entries, err := os.ReadDir(dir)

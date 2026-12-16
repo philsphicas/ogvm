@@ -255,9 +255,11 @@ func TestPruneLogsKeepsWholeBoots(t *testing.T) {
 			}
 		}
 	}
-	// The oldest boot's serial log was rotated.
-	if err := os.WriteFile(filepath.Join(dir, stamps[0]+"-serial.log.1"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	// The oldest boot's logs were rotated.
+	for _, suffix := range []string{"-serial.log.1", "-qemu.log.1"} {
+		if err := os.WriteFile(filepath.Join(dir, stamps[0]+suffix), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Someone else's files are neither boots nor removed.
 	for _, name := range []string{"zzz-notes.txt", "20250101T000000.000000Z-other.log", "20250101T000000Z-qemu.log"} {

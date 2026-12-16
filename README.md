@@ -401,7 +401,7 @@ provisioning.
 |---|---|
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
-| `logs/` | Each boot's serial console log and QEMU log. |
+| `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. |
