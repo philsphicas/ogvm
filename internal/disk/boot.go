@@ -239,8 +239,9 @@ func dumpFile(ctx context.Context, work, source, name string, limit int64) error
 	return nil
 }
 
-// view is a copy of the disk's boot partition, work/boot.ext4, and for one
-// from openView, its GRUB environment as read (raw) and parsed (env).
+// view is a copy of the disk's boot partition, work/boot.ext4, and once
+// read with environment, its GRUB environment as read (raw) and parsed
+// (env).
 type view struct {
 	work string
 	raw  []byte
@@ -254,25 +255,32 @@ type view struct {
 // viewBlock is the unit in which a view is compared and written back.
 const viewBlock = 4096
 
-// openView makes a view of the disk's boot partition, with its GRUB
-// environment, in a new directory in dir, which close removes.
+// openView makes a view of the disk's boot partition in a new directory in
+// dir, which close removes.
 func openView(ctx context.Context, diskPath, dir string, tools Tools) (*view, error) {
 	work, err := os.MkdirTemp(dir, "boot-")
 	if err != nil {
 		return nil, err
 	}
 	v, err := bootView(ctx, diskPath, work, tools)
-	if err == nil {
-		v.raw, err = debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
-	}
-	if err == nil {
-		v.env, err = parseEnvironment(v.raw)
-	}
 	if err != nil {
 		_ = os.RemoveAll(work)
 		return nil, err
 	}
 	return v, nil
+}
+
+// environment reads the view's GRUB environment.
+func (v *view) environment(ctx context.Context) error {
+	raw, err := debugfs(ctx, v.work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return err
+	}
+	if v.env, err = parseEnvironment(raw); err != nil {
+		return err
+	}
+	v.raw = raw
+	return nil
 }
 
 // close removes the view's work directory.
@@ -619,6 +627,9 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 		return nil, err
 	}
 	defer v.close()
+	if err := v.environment(ctx); err != nil {
+		return nil, err
+	}
 	work, current, env := v.work, v.raw, v.env
 	slot, err := selectSlot(env)
 	if err != nil {
@@ -821,6 +832,9 @@ func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools T
 		return 0, err
 	}
 	defer v.close()
+	if err := v.environment(ctx); err != nil {
+		return 0, err
+	}
 	env := v.env
 	try, booted := s.Slot+"_TRY", s.Slot+"_BOOTED"
 	if env[try] != "1" || env[booted] != "0" {
@@ -862,6 +876,9 @@ func MarkedGood(ctx context.Context, diskPath, rundir, slot string, tools Tools)
 		return false, err
 	}
 	defer v.close()
+	if err := v.environment(ctx); err != nil {
+		return false, err
+	}
 	return v.env[slot+"_BOOTED"] == "1" && v.env[slot+"_TRY"] == "0", nil
 }
 
@@ -913,6 +930,9 @@ func BootedSlot(ctx context.Context, diskPath, work string, tools Tools) (string
 		return "", err
 	}
 	defer v.close()
+	if err := v.environment(ctx); err != nil {
+		return "", err
+	}
 	env := v.env
 	slot, err := selectSlot(env)
 	if err != nil {
