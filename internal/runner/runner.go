@@ -384,18 +384,19 @@ func tpmState(path string) error {
 	return err
 }
 
-// guestSpoke reports whether a serial log in logs has any output; logs
-// that cannot be read may.
+// guestSpoke reports whether a serial log in logs (which preparation
+// makes) may have output: any that is not an empty regular file, and
+// logs that are missing or cannot be read.
 func guestSpoke(logs string) bool {
 	entries, err := os.ReadDir(logs)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err != nil {
 		return true
 	}
 	for _, e := range entries {
 		if !bootLog.MatchString(e.Name()) || !strings.Contains(e.Name(), "-serial.log") {
 			continue
 		}
-		if info, err := e.Info(); err != nil || info.Mode().IsRegular() && info.Size() > 0 {
+		if info, err := e.Info(); err != nil || !info.Mode().IsRegular() || info.Size() > 0 {
 			return true
 		}
 	}

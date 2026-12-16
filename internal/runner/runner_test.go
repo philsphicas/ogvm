@@ -1005,6 +1005,10 @@ func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
 	if err := os.WriteFile(filepath.Join(r.dir, vmdir.DiskFile), []byte("disk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// As preparation makes it.
+	if err := os.Mkdir(filepath.Join(r.dir, vmdir.LogsDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
@@ -1034,9 +1038,15 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		}, nil, false},
 		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
 			map[string]string{vmdir.TPMDir + "/": ""}, false},
-		{"opted out, unreadable logs/", func(vm *vmdir.VM) {
+		{"opted out, an empty logs/", func(vm *vmdir.VM) {
 			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
-		}, map[string]string{vmdir.LogsDir: "not a directory"}, false},
+		}, map[string]string{vmdir.LogsDir + "/": ""}, true},
+		{"opted out, no logs/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{"-" + vmdir.LogsDir: ""}, false},
+		{"opted out, a serial log that is not a file", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.LogsDir + "/20261215T231606.441115Z-serial.log/": ""}, false},
 		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
 			map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
 		{"provisioned, an empty tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},
@@ -1052,6 +1062,12 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		r, _ := testRunner(t, map[string]string{})
 		savedVM(t, r, c.vm)
 		for name, data := range c.files {
+			if gone, ok := strings.CutPrefix(name, "-"); ok {
+				if err := os.RemoveAll(filepath.Join(r.dir, gone)); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
 			path := filepath.Join(r.dir, name)
 			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 				t.Fatal(err)
