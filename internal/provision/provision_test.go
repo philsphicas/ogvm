@@ -1729,6 +1729,15 @@ func TestATracebackLostFromTheMiddleIsStillACrash(t *testing.T) {
 	if !crashed("1", string(out)) || exception(string(out)) != crashException {
 		t.Fatalf("crashed %v, exception %q", crashed("1", string(out)), exception(string(out)))
 	}
+	// Last, where a console's buffer keeps it.
+	if all := lines(string(out)); !strings.HasPrefix(all[len(all)-1], tracebackMarker) {
+		t.Fatalf("the last line: %q", all[len(all)-1])
+	}
+	// Killed after a traceback it caught, as by the OOM killer: an
+	// interruption.
+	if crashed("137", string(out)) {
+		t.Fatal("SIGKILL is a crash")
+	}
 	for _, tc := range []struct{ output, want string }{
 		// The exception is in the middle, before flushed output.
 		{strings.Repeat("noise\n", 1250) + "Traceback (most recent call last):\n  File \"a.py\", line 1, in f\n    f()\n" +

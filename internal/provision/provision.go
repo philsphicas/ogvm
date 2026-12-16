@@ -655,9 +655,9 @@ func (e *ConfigRefusedError) Error() string {
 }
 
 // traceback starts a Python traceback. bounded prints a line with
-// tracebackMarker first for output with one, which its middle may
-// otherwise lose: "[MARKER: EXCEPTION]", with the last traceback's
-// exception, from all of the output.
+// tracebackMarker for output with one, which its middle may otherwise
+// lose: "[MARKER: EXCEPTION]", with the last traceback's exception, from
+// all of the output. It comes last, where a console's buffer keeps it.
 const (
 	traceback       = "Traceback (most recent call last)"
 	tracebackMarker = "[ogvm: the output has a Python traceback"
@@ -667,6 +667,11 @@ const (
 // output, crashed: it printed a Python traceback, or died of SIGSEGV,
 // SIGABRT or SIGBUS. (SIGKILL, as of the OOM killer, is an interruption.)
 func crashed(status, output string) bool {
+	if status == "137" {
+		// Killed, as by the OOM killer, perhaps after a traceback it
+		// caught and logged: an interruption.
+		return false
+	}
 	return strings.Contains(output, tracebackMarker) || strings.Contains(output, traceback) ||
 		status == "139" || status == "134" || status == "135"
 }
@@ -876,10 +881,11 @@ func (s *session) undoInterruptedImport() (bool, error) {
 // not run command, for want of a file for its output.
 func bounded(command string) string {
 	return fmt.Sprintf(`{ if : > %[2]s; then { %[1]s; } > %[2]s 2>&1; rc=$?; `+
-		`t=$(grep -n '`+traceback+`' %[2]s | tail -n 1); if [ -n "$t" ]; then t=${t%%%%:*}; `+
-		`printf '%%s: %%s]\n' '`+tracebackMarker+`' "$(tail -n +$((t + 1)) %[2]s | grep -v '^[[:space:]]' | grep -m 1 . | cut -c 1-200)"; fi; `+
 		`if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
-		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); else (exit %[3]s); fi; }`, command, guestOutput, notRun)
+		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; `+
+		`t=$(grep -n '`+traceback+`' %[2]s | tail -n 1); if [ -n "$t" ]; then t=${t%%%%:*}; `+
+		`printf '\n%%s: %%s]\n' '`+tracebackMarker+`' "$(tail -n +$((t + 1)) %[2]s | grep -v '^[[:space:]]' | grep -m 1 . | cut -c 1-200)"; fi; `+
+		`(exit $rc); else (exit %[3]s); fi; }`, command, guestOutput, notRun)
 }
 
 // notRun is bounded's status when it could not run its command.
