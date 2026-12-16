@@ -286,6 +286,16 @@ func TestProvisioningChecksOnlyPendingSteps(t *testing.T) {
 	}
 }
 
+func TestOnlyClonesRegenerateTheirIdentity(t *testing.T) {
+	for _, clone := range []*vmdir.Clone{nil, {Golden: "/golden"}} {
+		r, _ := testRunner(t, map[string]string{})
+		m := &machine{vm: &vmdir.VM{Clone: clone, Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Hostname: "og1"}}}
+		if err := r.planProvisioning(m); err != nil || m.plan.RegenerateIdentity != (clone != nil) {
+			t.Fatalf("clone %v: %v, %+v", clone, err, m.plan)
+		}
+	}
+}
+
 func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{config.EnvRootPassword: ""})
 	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -31,10 +32,11 @@ const (
 	EnvMemory        = "OGVM_MEMORY"
 	EnvStartupConfig = "OGVM_STARTUP_CONFIG"
 	EnvGoldenMake    = "OGVM_GOLDEN_MAKE"
+	EnvGolden        = "OGVM_GOLDEN"
 )
 
 var known = []string{EnvDir, EnvConsoles, EnvAssets, EnvModel, EnvFirmware, EnvRootPassword, EnvHostname, EnvCPUs, EnvMemory, EnvStartupConfig,
-	EnvGoldenMake}
+	EnvGoldenMake, EnvGolden}
 
 // renamed are variables of ogvm's prototypes, with what to use instead.
 var renamed = map[string]string{
@@ -79,6 +81,9 @@ type Settings struct {
 	// GoldenMake is OGVM_GOLDEN_MAKE=1: make a golden image, a VM in its
 	// factory state, provisioned with nothing. It implies OptOut.
 	GoldenMake bool
+	// Golden is OGVM_GOLDEN, an absolute path: the golden image that a VM
+	// is created as a clone of; empty for none.
+	Golden string
 	// Ports are the per-port settings, OGVM_NETn_*, by port number n.
 	Ports map[int]Port
 	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
@@ -133,6 +138,18 @@ func Parse(env map[string]string, inContainer bool) (Settings, []string, error) 
 			return s, warnings, fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset %s (its clones use it)", EnvGoldenMake, EnvRootPassword)
 		}
 		s.GoldenMake, s.OptOut, s.RootPassword = true, true, ""
+	}
+	if value, ok := env[EnvGolden]; ok {
+		switch {
+		case s.GoldenMake:
+			return s, warnings, fmt.Errorf("%s and %s cannot both be set: a golden image is not a clone", EnvGoldenMake, EnvGolden)
+		case !filepath.IsAbs(value):
+			return s, warnings, fmt.Errorf("%s=%q must be an absolute path: the clone's disk refers to the golden image's by it", EnvGolden, value)
+		case slices.Contains(strings.Split(value, "/"), ".."):
+			// Cleaning it away would ignore a symlink before it.
+			return s, warnings, fmt.Errorf("%s=%q must not have .. in it", EnvGolden, value)
+		}
+		s.Golden = filepath.Clean(value)
 	}
 	var err error
 	if s.CPUs, err = positive(env, EnvCPUs); err != nil {
