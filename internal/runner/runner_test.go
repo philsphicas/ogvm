@@ -404,16 +404,12 @@ func TestMakeReachable(t *testing.T) {
 	if info, _ := os.Stat(filepath.Join(dir, "a")); info.Mode().Perm() != 0o700 {
 		t.Fatalf("an existing directory became %v", info.Mode())
 	}
-	// A symlinked component is not followed.
-	private := t.TempDir()
-	if err := os.Symlink(private, filepath.Join(dir, "link")); err != nil {
+	// A file is no directory.
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := makeReachable(dir, filepath.Join(dir, "link", "c")); err == nil {
-		t.Fatal("followed a symlink")
-	}
-	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
-		t.Fatal("created a directory through a symlink")
+	if err := makeReachable(dir, filepath.Join(dir, "file")); err == nil {
+		t.Fatal("took a file for a directory")
 	}
 }
 
@@ -723,6 +719,24 @@ func TestFirmware(t *testing.T) {
 	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
 	if got, err := r.firmware(); err != nil || got != given {
 		t.Fatal(got, err)
+	}
+	// A symlink to one is followed.
+	link := filepath.Join(dir, "link.raucb")
+	if err := os.Symlink(given, link); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: link})
+	if got, err := r.firmware(); err != nil || got != given {
+		t.Fatalf("a symlink: %v %v", got, err)
+	}
+	// A dangling one says what is wrong with it.
+	dangling := filepath.Join(dir, "dangling.raucb")
+	if err := os.Symlink(filepath.Join(dir, "gone.raucb"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: dangling})
+	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("a dangling symlink: %v", err)
 	}
 	// With one, it is the default, and OGVM_FIRMWARE may name only it.
 	bakedFirmware = write("baked.raucb", "bundle")
