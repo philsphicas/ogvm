@@ -127,8 +127,14 @@ provisioned() {
 	fatal "$(cat "$work/status")"
 	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
 }
-# boot_mark: og1's run and its boots so far, from its status snapshot.
-boot_mark() { status_json | jq -ce '(.run_id // "") != "" and .state == "running"' >/dev/null && status_json | jq -c '{run_id, boots: (.boots // 0)}'; }
+# boot_mark: og1's run and its boots so far, from one status snapshot of a
+# running guest; anything else fails the test, with its diagnostics.
+boot_mark() {
+	snap=$(status_json) || fail "og1 has no status snapshot"
+	printf '%s' "$snap" | jq -e '(.run_id // "") != "" and .state == "running"' >/dev/null ||
+		fail "og1's guest is not running: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	printf '%s' "$snap" | jq -c '{run_id, boots: (.boots // 0)}'
+}
 # rebooted_since MARK: MARK's run, og1's, has booted again since MARK.
 rebooted_since() {
 	over
