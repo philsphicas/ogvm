@@ -15,8 +15,10 @@ import (
 	"io/fs"
 	"maps"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -27,6 +29,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -950,4 +953,48 @@ func snapshot(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestSerialPortsAreReportedUnreachableUntilTheyReachQEMU(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	ports := &serial.Ports{}
+	ports.Change = func() { r.publishSerial(ports) }
+	consoles := t.TempDir()
+	if err := ports.Listen(consoles, 1, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ports.Close)
+	// QEMU's side is not listening yet.
+	rundir := t.TempDir()
+	ports.Attach(rundir)
+	client, err := net.Dial("unix", filepath.Join(consoles, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	published := func(connected, unreachable []int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			s, err := vmdir.ReadStatus(r.dir)
+			if err == nil && slices.Equal(s.ConnectedPorts, connected) && slices.Equal(s.UnreachablePorts, unreachable) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status %+v, %v; want connected %v, unreachable %v", s, err, connected, unreachable)
+			}
+		}
+	}
+	published([]int{1}, []int{1})
+	l, err := net.Listen("unix", filepath.Join(rundir, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+	published([]int{1}, nil)
 }

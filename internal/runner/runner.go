@@ -104,6 +104,13 @@ func (r *runner) publishLast(err error) {
 	r.mu.Unlock()
 }
 
+// publishSerial publishes which of ports have a client, and which of those
+// cannot reach the guest.
+func (r *runner) publishSerial(ports *serial.Ports) {
+	connected, unreachable := ports.Connected()
+	r.publish(func(s *vmdir.Status) { s.ConnectedPorts, s.UnreachablePorts = connected, unreachable })
+}
+
 // publish updates the status snapshot.
 func (r *runner) publish(update func(*vmdir.Status)) {
 	r.mu.Lock()
@@ -763,10 +770,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		// up a port, and never once they have closed, which they do before
 		// the last status is published.
 		m.serialPorts = &serial.Ports{Event: func(msg string) { r.logf("serial %s", msg) }}
-		m.serialPorts.Change = func() {
-			connected, unreachable := m.serialPorts.Connected()
-			r.publish(func(s *vmdir.Status) { s.ConnectedPorts, s.UnreachablePorts = connected, unreachable })
-		}
+		m.serialPorts.Change = func() { r.publishSerial(m.serialPorts) }
 		if err := m.serialPorts.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {
 			return err
 		}
