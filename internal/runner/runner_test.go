@@ -17,6 +17,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -27,6 +28,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -959,4 +961,82 @@ func snapshot(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestProvisioningState(t *testing.T) {
+	for want, p := range map[string]vmdir.Provisioning{
+		vmdir.ProvisioningPending:  {RootPassword: "Opengear2"},
+		vmdir.ProvisioningComplete: {Complete: true, Hostname: "og1"},
+		// As a golden image's.
+		vmdir.ProvisioningOptedOut: {OptedOut: true, Complete: true},
+	} {
+		if got := provisioningState(p); got != want {
+			t.Errorf("%+v: %s, want %s", p, got, want)
+		}
+	}
+}
+
+func TestHeartbeatStopsBeforeTheLastStatus(t *testing.T) {
+	saved := heartbeatEvery
+	heartbeatEvery = 10 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = saved })
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	r.publish(func(s *vmdir.Status) { s.State = vmdir.StateRunning })
+	first, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.stopHeartbeat = r.heartbeat()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Updated.After(first.Updated) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no heartbeat")
+		}
+	}
+	r.publishLast(nil)
+	last, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if s, err := vmdir.ReadStatus(r.dir); err != nil || !s.Updated.Equal(last.Updated) || s.State != vmdir.StateStopped {
+		t.Fatalf("a heartbeat after the last status: %+v, %v", s, err)
+	}
+}
+
+func TestLostLinksArePublished(t *testing.T) {
+	r, log := testRunner(t, map[string]string{})
+	r.publishing = true
+	m := &machine{ports: []port{{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true,
+		state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}}}}
+	m.links = netwire.Watch([]string{"net1"}, "unwired", func(string, ...any) {})
+	m.links.Close()
+	r.lostLinks(m)
+	s, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || !strings.Contains(log.String(), "no longer followed") {
+		t.Fatalf("%+v; log %q", s, log.String())
+	}
+}
+
+func TestPortStatus(t *testing.T) {
+	m := &machine{hold: "net3", ports: []port{
+		{name: "net1", link: "TAP tap0", linked: true, carrier: true},
+		{name: "net2"},
+		{name: "net3", link: "the container's net3, MTU 1500", linked: true, state: netwire.State{Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500}},
+	}}
+	got := m.portStatus()
+	want := []vmdir.PortStatus{
+		{Name: "net1", Link: "TAP tap0", Linked: true, Carrier: true},
+		{Name: "net2"},
+		{Name: "net3", Link: "the container's net3, MTU 1500", Linked: true, Present: true, Wired: true, MTU: 1500, Held: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%+v\nwant %+v", got, want)
+	}
 }

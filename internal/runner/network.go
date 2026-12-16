@@ -265,7 +265,11 @@ func (m *machine) backends() []qemu.Backend {
 func (m *machine) portStatus() []vmdir.PortStatus {
 	ports := make([]vmdir.PortStatus, len(m.ports))
 	for i, p := range m.ports {
-		ports[i] = vmdir.PortStatus{Name: p.name, Link: p.link, Carrier: p.carrier}
+		ports[i] = vmdir.PortStatus{Name: p.name, Link: p.link, Linked: p.linked, Present: p.state.Present, Wired: p.state.Wired,
+			Held: m.carrierHeld(p.name), Carrier: p.carrier}
+		if p.state.Present {
+			ports[i].MTU = p.state.MTU
+		}
 	}
 	return ports
 }

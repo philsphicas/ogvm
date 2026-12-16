@@ -14,7 +14,7 @@
 # changed startup config, do not apply it again. A second VM gets a startup
 # config that the firmware refuses, then the fixed one, applied when the
 # container is recreated. It needs Docker, containerlab, sudo (for
-# containerlab), /dev/kvm for an OM2200, and the image IMAGE (default
+# containerlab), jq, /dev/kvm for an OM2200, and the image IMAGE (default
 # ogvm:dev, from make image). The lab is LAB (default ogvm-e2e-startup); it
 # is destroyed at the end unless KEEP=1. CPUS (default 4) speeds up a
 # CM8100's emulated boots. VERSION overrides the firmware version, which is
@@ -39,7 +39,10 @@ CM81*)
 	;;
 esac
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
 	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
@@ -101,6 +104,20 @@ provisioned_again() {
 	printf '%s\n' "$out" | grep -q "first boot:"
 }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
+status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+# field JQ: the value of jq filter JQ in og1's status snapshot.
+field() { node og1 ogvm show --json | jq -r "$1"; }
+# provisioned: whether og1's first-boot provisioning is complete; its
+# failure fails the test at once.
+provisioned() {
+	node og1 ogvm show --json >"$work/status" || return 1
+	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
+		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
+	fi
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
+
 same_vm() {
 	now=$(identity)
 	if [ -z "$now" ] || [ "$now" != "$id" ]; then fail "og1 is now instance '$now', not $id: $1"; fi
@@ -194,7 +211,8 @@ if vm_json_has '"startup_config_applied"'; then fail "the import was done before
 log "killed as the import started"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning" logged "first boot: provisioning complete"
+wait_for "$LIMIT" "first-boot provisioning" provisioned
+status '(.startup_config_partial // false) | not' || fail "the startup config is reported partly applied"
 id=$(identity)
 [ -n "$id" ] || fail "ogvm show reports no instance"
 logged "first boot: the import of the startup config (sha256 $sum) was interrupted; restoring the configuration from before it" ||
@@ -239,15 +257,16 @@ sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
 mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
 sed 's/^  enabled=true$/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
 deploy
-wait_for "$LIMIT" "the refusal" logged "the firmware refused the startup config"
+wait_for "$LIMIT" "the refusal" status '.provisioning_state == "failed"'
+logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
 node og1 ogvm show | grep -q "^Provisioning *pending: root password set" || fail "ogvm show does not report provisioning pending"
 console_shows 'og1 login:' || fail "the console is not back at the login prompt"
 id=$(identity)
 cp "$work/good.cfg" "$work/startup.cfg"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" \
-	logged "applied the startup config sha256 $sum"
+wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" provisioned
+logged "applied the startup config sha256 $sum" || fail "provisioning did not report the fixed startup config applied"
 same_vm "after recreating it with the fixed startup config"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true
 wait_for 600 "LLDP on" lldp_on

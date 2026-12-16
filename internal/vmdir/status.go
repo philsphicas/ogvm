@@ -13,7 +13,8 @@ import (
 	"github.com/philsphicas/ogvm/internal/fsutil"
 )
 
-// Runner states in the status snapshot.
+// Runner states in the status snapshot. Stopped and failed are final: the
+// run is over.
 const (
 	StatePreparing = "preparing"
 	StateStarting  = "starting"
@@ -22,11 +23,54 @@ const (
 	StateFailed    = "failed"
 )
 
+// StatusVersion is the version of status.json's contract, which the README
+// documents. Within a version, fields are only ever added.
+const StatusVersion = 1
+
+// Heartbeat is how often, at least, a runner rewrites its status while it
+// runs: a status that has not been updated for much longer is stale.
+const Heartbeat = 10 * time.Second
+
+// First-boot provisioning states in the status snapshot.
+const (
+	// ProvisioningPending: not done, and not under way: the guest has not
+	// started, or an attempt was interrupted; it resumes at the next boot.
+	ProvisioningPending = "pending"
+	// ProvisioningInProgress: under way in this boot.
+	ProvisioningInProgress = "in_progress"
+	// ProvisioningComplete: done.
+	ProvisioningComplete = "complete"
+	// ProvisioningOptedOut: nothing to do (OGVM_ROOT_PASSWORD was empty).
+	ProvisioningOptedOut = "opted_out"
+	// ProvisioningFailed: this run's last attempt failed; Provisioning
+	// says why, and whether it resumes.
+	ProvisioningFailed = "failed"
+)
+
+// Wiring modes of the network ports in the status snapshot.
+const (
+	// WiringFixed: natively, the ports' links (OGVM_NETn_LINK) are set for
+	// the run.
+	WiringFixed = "fixed"
+	// WiringFollowed: in a container, the ports' links are followed as they
+	// come and go.
+	WiringFollowed = "followed"
+	// WiringLost: in a container, the links are no longer followed: the
+	// ports' link states are as last seen.
+	WiringLost = "lost"
+)
+
 // Status is the runner's status snapshot, which it publishes atomically and
 // show reads without the lock. It describes the last run.
 type Status struct {
 	// Program is always "ogvm": it tells ogvm's status.json from another.
 	Program string `json:"program"`
+	// StatusVersion is StatusVersion.
+	StatusVersion int `json:"status_version"`
+	// RunID identifies the run (the ogvm run) that published the status.
+	RunID string `json:"run_id,omitempty"`
+	// HeartbeatSeconds is Heartbeat, in seconds.
+	HeartbeatSeconds int `json:"heartbeat_seconds,omitempty"`
 	// PID and PIDStart identify the runner process (its start time in
 	// clock ticks since boot), for a liveness check.
 	PID      int    `json:"pid"`
@@ -60,8 +104,16 @@ type Status struct {
 	BootNote string `json:"boot_note,omitempty"`
 	// OtherSlot is the other boot slot, as the last boot found it.
 	OtherSlot *SlotStatus `json:"other_slot,omitempty"`
-	// Provisioning describes first-boot provisioning in this run.
-	Provisioning string `json:"provisioning,omitempty"`
+	// Provisioning describes first-boot provisioning in this run, for
+	// people; ProvisioningState is its state.
+	Provisioning      string `json:"provisioning,omitempty"`
+	ProvisioningState string `json:"provisioning_state,omitempty"`
+	// StartupConfigPartial: the guest may hold only part of the startup
+	// config, whose import was interrupted.
+	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
+	// Wiring is how the ports' links are kept: WiringFixed,
+	// WiringFollowed or WiringLost.
+	Wiring string `json:"wiring,omitempty"`
 	// Ports are the network ports' wiring in this run.
 	Ports []PortStatus `json:"ports,omitempty"`
 }
@@ -78,9 +130,23 @@ type SlotStatus struct {
 // PortStatus is a network port's wiring.
 type PortStatus struct {
 	Name string `json:"name"`
-	// Link describes what the port is linked to; empty for nothing.
+	// Link describes what the port is linked to, for people; empty for
+	// nothing.
 	Link string `json:"link,omitempty"`
-	// Carrier is whether the guest sees a carrier.
+	// Linked: the port's link is up: natively, it has one; in a container,
+	// the interface is there, wired to the VM, and its peer is up.
+	Linked bool `json:"linked"`
+	// Present, Wired and MTU are, in a container, whether the interface
+	// named after the port is there, whether it is wired to the VM, and its
+	// MTU.
+	Present bool `json:"present,omitempty"`
+	Wired   bool `json:"wired,omitempty"`
+	MTU     int  `json:"mtu,omitempty"`
+	// Held: the port's carrier waits for first-boot provisioning to
+	// replace its factory address.
+	Held bool `json:"held,omitempty"`
+	// Carrier is the carrier the guest was last given: on while QEMU runs
+	// for a linked port that is not held.
 	Carrier bool `json:"carrier"`
 }
 
@@ -92,7 +158,7 @@ const maxStatusText = 1024
 
 // WriteStatus atomically replaces dir's status.json.
 func WriteStatus(dir string, s *Status) error {
-	s.Program, s.Updated = statusProgram, time.Now().UTC()
+	s.Program, s.StatusVersion, s.Updated = statusProgram, StatusVersion, time.Now().UTC()
 	snapshot := *s
 	texts := []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.BootNote, &snapshot.Console, &snapshot.SerialPorts}
 	if s.OtherSlot != nil {

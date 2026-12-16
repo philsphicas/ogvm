@@ -137,6 +137,7 @@ defaults to `OGVM_DIR`, else `/data` in the container, else the current director
 | `ogvm run [DIR]` | Runs the VM in the foreground. An empty `DIR` is first prepared from `OGVM_MODEL` and `OGVM_FIRMWARE`. |
 | `ogvm console [DIR]` | Attaches to the Opengear's console. Ctrl+] detaches. |
 | `ogvm show [DIR]` | Shows what the VM is and its last observed state. |
+| `ogvm show --json [DIR]` | Prints the runner's status snapshot, `status.json` (see [Waiting for a VM](#waiting-for-a-vm)). |
 
 ## Configuration
 
@@ -408,6 +409,32 @@ ogvm prepares a VM only in an empty directory, staging its work inside it and wr
 `vm.json` last. If preparation is interrupted, the next `ogvm run` cleans up its own
 files and starts again; a directory holding anything else is refused. An interrupted
 first-boot provisioning resumes where it stopped.
+
+## Waiting for a VM
+
+`status.json`, in the VM directory, is the runner's status snapshot. Tests and pipelines
+can wait on it rather than on ogvm's log messages, which are for people and may change.
+`ogvm show --json` prints it, as in `docker exec og1 ogvm show --json | jq -e '.provisioning_state == "complete"'`.
+The runner replaces it atomically whenever something in it changes. Within its
+`status_version` (1), fields are only ever added, never changed or removed. Fields that
+don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
+
+| Field | |
+|---|---|
+| `status_version` | 1. |
+| `run_id` | Identifies the `ogvm run` that wrote it. A restarted container has a new one, so wait for a different `run_id` before reading the rest. |
+| `state` | `preparing`, `starting` (QEMU is being started; between boots too), `running` (the guest has been started), or, once the run is over, `stopped` or `failed` (with `error`). |
+| `updated`, `heartbeat_seconds` | While the runner runs, it rewrites the snapshot at least every `heartbeat_seconds` (10). A snapshot in a non-final state that is much older than that, say three heartbeats, is stale: its runner is gone or stuck. Within the runner's PID namespace, `pid`, `pid_start`, `boot_id` and `pid_namespace` identify the runner for an exact check; `ogvm show` makes it. |
+| `boots` | The QEMU launches of this run: it goes up at each guest reboot. |
+| `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |
+| `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
+| `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
+| `wiring` | `fixed` (natively: each port's `OGVM_NETn_LINK` is set for the run), `followed` (in a container: links are followed as they come and go), or `lost` (in a container: the links are no longer followed, so the ports' link states are as last seen). |
+| `ports` | Each network port: `name`; `linked` (natively, it has a link; in a container, the interface named after it is there, wired to the VM, and its peer is up); in a container, `present`, `wired` and `mtu`; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
+| `console`, `serial_ports`, `connected_ports` | The console socket, the serial ports' directory (none for empty jacks), and the serial ports that have a client. |
+
+`provisioning`, `boot_note` and each port's `link` describe the same things for people.
+`ogvm show` prints them, and their wording may change.
 
 ## The console
 

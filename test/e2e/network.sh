@@ -7,8 +7,9 @@
 # It checks static addressing (net1, and net3 with a gateway, replacing the
 # factory 192.168.0.1, whose carrier waits for it), ping and LLDP both ways through the links, a link
 # added after boot, a peer going down and up, and a link removed and added
-# again. It needs Docker, containerlab, sudo (for containerlab), /dev/kvm
-# and the image IMAGE (default ogvm:dev, from make image). The lab is LAB
+# again. It waits on og1's status snapshot (ogvm show --json). It needs
+# Docker, containerlab, sudo (for containerlab), jq, /dev/kvm and the image
+# IMAGE (default ogvm:dev, from make image). The lab is LAB
 # (default ogvm-e2e-net); it is destroyed at the end unless KEEP=1.
 set -eu
 
@@ -20,7 +21,10 @@ PEER_IMAGE=ogvm-e2e-peer:latest
 here=$(cd "$(dirname "$0")" && pwd)
 firmware=$(realpath "$OGVM_FIRMWARE")
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
 	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
@@ -68,6 +72,19 @@ guest() {
 }
 guest_has() { guest "$1" "$2" "$3" | grep -q -- "$4"; }
 carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" = "$4" ]; }
+# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
+status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+# port NAME: the jq filter for network port NAME in the snapshot.
+port() { printf '(.ports[] | select(.name == "%s"))' "$1"; }
+# provisioned: whether og1's first-boot provisioning is complete; its
+# failure fails the test at once.
+provisioned() {
+	node og1 ogvm show --json >"$work/status" || return 1
+	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
+		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
+	fi
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
 sees_og1() { node peer3 lldpcli show neighbors | grep -q 'SysName: *og1'; }
 og1_sees_peers() { [ "$(guest peer3 10.0.1.2 lldpcli show neighbors | grep -c 'SysName: *peer[13]')" = 2 ]; }
 
@@ -109,25 +126,21 @@ log "deploying $LAB in $work"
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 
 # Only net3's carrier waits for provisioning, which replaces its factory
-# address; net1 has carrier as the guest starts. Its ports and "This run"
-# come from one status snapshot: the first with net1's carrier and this
-# run's provisioning under way, or done, settles it.
+# address; net1 has carrier as the guest starts. The first status snapshot
+# with net1's carrier, and provisioning under way or done, settles it.
 snapshot() {
-	node og1 ogvm show >"$work/show" && {
-		grep -q "^This run  *provisioning" "$work/show" && grep -q "^net1 .*, carrier$" "$work/show" ||
-			grep -q "^This run  *provisioning complete" "$work/show"
-	}
+	node og1 ogvm show --json >"$work/status" &&
+		jq -e "$(port net1).carrier and (.provisioning_state == \"in_progress\" or .provisioning_state == \"complete\")" "$work/status" >/dev/null
 }
 wait_for 300 "net1's carrier" snapshot
-grep -q "^This run  *provisioning in progress" "$work/show" || fail "net1 had no carrier before provisioning was done"
-grep -q "^net3 .*, no carrier$" "$work/show" || fail "net3 had carrier before provisioning was done"
-wait_for 1200 "first-boot provisioning" \
-	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
-logged "net1: linked to the container's net1 (MTU 9500)" || fail "net1 was not linked"
-logged "net1: linked to the container's net1 (MTU 9500); carrier once" && fail "net1's carrier was held"
-docker logs "clab-$LAB-og1" 2>&1 |
-	grep -qE "net3: linked to the container's net3 \(MTU 9500\)(; its peer is down)?; carrier once first-boot provisioning is done" ||
-	fail "net3 was not linked, held"
+jq -e '.provisioning_state == "in_progress"' "$work/status" >/dev/null || fail "net1 had no carrier before provisioning was done"
+jq -e "$(port net3) | .wired and .held and (.carrier | not)" "$work/status" >/dev/null || fail "net3 was not wired, held, before provisioning was done"
+jq -e "$(port net1) | .wired and .mtu == 9500 and (.held | not)" "$work/status" >/dev/null || fail "net1 was not wired, with MTU 9500"
+jq -e '.wiring == "followed"' "$work/status" >/dev/null || fail "the links are not followed"
+wait_for 1200 "first-boot provisioning" provisioned
+logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1" ||
+	fail "provisioning did not report the addresses"
+wait_for 30 "net3's carrier" status "$(port net3) | .linked and .mtu == 9500 and (.held | not) and .carrier"
 
 wait_for 120 "ping to net3's static address" node peer3 ping -c1 -W2 10.0.1.2
 wait_for 60 "ping to net1's static address" node peer1 ping -c1 -W2 10.1.1.2
@@ -150,20 +163,20 @@ wait_for 120 "og1 to see peer1 and peer3 by LLDP" og1_sees_peers
 log "a link added after boot"
 sudo containerlab tools veth create -a "clab-$LAB-og1:net2" -b "clab-$LAB-peer1:eth2" >/dev/null 2>&1
 node peer1 ip link set eth2 up
-wait_for 30 "net2 to be linked" logged "net2: linked to the container's net2"
+wait_for 30 "net2 to be linked" status "$(port net2) | .linked"
 wait_for 30 "carrier on net2" carrier peer3 10.0.1.2 net2 1
 wait_for 120 "og1 to see peer1 on net2 by LLDP" guest_has peer3 10.0.1.2 "lldpcli show neighbors ports net2" "SysName: *peer1"
 
 log "the link's peer going down and up"
 node peer1 ip link set eth2 down
 wait_for 30 "net2's carrier to go" carrier peer3 10.0.1.2 net2 0
-logged "net2: the link's peer is down" || fail "net2's peer going down was not reported"
+status "$(port net2) | .wired and (.linked | not) and (.carrier | not)" || fail "net2's peer going down was not reported"
 node peer1 ip link set eth2 up
 wait_for 30 "net2's carrier to return" carrier peer3 10.0.1.2 net2 1
 
 log "a link removed and added again"
 node peer3 ip link del eth1
-wait_for 30 "net3 to be gone" logged "net3: the container's net3 is gone"
+wait_for 30 "net3 to be gone" status "$(port net3) | (.present | not) and (.carrier | not)"
 wait_for 30 "net3's carrier to go" carrier peer1 10.1.1.2 net3 0
 sudo containerlab tools veth create -a "clab-$LAB-og1:net3" -b "clab-$LAB-peer3:eth1" >/dev/null 2>&1
 node peer3 sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'

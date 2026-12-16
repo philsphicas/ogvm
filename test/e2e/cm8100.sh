@@ -17,7 +17,7 @@
 # VM's identity. (A restarted container loses its containerlab links, so
 # the restart is checked on the console; containerlab deploy recreates a
 # container with its links.) It needs Docker, containerlab, sudo (for containerlab) and
-# the image IMAGE (default ogvm:dev, from make image); no /dev/kvm. The lab
+# the image IMAGE (default ogvm:dev, from make image) and jq; no /dev/kvm. The lab
 # is LAB (default ogvm-e2e-cm); it is destroyed at the end unless KEEP=1.
 # CPUS (default 4) speeds up the emulated boots.
 set -eu
@@ -32,7 +32,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 PEER_IMAGE=ogvm-e2e-peer:$(sha256sum <"$here/peer/Dockerfile" | cut -c1-12)
 firmware=$(realpath "$OGVM_FIRMWARE")
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
 	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
@@ -81,6 +84,20 @@ guest() {
 }
 guest_has() { guest "$1" | grep -q -- "$2"; }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
+status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+# field JQ: the value of jq filter JQ in og1's status snapshot.
+field() { node og1 ogvm show --json | jq -r "$1"; }
+# provisioned: whether og1's first-boot provisioning is complete; its
+# failure fails the test at once.
+provisioned() {
+	node og1 ogvm show --json >"$work/status" || return 1
+	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
+		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
+	fi
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
+
 # carrier PORT: whether the guest sees carrier (DCD) on serial port PORT.
 # serial_status PORT prints the guest's status line for serial port PORT;
 # it fails if it cannot read it.
@@ -165,8 +182,9 @@ recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.
 log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
 destroy
 deploy
-wait_for 2400 "first-boot provisioning" \
-	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
+wait_for 2400 "first-boot provisioning" provisioned
+logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1" ||
+	fail "provisioning did not report the addresses"
 id=$(identity)
 log "og1 is instance $id"
 
@@ -208,8 +226,9 @@ console_shows 'og1 login:' || fail "the console does not show og1's login prompt
 node og1 ogvm show | grep -q '^Serial ports .*; connected: port01$' || fail "ogvm show does not report port01's cable"
 
 log "a guest reboot"
-guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &' 
-wait_for 120 "the reboot" logged "the guest rebooted; starting it again"
+run=$(field .run_id) boots=$(field .boots)
+guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &'
+wait_for 120 "the reboot" status ".run_id == \"$run\" and .boots > $boots and .state == \"running\""
 wait_for 1200 "SSH after the reboot" guest true
 # Emulated, the firmware may still be reapplying its connections minutes
 # after it answers SSH.
@@ -220,6 +239,7 @@ log "a restarted container"
 docker stop "clab-$LAB-og1" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker start "clab-$LAB-og1" >/dev/null
+wait_for 120 "the restarted run" status ".run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\""
 wait_for 1200 "the login prompt after the restart" console_shows 'og1 login:'
 [ "$(identity)" = "$id" ] || fail "the restarted container has another identity"
 if docker logs --since "$since" "clab-$LAB-og1" 2>&1 | grep -q "first boot:"; then fail "the restarted container provisioned again"; fi
