@@ -1,0 +1,363 @@
+package runner
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/disk/disktest"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/tool"
+	"github.com/philsphicas/ogvm/internal/vmdir"
+)
+
+// The test binary is also a fake QEMU and a fake swtpm, as OGVM_FAKE says,
+// for tests of the runner's boot loop. The fake QEMU plays one fakeBoot of
+// the script OGVM_FAKE_SCRIPT names per launch, and logs what it did there.
+func TestMain(m *testing.M) {
+	switch os.Getenv("OGVM_FAKE") {
+	case "qemu":
+		os.Exit(fakeQEMU(os.Args[1:]))
+	case "swtpm":
+		os.Exit(fakeSwtpm(os.Args[1:]))
+	}
+	os.Exit(m.Run())
+}
+
+// fakeBoot is what the fake QEMU's guest does in one launch: it prints Say
+// on the console, writes to its disk (Write), removes its TPM's state
+// (RemoveTPM), and then resets, or with Poweroff powers off.
+type fakeBoot struct {
+	Say                        string
+	Write, RemoveTPM, Poweroff bool
+}
+
+func fakeQEMU(args []string) int {
+	var qmpPath, consolePath, name string
+	for i := 0; i+1 < len(args); i++ {
+		switch v := args[i+1]; {
+		case args[i] == "-name":
+			name = v
+		case args[i] == "-qmp":
+			qmpPath = strings.TrimPrefix(strings.Split(v, ",")[0], "unix:")
+		case args[i] == "-chardev" && strings.HasPrefix(v, "socket,id=serial0,"):
+			for _, f := range strings.Split(v, ",") {
+				if p, ok := strings.CutPrefix(f, "path="); ok {
+					consolePath = p
+				}
+			}
+		}
+	}
+	dir := filepath.Dir(filepath.Dir(qmpPath))
+	script := os.Getenv("OGVM_FAKE_SCRIPT")
+	logf := func(format string, args ...any) {
+		f, err := os.OpenFile(script+".log", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			fmt.Fprintf(f, format+"\n", args...)
+			f.Close()
+		}
+	}
+	var boots []fakeBoot
+	data, err := os.ReadFile(script)
+	if err != nil || json.Unmarshal(data, &boots) != nil || len(boots) == 0 {
+		logf("no script: %v", err)
+		return 1
+	}
+	launches, _ := os.ReadFile(script + ".n")
+	n, _ := strconv.Atoi(string(launches))
+	if err := os.WriteFile(script+".n", []byte(strconv.Itoa(n+1)), 0o600); err != nil {
+		return 1
+	}
+	boot := boots[min(n, len(boots)-1)]
+	logf("launch %d", n+1)
+	qmp, err := net.Listen("unix", qmpPath)
+	if err != nil {
+		logf("%v", err)
+		return 1
+	}
+	console, err := net.Listen("unix", consolePath)
+	if err != nil {
+		logf("%v", err)
+		return 1
+	}
+	consoles := make(chan net.Conn, 1)
+	go func() {
+		if c, err := console.Accept(); err == nil {
+			consoles <- c
+		}
+	}()
+	conn, err := qmp.Accept()
+	if err != nil {
+		return 1
+	}
+	var mu sync.Mutex
+	send := func(v any) {
+		mu.Lock()
+		defer mu.Unlock()
+		data, _ := json.Marshal(v)
+		_, _ = conn.Write(append(data, '\n'))
+	}
+	// shutdown reports a shutdown and exits, as QEMU does with ogvm's
+	// set-action.
+	shutdown := func(reason string) {
+		send(map[string]any{"event": "SHUTDOWN", "data": map[string]any{"guest": reason != "host-qmp-system-powerdown", "reason": reason},
+			"timestamp": map[string]int64{"seconds": time.Now().Unix()}})
+		logf("shutdown %s", reason)
+		conn.Close()
+		os.Exit(0)
+	}
+	send(map[string]any{"QMP": map[string]any{"version": map[string]any{}, "capabilities": []string{}}})
+	requests := bufio.NewScanner(conn)
+	for requests.Scan() {
+		var request struct {
+			Execute string `json:"execute"`
+			ID      any    `json:"id"`
+		}
+		if json.Unmarshal(requests.Bytes(), &request) != nil {
+			continue
+		}
+		var result any = map[string]any{}
+		switch request.Execute {
+		case "query-kvm":
+			result = map[string]bool{"enabled": true, "present": true}
+		case "query-name":
+			result = map[string]string{"name": name}
+		}
+		send(map[string]any{"return": result, "id": request.ID})
+		switch request.Execute {
+		case "cont":
+			var vm struct {
+				TPMInitialized bool `json:"tpm_initialized"`
+			}
+			data, _ := os.ReadFile(filepath.Join(dir, vmdir.VMFile))
+			_ = json.Unmarshal(data, &vm)
+			logf("cont, tpm_initialized %v", vm.TPMInitialized)
+			go func() {
+				select {
+				case c := <-consoles:
+					_, _ = io.WriteString(c, strings.ReplaceAll(boot.Say, "\n", "\r\n"))
+					// The broker reads it before the guest is gone.
+					time.Sleep(200 * time.Millisecond)
+				case <-time.After(5 * time.Second):
+					logf("no console")
+				}
+				if boot.Write {
+					later := time.Now().Add(time.Minute)
+					_ = os.Chtimes(filepath.Join(dir, vmdir.DiskFile), later, later)
+				}
+				if boot.RemoveTPM {
+					_ = os.Remove(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile))
+				}
+				if boot.Poweroff {
+					shutdown("guest-shutdown")
+				}
+				shutdown("guest-reset")
+			}()
+		case "system_powerdown", "quit":
+			shutdown("host-qmp-system-powerdown")
+		}
+	}
+	return 0
+}
+
+// fakeSwtpm makes the TPM's state, unless OGVM_FAKE_TPM_NO_STATE is set,
+// and serves its control socket until it is stopped.
+func fakeSwtpm(args []string) int {
+	var dir, ctrl string
+	for i := 0; i+1 < len(args); i++ {
+		switch args[i] {
+		case "--tpmstate":
+			dir = strings.TrimPrefix(args[i+1], "dir=")
+		case "--ctrl":
+			for _, f := range strings.Split(args[i+1], ",") {
+				if p, ok := strings.CutPrefix(f, "path="); ok {
+					ctrl = p
+				}
+			}
+		}
+	}
+	state := filepath.Join(dir, vmdir.TPMStateFile)
+	if _, err := os.Stat(state); err != nil && os.Getenv("OGVM_FAKE_TPM_NO_STATE") == "" {
+		if err := os.WriteFile(state, []byte("state"), 0o600); err != nil {
+			return 1
+		}
+	}
+	l, err := net.Listen("unix", ctrl)
+	if err != nil {
+		return 1
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			go func() { _, _ = io.Copy(io.Discard, c) }()
+		}
+	}()
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGTERM, syscall.SIGINT)
+	<-stop
+	return 0
+}
+
+// booted is a GRUB environment in which both slots have booted, and
+// platypus_0 is first.
+var booted = map[string]string{"ORDER": "platypus_0 platypus_1",
+	"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "1",
+	"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "1"}
+
+// kernelSays is a guest that prints only kernel messages.
+const kernelSays = "[    0.000000] Linux version 6.6.0\n[    0.100000] Command line: quiet\n"
+
+// fakeRun runs a VM, an OM2248 opted out of provisioning whose disk's GRUB
+// environment is env, changed by change, with the fake QEMU playing boots
+// and the fake swtpm. It returns the VM directory, ogvm's log, the fake
+// QEMU's, and Run's error.
+func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots ...fakeBoot) (dir, log, qemuLog string, err error) {
+	t.Helper()
+	if err := syscall.Access("/dev/kvm", 6); err != nil {
+		t.Skipf("the OM2200 needs /dev/kvm: %v", err)
+	}
+	if err := tool.Require(disktestTools...); err != nil {
+		t.Skip(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := func(fake string) []byte {
+		return fmt.Appendf(nil, "#!/bin/sh\nOGVM_FAKE=%s exec %q \"$@\"\n", fake, exe)
+	}
+	store, pins := testStoreWith(t, map[string][]byte{"qemu-system-x86_64": wrapper("qemu")})
+	bin := t.TempDir()
+	writeFile(t, filepath.Join(bin, "swtpm"), wrapper("swtpm"), 0o755)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	script := filepath.Join(t.TempDir(), "script.json")
+	data, err := json.Marshal(boots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, script, data, 0o600)
+	t.Setenv("OGVM_FAKE_SCRIPT", script)
+
+	dir = t.TempDir()
+	built, cert := disktest.SlotDisk(t, t.TempDir(), env, 0)
+	m, err := model.Lookup("OM2248-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(context.Background(), nil, 0, "qemu-img", "resize", "-q", built, fmt.Sprint(m.Spec().DiskBytes)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(built, filepath.Join(dir, vmdir.DiskFile)); err != nil {
+		t.Fatal(err)
+	}
+	vm := &vmdir.VM{Schema: vmdir.Schema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
+		Model: "OM2248-10G", Platform: "om2200",
+		Firmware: vmdir.Firmware{Version: "25.11.9", BundleSHA256: strings.Repeat("0", 64), SignerSHA256: bundle.CertPin(cert),
+			SignerCertificate: string(bundle.EncodeCertificate(cert))},
+		Assets: pins, Resources: &vmdir.Resources{CPUs: 2, MemoryMiB: 2048},
+		Provisioning: vmdir.Provisioning{OptedOut: true, Complete: true}, TPMInitialized: true}
+	if change != nil {
+		change(vm)
+	}
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if vm.TPMInitialized {
+		writeFile(t, filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600)
+	}
+	// As preparation makes it.
+	if err := os.Mkdir(filepath.Join(dir, vmdir.LogsDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	err = Run(ctx, Options{Dir: dir, Env: map[string]string{config.EnvAssets: store.Dir}, Log: &out})
+	fake, _ := os.ReadFile(script + ".log")
+	return dir, out.String(), string(fake), err
+}
+
+// disktestTools are what disktest and the runner's disk work need.
+var disktestTools = []string{"qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"}
+
+func TestAQuietRestartWithoutDiskWritesStops(t *testing.T) {
+	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: kernelSays})
+	if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good, before printing anything but kernel messages or writing to its disk") ||
+		!strings.Contains(err.Error(), "Stopped so as not to use up the other slot's trial too") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestARestartAfterDiskWritesFallsBack(t *testing.T) {
+	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: kernelSays, Write: true}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "its disk changed during the boot") ||
+		!strings.Contains(log, "booting platypus_1") || strings.Count(qemu, "launch") != 2 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
+	// A newly built VM: platypus_0 is on its trial.
+	trial := map[string]string{"ORDER": "platypus_0 platypus_1",
+		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "0",
+		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+	_, log, qemu, err := fakeRun(t, trial, func(vm *vmdir.VM) { vm.NeverBooted = true },
+		fakeBoot{Say: "Loading...\n"}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "platypus_0 keeps its trial; starting it again") ||
+		strings.Count(log, "booting platypus_0") != 2 || strings.Contains(log, "booting platypus_1") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestAPoweroffEndsTheRun(t *testing.T) {
+	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "the guest powered off") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestTheTPMIsRecordedBeforeTheGuestStarts(t *testing.T) {
+	// A new VM.
+	dir, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(qemu, "cont, tpm_initialized true") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if vm, err := vmdir.Load(dir); err != nil || !vm.TPMInitialized {
+		t.Fatalf("vm.json: %v", err)
+	}
+	// Without a state made, the guest does not start.
+	t.Setenv("OGVM_FAKE_TPM_NO_STATE", "1")
+	_, log, qemu, err = fakeRun(t, booted, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Poweroff: true})
+	if err == nil || strings.Contains(qemu, "cont") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestTPMStateGoneDuringABootLeavesTheDisk(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Write: true, RemoveTPM: true})
+	if err == nil || !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	// The attempt record stays, for recovery once the state is back.
+	if _, err := os.Stat(filepath.Join(dir, vmdir.TmpDir, "attempt.json")); err != nil {
+		t.Fatalf("no attempt record: %v", err)
+	}
+}
