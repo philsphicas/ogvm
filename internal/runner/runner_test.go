@@ -929,6 +929,241 @@ func snapshot(t *testing.T, dir string) map[string]string {
 	return files
 }
 
+// savedVM saves an OM2200's vm.json, made by change, and a disk in r.dir.
+func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
+	t.Helper()
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+	change(vm)
+	if err := vm.Save(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(r.dir, vmdir.DiskFile), []byte("disk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// As preparation makes it.
+	if err := os.Mkdir(filepath.Join(r.dir, vmdir.LogsDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// initializedOnly makes a VM that only its record of the TPM's state shows
+// to have run.
+func initializedOnly(vm *vmdir.VM) {
+	vm.NeverBooted, vm.TPMInitialized, vm.Provisioning = true, true, vmdir.Provisioning{}
+}
+
+func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
+	state := filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile)
+	for _, c := range []struct {
+		name  string
+		vm    func(*vmdir.VM)
+		files map[string]string
+		ok    bool
+	}{
+		{"a new VM", func(vm *vmdir.VM) { vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{} }, nil, true},
+		{"a new VM opted out", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.TPMDir + "/": ""}, true},
+		{"initialized, complete", func(vm *vmdir.VM) { vm.NeverBooted, vm.TPMInitialized = true, true }, map[string]string{state: "state"}, true},
+		{"booted, complete", func(vm *vmdir.VM) {}, map[string]string{state: "state"}, true},
+		// Only the record says the TPM made its state: no boot, no
+		// provisioning, an empty logs/.
+		{"initialized, no tpm/", initializedOnly, nil, false},
+		{"initialized, an empty tpm/", initializedOnly, map[string]string{vmdir.TPMDir + "/": ""}, false},
+		{"initialized, an empty state", initializedOnly, map[string]string{state: ""}, false},
+		{"initialized, a directory for a state", initializedOnly, map[string]string{state + "/": ""}, false},
+		// From an ogvm that did not record the TPM's initialization: the
+		// guest has run if it booted or got past provisioning's login.
+		{"booted, no tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} }, nil, false},
+		{"provisioned, no tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, nil, false},
+		{"a password change started, no tpm/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{PendingRootPassword: "Opengear2"}
+		}, nil, false},
+		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
+			map[string]string{vmdir.TPMDir + "/": ""}, false},
+		{"opted out, an empty logs/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.LogsDir + "/": ""}, true},
+		{"opted out, no logs/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{"-" + vmdir.LogsDir: ""}, false},
+		{"opted out, a serial log that is not a file", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.LogsDir + "/20261215T231606.441115Z-serial.log/": ""}, false},
+		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
+			map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
+		{"provisioned, an empty tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},
+		// An opt-out VM that ran but never got to record its boot: a boot's
+		// log, even an empty one, shows it was launched.
+		{"opted out, its guest spoke, an empty tpm/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.TPMDir + "/": "", vmdir.LogsDir + "/20261215T231606.441115Z-serial.log": "SeaBIOS"}, false},
+		{"opted out, a silent boot, an empty tpm/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.TPMDir + "/": "", vmdir.LogsDir + "/20261215T231606.441115Z-serial.log": ""}, false},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		savedVM(t, r, c.vm)
+		for name, data := range c.files {
+			if gone, ok := strings.CutPrefix(name, "-"); ok {
+				if err := os.RemoveAll(filepath.Join(r.dir, gone)); err != nil {
+					t.Fatal(err)
+				}
+				continue
+			}
+			path := filepath.Join(r.dir, name)
+			if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if strings.HasSuffix(name, "/") {
+				if err := os.MkdirAll(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		before := snapshot(t, r.dir)
+		vm, err := r.open(context.Background())
+		if c.ok != (err == nil) || err != nil && !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
+			t.Errorf("%s: %v", c.name, err)
+		}
+		if c.ok {
+			// Recorded by a boot, once QEMU has started: open saves nothing.
+			if saved, err := vmdir.Load(r.dir); err != nil || saved.TPMInitialized != vm.TPMInitialized {
+				t.Fatalf("%s: open saved vm.json: %v", c.name, err)
+			}
+			continue
+		}
+		// Refused: nothing but the status changed.
+		after := snapshot(t, r.dir)
+		delete(after, filepath.Join(r.dir, vmdir.StatusFile))
+		delete(before, r.dir)
+		delete(after, r.dir)
+		if !maps.Equal(before, after) {
+			t.Errorf("%s: open changed the directory: %v, now %v", c.name, before, after)
+		}
+	}
+}
+
+func TestTPMStateIsRecordedOnlyForARunnableVM(t *testing.T) {
+	// A clone from an ogvm that did not record its TPM, whose golden image
+	// is gone: refused, with vm.json as it was.
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) {
+		vm.Clone = &vmdir.Clone{Golden: filepath.Join(t.TempDir(), "gone"), InstanceID: "0123456789abcdef01234568",
+			DiskSHA256: strings.Repeat("1", 64), DiskSize: 1, DiskModTime: time.Unix(1, 0).UTC()}
+	})
+	state := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "is a clone of it") {
+		t.Fatalf("open: %v", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("vm.json changed: %v", err)
+	}
+}
+
+func TestTPMStateIsNotRecordedByAFailedStart(t *testing.T) {
+	// From an ogvm that did not record it; this ogvm lacks its QEMU. Saving
+	// vm.json would take it to this ogvm's schema, which an older ogvm,
+	// as the error suggests, cannot read.
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(*vmdir.VM) {})
+	writeFile(t, filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600)
+	before, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: io.Discard}
+	if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "asset store") {
+		t.Fatalf("Run: %v", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("vm.json changed: %v", err)
+	}
+}
+
+func TestTPMStateMustBeWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open any file")
+	}
+	path := filepath.Join(t.TempDir(), vmdir.TPMStateFile)
+	if err := os.WriteFile(path, []byte("state"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := tpmState(path); err == nil || !strings.Contains(err.Error(), "cannot be opened for reading and writing") {
+		t.Fatalf("tpmState: %v", err)
+	}
+	// Writable, in a directory that is not.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(path), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(path), 0o700) })
+	if err := tpmState(path); err == nil || !strings.Contains(err.Error(), "its directory is not writable") {
+		t.Fatalf("tpmState, a read-only directory: %v", err)
+	}
+}
+
+func TestTPMInitializedIsRecordedOrTheBootFails(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) { vm.NeverBooted = true })
+	vm, err := vmdir.Load(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &machine{vm: vm}
+	if err := os.Mkdir(filepath.Join(r.dir, vmdir.TPMDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := tpmInitialized(r.dir, m.vm); err == nil || m.vm.TPMInitialized {
+		t.Fatalf("without a state: %v, %v", m.vm.TPMInitialized, err)
+	}
+	if err := os.WriteFile(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tpmInitialized(r.dir, m.vm); err != nil || !m.vm.TPMInitialized {
+		t.Fatalf("with a state: %v, %v", m.vm.TPMInitialized, err)
+	}
+	if saved, err := vmdir.Load(r.dir); err != nil || !saved.TPMInitialized {
+		t.Fatalf("vm.json: %v", err)
+	}
+}
+
+func TestBootRefusesLostTPMStateBeforeTouchingTheDisk(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) { vm.TPMInitialized = true })
+	vm, err := vmdir.Load(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, r.dir)
+	// The state went between boots: no disk, tools or QEMU are needed to
+	// refuse it.
+	if _, _, err := r.boot(context.Background(), &machine{vm: vm}, 2); err == nil || !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
+		t.Fatalf("got %v", err)
+	}
+	if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+		t.Fatalf("boot changed the directory: %v, now %v", before, after)
+	}
+}
+
 func TestSerialPortsAreReportedUnreachableUntilTheyReachQEMU(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
 	r.publishing = true
