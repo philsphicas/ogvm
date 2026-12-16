@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"syscall"
@@ -57,6 +58,8 @@ func RunIn(ctx context.Context, dir string, stdin io.Reader, limit int, name str
 	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
 	cmd.WaitDelay = time.Second
 	cmd.Dir = dir
+	// Untranslated, as callers match some of it.
+	cmd.Env = append(os.Environ(), "LC_ALL=C")
 	cmd.Stdin = stdin
 	stdout := &limitedBuffer{limit: limit, cancel: cancel}
 	stderr := &limitedBuffer{limit: maxError, cancel: cancel}

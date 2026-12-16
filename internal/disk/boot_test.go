@@ -180,7 +180,8 @@ func bootDisk(t *testing.T, dir string, env map[string]string) (string, Tools) {
 // diskEnvironment reads the GRUB environment of a disk from bootDisk.
 func diskEnvironment(t *testing.T, diskPath string, tools Tools) map[string]string {
 	t.Helper()
-	work := t.TempDir()
+	work, done := scratch(t)
+	defer done()
 	ctx := context.Background()
 	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
 		t.Fatal(err)
@@ -372,6 +373,22 @@ func TestViewChanges(t *testing.T) {
 	run, err := os.ReadFile(filepath.Join(work, "run-0"))
 	if err != nil || !bytes.Equal(run, data[viewBlock:3*viewBlock]) {
 		t.Fatalf("run-0 holds the wrong data: %v", err)
+	}
+	// Late ranges, in changed blocks or not, are cut out and written last,
+	// in their order, each after a flush.
+	late := []int64{2*viewBlock + superblockSize, superblockSize, 3 * viewBlock}
+	if commands, err = v.changes(context.Background(), late...); err != nil {
+		t.Fatal(err)
+	}
+	want = []string{
+		fmt.Sprintf("write -q -s run-0 %d %d", base+viewBlock, viewBlock+superblockSize),
+		fmt.Sprintf("write -q -s run-2 %d %d", base+2*viewBlock+2*superblockSize, viewBlock-2*superblockSize),
+		fmt.Sprintf("write -q -s run-3 %d %d", base+4*viewBlock, viewBlock),
+		"flush",
+		fmt.Sprintf("write -q -s run-1 %d %d", base+2*viewBlock+superblockSize, superblockSize),
+	}
+	if !slices.Equal(commands, want) {
+		t.Fatalf("got %q, want %q", commands, want)
 	}
 }
 

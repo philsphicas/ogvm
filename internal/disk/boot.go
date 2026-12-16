@@ -3,6 +3,7 @@ package disk
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -242,8 +243,9 @@ func dumpFile(ctx context.Context, work, source, name string, limit int64) error
 type view struct {
 	work string
 	// sums are the SHA-256s of the partition's blocks as read from the
-	// disk: only blocks that changed since are written back.
-	sums [][sha256.Size]byte
+	// disk: only blocks that changed since are written back. next are the
+	// copy's, as changes last saw it: the disk's once that is written.
+	sums, next [][sha256.Size]byte
 }
 
 // viewBlock is the unit in which a view is compared and written back.
@@ -274,18 +276,41 @@ func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, e
 	}); err != nil {
 		return nil, err
 	}
-	// e2fsck -p replays the journal and fixes what is safe to fix. Exit
-	// status 1 means it corrected the file system, 2 that it did and a
-	// mounted system would need a reboot; both leave a usable copy.
-	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2) {
-		return v, nil
+	// e2fsck -p replays the journal and fixes what is safe to fix. It
+	// cannot open a file system whose superblock is damaged, as when a torn
+	// write broke its checksum, which would stop every start: the copy is
+	// then checked the same way from a backup superblock, at the first
+	// block of the second group for each block size, which it also writes
+	// back as the primary. Only a write of the environment writes the
+	// repairs back.
+	// These are where e2fsck itself looks for a backup, given none.
+	unopened := func(err error) bool {
+		return err != nil && !repaired(err) && strings.Contains(err.Error(), "while trying to open")
 	}
-	if err != nil {
+	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
+	if primary := err; unopened(err) {
+		for _, backup := range [][2]string{{"32768", "4096"}, {"8193", "1024"}, {"16384", "2048"}} {
+			if _, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", "-b", backup[0], "-B", backup[1], viewFile); !unopened(err) {
+				break
+			}
+		}
+		if unopened(err) {
+			// No backup either: the primary's error says why.
+			err = primary
+		}
+	}
+	if err != nil && !repaired(err) {
 		return nil, fmt.Errorf("the boot partition is damaged: %w", err)
 	}
 	return v, nil
+}
+
+// repaired reports whether e2fsck's err is its exit status 1, it corrected
+// the file system, or 2, it did and a mounted system would need a reboot:
+// both leave a usable copy.
+func repaired(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2)
 }
 
 // eachBlock calls f with each viewBlock-sized block of the file at path,
@@ -313,35 +338,75 @@ func eachBlock(ctx context.Context, path string, f func(n int, data []byte) erro
 	}
 }
 
+// superblockSize is the size of an ext4 superblock, and of a journal's.
+const superblockSize = 1024
+
 // changes writes each run of blocks of the view that differ from the disk
-// to a file in work and returns the qemu-io write commands for them.
-func (v *view) changes(ctx context.Context) ([]string, error) {
+// to a file in work and returns the qemu-io write commands for them. The
+// superblockSize bytes at each of late's offsets, in the view, are cut out
+// of them, to be written after the rest, in late's order, each after a
+// flush of what came before.
+func (v *view) changes(ctx context.Context, late ...int64) ([]string, error) {
 	var commands []string
+	deferred := make([]string, len(late))
 	var run []byte
-	first := 0
+	// at is the run's offset in the view.
+	var at int64
+	files := 0
+	write := func(offset int64, data []byte) (string, error) {
+		name := fmt.Sprintf("run-%d", files)
+		files++
+		if err := os.WriteFile(filepath.Join(v.work, name), data, 0o600); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("write -q -s %s %d %d", name, model.BootStart*512+offset, len(data)), nil
+	}
 	flush := func() error {
 		if len(run) == 0 {
 			return nil
 		}
-		name := fmt.Sprintf("run-%d", len(commands))
-		if err := os.WriteFile(filepath.Join(v.work, name), run, 0o600); err != nil {
+		command, err := write(at, run)
+		if err != nil {
 			return err
 		}
-		commands = append(commands, fmt.Sprintf("write -q -s %s %d %d",
-			name, model.BootStart*512+int64(first)*viewBlock, len(run)))
-		run = nil
+		commands, run = append(commands, command), nil
 		return nil
 	}
+	order := make([]int, len(late))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int { return cmp.Compare(late[a], late[b]) })
 	n := 0
+	v.next = v.next[:0]
 	err := eachBlock(ctx, filepath.Join(v.work, viewFile), func(i int, data []byte) error {
 		n++
-		if i < len(v.sums) && sha256.Sum256(data) == v.sums[i] {
+		sum := sha256.Sum256(data)
+		v.next = append(v.next, sum)
+		if i < len(v.sums) && sum == v.sums[i] {
 			return flush()
 		}
+		start := int64(i) * viewBlock
 		if len(run) == 0 {
-			first = i
+			at = start
 		}
-		run = append(run, data...)
+		from := 0
+		for _, j := range order {
+			k := int(late[j] - start)
+			if k < from || k+superblockSize > viewBlock {
+				continue
+			}
+			run = append(run, data[from:k]...)
+			if err := flush(); err != nil {
+				return err
+			}
+			command, err := write(late[j], data[k:k+superblockSize])
+			if err != nil {
+				return err
+			}
+			deferred[j], from, at = command, k+superblockSize, late[j]+superblockSize
+		}
+		run = append(run, data[from:]...)
 		return nil
 	})
 	if err != nil {
@@ -353,7 +418,47 @@ func (v *view) changes(ctx context.Context) ([]string, error) {
 	if err := flush(); err != nil {
 		return nil, err
 	}
+	for _, command := range deferred {
+		if command != "" {
+			commands = append(commands, "flush", command)
+		}
+	}
 	return commands, nil
+}
+
+// superblocks are the offsets, in the view, of the journal's superblock,
+// if it has one, and of the primary superblock: what says that a journal
+// is to be replayed. Written last, a write cut short at any point leaves
+// the replay to do again, its blocks not lost.
+func (v *view) superblocks(ctx context.Context) ([]int64, error) {
+	stats, err := debugfs(ctx, v.work, "stats", false, 0)
+	if err != nil {
+		return nil, err
+	}
+	size, journal := 0, false
+	for _, line := range strings.Split(string(stats), "\n") {
+		if after, ok := strings.CutPrefix(line, "Block size:"); ok {
+			size, _ = strconv.Atoi(strings.TrimSpace(after))
+		}
+		if after, ok := strings.CutPrefix(line, "Journal inode:"); ok && strings.TrimSpace(after) == "8" {
+			journal = true
+		}
+	}
+	if size < superblockSize {
+		return nil, errors.New("the boot partition's block size is unknown")
+	}
+	if !journal {
+		return []int64{superblockSize}, nil
+	}
+	out, err := debugfs(ctx, v.work, "bmap <8> 0", false, 0)
+	if err != nil {
+		return nil, err
+	}
+	block, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil || block <= 0 {
+		return nil, fmt.Errorf("the journal's first block: %q", out)
+	}
+	return []int64{block * int64(size), superblockSize}, nil
 }
 
 // Selection is a boot slot, chosen and checked.
@@ -588,16 +693,10 @@ func writeEnvironment(ctx context.Context, diskPath string, v *view, block []byt
 	if _, err := parseEnvironment(block); err != nil {
 		return err
 	}
-	// qemu-io runs in work: name the disk and the program absolutely.
-	diskPath, err := filepath.Abs(diskPath)
-	if err != nil {
+	// What bootView replayed or repaired is written first, on its own: a
+	// write of the edit cut short then leaves no journal to replay over it.
+	if err := v.write(ctx, diskPath, tools); err != nil {
 		return err
-	}
-	qemuIO := tools.QEMUIO
-	if strings.ContainsRune(qemuIO, filepath.Separator) {
-		if qemuIO, err = filepath.Abs(qemuIO); err != nil {
-			return err
-		}
 	}
 	if err := os.WriteFile(filepath.Join(work, "grubenv"), block, 0o600); err != nil {
 		return err
@@ -621,21 +720,55 @@ func writeEnvironment(ctx context.Context, diskPath string, v *view, block []byt
 	if _, err := tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-n", viewFile); err != nil {
 		return err
 	}
-	commands, err := v.changes(ctx)
+	return v.write(ctx, diskPath, tools)
+}
+
+// write writes the copy's changes to the disk, in the order changes gives
+// and with the superblocks last, after which the copy is the disk's.
+func (v *view) write(ctx context.Context, diskPath string, tools Tools) error {
+	// qemu-io runs in work: name the disk and the program absolutely.
+	diskPath, err := filepath.Abs(diskPath)
+	if err != nil {
+		return err
+	}
+	qemuIO := tools.QEMUIO
+	if strings.ContainsRune(qemuIO, filepath.Separator) {
+		if qemuIO, err = filepath.Abs(qemuIO); err != nil {
+			return err
+		}
+	}
+	late, err := v.superblocks(ctx)
+	if err != nil {
+		return err
+	}
+	commands, err := v.changes(ctx, late...)
 	if err != nil || len(commands) == 0 {
 		return err
 	}
-	args := []string{"-f", "qcow2"}
-	for _, c := range commands {
-		args = append(args, "-c", c)
-	}
 	// Everything before the write works on the copy in work; once started,
-	// the write is never cut short.
+	// the write is never cut short. Each phase, up to a flush, is one
+	// qemu-io, which goes on to its next command after a failed one: a
+	// phase starts only once the one before it is done.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	_, err = tool.RunIn(context.WithoutCancel(ctx), work, nil, 0, qemuIO, append(args, diskPath)...)
-	return err
+	var phase []string
+	for _, c := range append(commands, "flush") {
+		if c != "flush" {
+			phase = append(phase, "-c", c)
+			continue
+		}
+		if len(phase) == 0 {
+			continue
+		}
+		args := append(append([]string{"-f", "qcow2"}, phase...), "-c", "flush", diskPath)
+		if _, err := tool.RunIn(context.WithoutCancel(ctx), v.work, nil, 0, qemuIO, args...); err != nil {
+			return err
+		}
+		phase = nil
+	}
+	v.sums = slices.Clone(v.next)
+	return nil
 }
 
 // Restore undoes the boot attempt that Prepare recorded, for a guest that
