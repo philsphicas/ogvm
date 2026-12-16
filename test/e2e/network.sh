@@ -83,10 +83,12 @@ status() {
 	printf '%s' "$snap" | jq -e "$1" >/dev/null
 }
 # fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
-# a run other than RUN, shows that run over or its provisioning failed.
+# a run other than RUN, shows that run over or its provisioning failed, or
+# is stale: three heartbeats old, as a killed runner leaves it.
 fatal() {
-	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed")' >/dev/null 2>&1; then
-		fail "og1's run is over, or its provisioning failed: $(printf '%s' "$1" | jq -c '{state, error, provisioning}')"
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or
+		(.state == "running" and (.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds))' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
 }
 # over: fatal for og1's status snapshot, if there is one yet.

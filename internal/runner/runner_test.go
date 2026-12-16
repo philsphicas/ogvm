@@ -1054,6 +1054,37 @@ func TestProvisioningOutcomesArePublished(t *testing.T) {
 	}
 }
 
+func TestLinksEndedTakesTheLastStates(t *testing.T) {
+	r, log := testRunner(t, map[string]string{})
+	r.publishing = true
+	// As last seen: present. The watcher, in this namespace, finds no net1.
+	m := &machine{ports: []port{{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true,
+		state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}}}}
+	m.links = netwire.Watch([]string{"net1"}, "unwired", func(string, ...any) {})
+	r.linksEnded(m)
+	if m.linksLost {
+		t.Fatal("lost while the connection is open")
+	}
+	for deadline := time.Now().Add(5 * time.Second); m.links.States() == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no states")
+		}
+	}
+	m.links.Close()
+	r.linksEnded(m)
+	r.linksEnded(m)
+	s, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || s.Ports[0].Present || s.Ports[0].Linked {
+		t.Fatalf("%+v", s)
+	}
+	if n := strings.Count(log.String(), "no longer followed"); n != 1 {
+		t.Fatalf("warned %d times: %q", n, log.String())
+	}
+}
+
 func TestLostLinksArePublished(t *testing.T) {
 	r, log := testRunner(t, map[string]string{})
 	r.publishing = true

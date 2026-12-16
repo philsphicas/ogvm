@@ -37,6 +37,16 @@ func TestShowJSONPrintsTheStatus(t *testing.T) {
 	if err := showJSON(&out, dir); err == nil || !strings.Contains(err.Error(), "no ogvm has run it") {
 		t.Fatalf("without a status: %v", err)
 	}
+	// Another program's.
+	if err := os.WriteFile(filepath.Join(dir, vmdir.StatusFile), []byte(`{"provisioning_state":"complete"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := showJSON(&out, dir); err == nil || !strings.Contains(err.Error(), "not an ogvm status") || out.Len() != 0 {
+		t.Fatalf("another program's status: %v, printed %q", err, out.String())
+	}
+	if err := os.Remove(filepath.Join(dir, vmdir.StatusFile)); err != nil {
+		t.Fatal(err)
+	}
 	if err := vmdir.WriteStatus(dir, &vmdir.Status{State: vmdir.StateRunning, ProvisioningState: vmdir.ProvisioningComplete}); err != nil {
 		t.Fatal(err)
 	}

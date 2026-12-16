@@ -197,7 +197,13 @@ func ReadStatusData(dir string) (*Status, []byte, error) {
 		return nil, nil, err
 	}
 	var s Status
-	return &s, data, json.Unmarshal(data, &s)
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, nil, err
+	}
+	if s.Program != statusProgram {
+		return nil, nil, fmt.Errorf("%s is not an ogvm status", filepath.Join(dir, StatusFile))
+	}
+	return &s, data, nil
 }
 
 // Alive reports whether the runner that published s is still running.
