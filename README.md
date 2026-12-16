@@ -156,7 +156,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_MEMORY` | Memory in MiB for this run; default that the VM was created with, and at creation the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
-| `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model, firmware, CPUs and memory (`OGVM_MODEL`, `OGVM_FIRMWARE`, `OGVM_CPUS` and `OGVM_MEMORY` may only repeat them; in a firmware image, it must be of the image's bundle) and its own instance ID, so its own MAC addresses; an OM2200 clone keeps the golden image's serial number, which its disk encryption keys are sealed to. First-boot provisioning is as for any VM, and also gives the clone its own SSH keys, HTTPS certificate and machine ID; with provisioning opted out, it keeps the golden image's. |
+| `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model and firmware and is created with its CPUs and memory (when creating it, `OGVM_MODEL`, `OGVM_FIRMWARE`, `OGVM_CPUS` and `OGVM_MEMORY` may only repeat them; in a firmware image, the golden image must be of the image's bundle) and its own instance ID, so its own MAC addresses; an OM2200 clone keeps the golden image's serial number (see [Golden images](#golden-images)). First-boot provisioning is as for any VM, and also gives the clone its own SSH keys, HTTPS certificate and machine ID; with provisioning opted out, it keeps the golden image's. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -565,7 +565,7 @@ prompt in about 30 seconds instead of about 2.5 minutes, and a CM8148-10G (emula
 about 2.5 minutes instead of 10 or more.
 
 **Making one.** Run ogvm on an empty directory with `OGVM_GOLDEN_MAKE=1`, the model, the
-firmware, and the CPUs and memory its clones will have. It boots the VM once and powers it
+firmware, and the CPUs and memory its clones start with. It boots the VM once and powers it
 off at its first login prompt. By then the firmware has marked its slot booted and done its
 first-boot work. ogvm then records the SHA256 of the disk and TPM state in `vm.json` and
 exits 0:
@@ -608,9 +608,11 @@ clone holds the golden image's lock shared. A clone stores only what it writes: 
 15 MiB per boot on an OM2200, a few hundred MiB on a CM8100. An upgrade writes the new slot
 into the clone's own disk, too.
 
-The golden image fixes a clone's model, firmware, CPUs and memory: `OGVM_MODEL`,
-`OGVM_FIRMWARE`, `OGVM_CPUS` and `OGVM_MEMORY` may be unset or repeat them. This ogvm's
-asset store must have the QEMU, BIOS and kernels the golden image pins.
+A clone has the golden image's model, firmware and BIOS, and is created with its CPUs and
+memory: when creating it, `OGVM_MODEL`, `OGVM_FIRMWARE`, `OGVM_CPUS` and `OGVM_MEMORY` may
+be unset or repeat them. Later runs may change its CPUs and memory as for any VM (see
+[Configuration](#configuration)), unless it is on the legacy OM2200 BIOS. This ogvm's asset
+store must have the QEMU, BIOS and kernels the golden image pins.
 
 **What clones share.** Each clone has its own instance ID, so its own MAC addresses, and is
 provisioned on its first boot like any new VM, from its own settings: root password,
@@ -622,11 +624,11 @@ keep the golden image's machine ID until the clone next boots.
 A clone with provisioning opted out (`OGVM_ROOT_PASSWORD=`) keeps the golden image's.
 Clones share:
 
-- On OM2200, the golden image's serial number. The firmware seals its disk encryption keys
-  in the TPM to measurements that include the BIOS's SMBIOS tables, which hold the serial
-  number, CPUs and memory, so a clone with another serial number could not unseal them.
-  This is also why a clone keeps the golden image's CPUs and memory. A CM8100 clone has its
-  own serial number.
+- On OM2200, the golden image's serial number. On the legacy BIOS (see
+  [The OM2200 BIOS](#the-om2200-bios)), the firmware sealed its disk keys against SMBIOS
+  tables that hold the serial number, CPUs and memory, so a clone with another serial
+  number, or other CPUs or memory, could not unseal them. A CM8100 clone has its own serial
+  number.
 - The software TPM's identity, such as its endorsement key, since its state is copied.
 - Anything else the firmware made on its first boot and does not make again.
 
