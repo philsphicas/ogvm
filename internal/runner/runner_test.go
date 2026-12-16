@@ -811,6 +811,15 @@ func TestFirmware(t *testing.T) {
 	if got, err := r.firmware(); err != nil || got != given {
 		t.Fatalf("a symlink: %v %v", got, err)
 	}
+	// A dangling one says what is wrong with it.
+	dangling := filepath.Join(dir, "dangling.raucb")
+	if err := os.Symlink(filepath.Join(dir, "gone.raucb"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: dangling})
+	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("a dangling symlink: %v", err)
+	}
 	// With one, it is the default, and OGVM_FIRMWARE may name only it.
 	bakedFirmware = write("baked.raucb", "bundle")
 	r, _ = testRunner(t, map[string]string{})

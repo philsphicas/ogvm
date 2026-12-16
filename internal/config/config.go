@@ -164,12 +164,17 @@ func validPassword(password string) error {
 }
 
 // FirmwareFile is the bundle that OGVM_FIRMWARE names, with symlinks
-// resolved if it can be; opening it reports why not.
-func (s Settings) FirmwareFile() string {
-	if path, err := filepath.EvalSymlinks(s.Firmware); err == nil {
-		return path
+// resolved. One that is not there is left for opening it to report.
+func (s Settings) FirmwareFile() (string, error) {
+	path, err := filepath.EvalSymlinks(s.Firmware)
+	if err == nil {
+		return path, nil
 	}
-	return s.Firmware
+	if _, lerr := os.Lstat(s.Firmware); lerr != nil {
+		return s.Firmware, nil
+	}
+	// A dangling or looping symlink.
+	return "", fmt.Errorf("%s: %w", EnvFirmware, err)
 }
 
 // LoadStartupConfig returns the startup config that OGVM_STARTUP_CONFIG
