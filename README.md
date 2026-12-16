@@ -812,9 +812,11 @@ container restart. With `OGVM_UPGRADE`, one clone also upgrades. Throughout, it 
 that the golden image is unchanged:
 
 ```sh
-IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/bundle.raucb [OGVM_MODEL=CM8148-10G] \
-  [OGVM_UPGRADE=/path/to/newer.raucb] test/e2e/golden.sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/bundle.raucb test/e2e/golden.sh
 ```
+
+It tests an OM2248-10G; set `OGVM_MODEL=CM8148-10G` (with a CM8100 bundle) for a CM8100,
+and `OGVM_UPGRADE=/path/to/newer.raucb` to upgrade a clone.
 
 The tests bind-mount `OGVM_FIRMWARE`; with `IMAGE` set to a firmware image, it must be
 that image's bundle.

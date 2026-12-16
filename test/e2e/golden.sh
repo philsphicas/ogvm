@@ -163,7 +163,8 @@ if [ -z "$disk_sum" ] || [ -z "$tpm_sum" ]; then fail "the golden image recorded
 sudo cp "$golden/vm.json" "$work/golden.json"
 docker run --rm --entrypoint ogvm -v "$golden:/data:ro" "$IMAGE" show /data >"$work/golden.show" 2>&1 || true
 grep -q '^Golden image  *made ' "$work/golden.show" || fail "ogvm show does not report the golden image: $(cat "$work/golden.show")"
-if docker run --rm --device /dev/kvm -v "$golden:/data:ro" "$IMAGE" >"$work/run.log" 2>&1; then
+# It must be refused at once; if it ran, the cleanup removes it.
+if timeout 120 docker run --rm --name "$maker" --device /dev/kvm -v "$golden:/data:ro" "$IMAGE" >"$work/run.log" 2>&1; then
 	fail "the golden image ran"
 fi
 grep -q 'is a golden image, which never runs' "$work/run.log" || fail "running the golden image: $(cat "$work/run.log")"
