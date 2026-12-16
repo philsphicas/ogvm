@@ -837,13 +837,19 @@ func TestPrepareKilledDuringItsWrite(t *testing.T) {
 		t.Fatalf("imap: %q, %v", out, err)
 	}
 	size := int64(blockSize(t, work))
-	copied, err := os.ReadFile(filepath.Join(work, viewFile))
+	contents := make([]byte, size)
+	f, err := os.Open(filepath.Join(work, viewFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = f.ReadAt(contents, block*size)
+	f.Close()
 	done()
 	if err != nil {
 		t.Fatal(err)
 	}
 	// As the guest last committed it, before the edit.
-	journalBlock(t, diskPath, tools, block, copied[block*size:(block+1)*size])
+	journalBlock(t, diskPath, tools, block, contents)
 	original, err := os.ReadFile(diskPath)
 	if err != nil {
 		t.Fatal(err)
