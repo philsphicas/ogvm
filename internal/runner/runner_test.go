@@ -108,24 +108,21 @@ func TestConsoleDir(t *testing.T) {
 	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
 		t.Fatal(got, ports)
 	}
-	// In a container, /consoles/NODE if /consoles or /consoles/NODE is a
-	// mount; else DIR/consoles, where the serial ports are empty jacks:
-	// nothing outside could reach them.
+	// In a container, /consoles/NODE if there is a /consoles, which only a
+	// mount makes; else DIR/consoles, where the serial ports are empty
+	// jacks: nothing outside could reach them.
 	r.inContainer = true
-	t.Cleanup(func() { readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") } })
-	root := "22 1 0:21 / / rw - overlay overlay rw\n"
-	for extra, want := range map[string]string{
-		"": filepath.Join(r.dir, "consoles"),
-		"30 22 8:1 /lab/consoles /consoles rw - ext4 /dev/sda1 rw\n":         "/consoles/og1",
-		"30 22 8:1 /lab/consoles/og1 /consoles/og1 rw - ext4 /dev/sda1 rw\n": "/consoles/og1",
-		// Another node's directory is no mount of this one's.
-		"30 22 8:1 /lab/consoles/og2 /consoles/og2 rw - ext4 /dev/sda1 rw\n": filepath.Join(r.dir, "consoles"),
-	} {
-		readMountinfo = func() ([]byte, error) { return []byte(root + extra), nil }
-		got, ports, err := r.consoleDir()
-		if err != nil || got != want || ports != (want == "/consoles/og1") {
-			t.Errorf("%q: %s, ports %v, %v", extra, got, ports, err)
-		}
+	saved := containerConsoles
+	t.Cleanup(func() { containerConsoles = saved })
+	containerConsoles = filepath.Join(t.TempDir(), "consoles")
+	if got, ports, err := r.consoleDir(); err != nil || got != filepath.Join(r.dir, "consoles") || ports {
+		t.Fatal(got, ports, err)
+	}
+	if err := os.Mkdir(containerConsoles, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, ports, err := r.consoleDir(); err != nil || got != filepath.Join(containerConsoles, "og1") || !ports {
+		t.Fatal(got, ports, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "/somewhere"})
 	r.inContainer = true
@@ -136,56 +133,6 @@ func TestConsoleDir(t *testing.T) {
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "consoles"})
 	if got, _, _ := r.consoleDir(); !filepath.IsAbs(got) {
 		t.Fatal(got)
-	}
-}
-
-func TestUnusedConsoles(t *testing.T) {
-	r, _ := testRunner(t, map[string]string{})
-	saved := containerConsoles
-	t.Cleanup(func() {
-		containerConsoles = saved
-		readMountinfo = func() ([]byte, error) { return os.ReadFile("/proc/self/mountinfo") }
-	})
-	containerConsoles = filepath.Join(t.TempDir(), "consoles")
-	readMountinfo = func() ([]byte, error) { return []byte("22 1 0:21 / / rw - overlay overlay rw\n"), nil }
-	r.inContainer = true
-	// No /consoles: nothing to say.
-	if got := r.unusedConsoles(false); got != "" {
-		t.Fatal(got)
-	}
-	if err := os.Mkdir(containerConsoles, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	// A /consoles that is not a mount, or cannot be checked, is reported.
-	if got := r.unusedConsoles(false); !strings.Contains(got, "is not a mount point") || !strings.Contains(got, "empty jacks") {
-		t.Fatal(got)
-	}
-	readMountinfo = func() ([]byte, error) { return nil, os.ErrPermission }
-	if got := r.unusedConsoles(false); !strings.Contains(got, "cannot be checked") {
-		t.Fatal(got)
-	}
-	// Used, or natively: nothing to say.
-	if r.unusedConsoles(true) != "" {
-		t.Fatal("warned about consoles in use")
-	}
-	r.inContainer = false
-	if r.unusedConsoles(false) != "" {
-		t.Fatal("warned natively")
-	}
-}
-
-func TestMounted(t *testing.T) {
-	mountinfo := []byte(`22 1 0:21 / / rw,relatime - overlay overlay rw
-36 22 8:1 /home/me/lab/clab-x/consoles /consoles rw,relatime - ext4 /dev/sda1 rw
-37 22 8:1 /home/me/my\040lab /my\040lab rw,relatime - ext4 /dev/sda1 rw
-` +
-		// mountinfo escapes only ASCII whitespace.
-		"38 36 8:1 /home/me/my\u00a0lab/consoles /consoles/og2 rw,relatime - ext4 /dev/sda1 rw\n")
-	if !mounted(mountinfo, "/consoles", "/consoles/og1") || !mounted(mountinfo, "/my lab") || !mounted(mountinfo, "/consoles/og2") {
-		t.Fatal("a mount was missed")
-	}
-	if mounted(mountinfo, "/data", "/consoles/og1") {
-		t.Fatal("a directory counted as a mount")
 	}
 }
 
@@ -459,16 +406,12 @@ func TestMakeReachable(t *testing.T) {
 	if info, _ := os.Stat(filepath.Join(dir, "a")); info.Mode().Perm() != 0o700 {
 		t.Fatalf("an existing directory became %v", info.Mode())
 	}
-	// A symlinked component is not followed.
-	private := t.TempDir()
-	if err := os.Symlink(private, filepath.Join(dir, "link")); err != nil {
+	// A file is no directory.
+	if err := os.WriteFile(filepath.Join(dir, "file"), nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := makeReachable(dir, filepath.Join(dir, "link", "c")); err == nil {
-		t.Fatal("followed a symlink")
-	}
-	if _, err := os.Stat(filepath.Join(private, "c")); err == nil {
-		t.Fatal("created a directory through a symlink")
+	if err := makeReachable(dir, filepath.Join(dir, "file")); err == nil {
+		t.Fatal("took a file for a directory")
 	}
 }
 
@@ -778,6 +721,24 @@ func TestFirmware(t *testing.T) {
 	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
 	if got, err := r.firmware(); err != nil || got != given {
 		t.Fatal(got, err)
+	}
+	// A symlink to one is followed.
+	link := filepath.Join(dir, "link.raucb")
+	if err := os.Symlink(given, link); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: link})
+	if got, err := r.firmware(); err != nil || got != given {
+		t.Fatalf("a symlink: %v %v", got, err)
+	}
+	// A dangling one says what is wrong with it.
+	dangling := filepath.Join(dir, "dangling.raucb")
+	if err := os.Symlink(filepath.Join(dir, "gone.raucb"), dangling); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = testRunner(t, map[string]string{config.EnvFirmware: dangling})
+	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "no such file") {
+		t.Fatalf("a dangling symlink: %v", err)
 	}
 	// With one, it is the default, and OGVM_FIRMWARE may name only it.
 	bakedFirmware = write("baked.raucb", "bundle")
