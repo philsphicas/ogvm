@@ -1091,6 +1091,46 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 	}
 }
 
+func TestTPMStateIsRecordedOnlyForARunnableVM(t *testing.T) {
+	// A clone from an ogvm that did not record its TPM, whose golden image
+	// is gone: refused, with vm.json as it was.
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) {
+		vm.Clone = &vmdir.Clone{Golden: filepath.Join(t.TempDir(), "gone"), InstanceID: "0123456789abcdef01234568",
+			DiskSHA256: strings.Repeat("1", 64), DiskSize: 1, DiskModTime: time.Unix(1, 0).UTC()}
+	})
+	state := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	if err := os.MkdirAll(filepath.Dir(state), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, []byte("state"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), "is a clone of it") {
+		t.Fatalf("open: %v", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("vm.json changed: %v", err)
+	}
+}
+
+func TestTPMStateMustBeWritable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can open any file")
+	}
+	path := filepath.Join(t.TempDir(), vmdir.TPMStateFile)
+	if err := os.WriteFile(path, []byte("state"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	if err := tpmState(path); err == nil || !strings.Contains(err.Error(), "cannot be opened for reading and writing") {
+		t.Fatalf("tpmState: %v", err)
+	}
+}
+
 func TestTPMInitializedIsRecordedOrTheBootFails(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
 	savedVM(t, r, func(vm *vmdir.VM) { vm.NeverBooted = true })

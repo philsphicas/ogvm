@@ -407,7 +407,7 @@ provisioning.
 | Entry | |
 |---|---|
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory at creation, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
-| `disk.qcow2`, `tpm/` | The disk and the software TPM's state, which belong together: the firmware seals its disk keys to the TPM. Once the TPM has made its state (recorded in `vm.json`), ogvm refuses to run the VM without it, before touching the disk. To back up or restore a VM, stop it and copy the whole directory. |
+| `disk.qcow2`, `tpm/` | The disk and the software TPM's state, which belong together: the firmware seals its disk keys to the TPM. Once the TPM has made its state (recorded in `vm.json`), ogvm refuses to run the VM without it, before touching the disk. To back up or restore a VM, stop it and copy the whole directory; for a clone, whose disk is an overlay on its golden image's, keep the golden image too, at the same path and with its disk's modification time (as `cp -a` does). |
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |

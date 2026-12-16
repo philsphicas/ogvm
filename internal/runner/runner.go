@@ -353,15 +353,16 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	if err := checkTPM(r.dir, vm); err != nil {
 		return nil, err
 	}
-	// A VM from an ogvm that did not record it: recorded now, as the
-	// evidence it may have been inferred from, such as a boot's log, can go.
-	if !vm.TPMInitialized && tpmState(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)) == nil {
-		if err := tpmInitialized(r.dir, vm); err != nil {
+	if vm.Clone != nil {
+		if err := r.checkClone(vm); err != nil {
 			return nil, err
 		}
 	}
-	if vm.Clone != nil {
-		if err := r.checkClone(vm); err != nil {
+	// A VM from an ogvm that did not record it: recorded now, once the VM
+	// is known to be runnable, as the evidence it may have been inferred
+	// from, such as a boot's log, can go.
+	if !vm.TPMInitialized && tpmState(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)) == nil {
+		if err := tpmInitialized(r.dir, vm); err != nil {
 			return nil, err
 		}
 	}
@@ -388,12 +389,17 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 		path, err)
 }
 
-// tpmState checks the TPM state at path: a non-empty regular file.
+// tpmState checks the TPM state at path: a non-empty regular file, which
+// swtpm, running as ogvm does, can read and write.
 func tpmState(path string) error {
 	info, err := os.Lstat(path)
 	switch {
 	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
-		return nil
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("it cannot be opened for reading and writing: %w", err)
+		}
+		return f.Close()
 	case err == nil && info.Mode().IsRegular():
 		return errors.New("it is empty")
 	case err == nil:
