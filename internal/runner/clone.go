@@ -19,6 +19,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
+// maxTPMState bounds the software TPM's state, a few KiB.
+const maxTPMState = 16 << 20
+
 // openGolden takes a shared hold on the golden image in dir, for as long as
 // the returned lock is open, and returns it, made.
 func openGolden(dir string) (*os.File, *vmdir.VM, error) {
@@ -183,7 +186,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		return nil, fmt.Errorf("the golden image %s has changed since it was made: its disk is not the one it was made with", s.Golden)
 	}
 	tpmCopy := filepath.Join(work, vmdir.TPMStateFile)
-	sum, err = fsutil.CopyRegular(filepath.Join(s.Golden, vmdir.TPMDir, vmdir.TPMStateFile), tpmCopy, maxGoldenFile, 0o600)
+	sum, err = fsutil.CopyRegular(filepath.Join(s.Golden, vmdir.TPMDir, vmdir.TPMStateFile), tpmCopy, maxTPMState, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("the golden image: %w", err)
 	}
