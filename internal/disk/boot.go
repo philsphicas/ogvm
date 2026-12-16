@@ -277,11 +277,16 @@ func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, e
 	// e2fsck -p replays the journal and fixes what is safe to fix. It
 	// cannot open a file system whose superblock is damaged, as when a torn
 	// write broke its checksum, which would stop every start: the copy is
-	// then repaired from a backup superblock. Only a write of the
-	// environment writes the repairs back.
+	// then checked the same way from a backup superblock, at the first
+	// block of the second group for each block size, which it also writes
+	// back as the primary. Only a write of the environment writes the
+	// repairs back.
 	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
-	if err != nil && !repaired(err) && strings.Contains(err.Error(), "while trying to open") {
-		_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-y", viewFile)
+	for _, backup := range [][2]string{{"32768", "4096"}, {"8193", "1024"}, {"16384", "2048"}} {
+		if err == nil || repaired(err) || !strings.Contains(err.Error(), "while trying to open") {
+			break
+		}
+		_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", "-b", backup[0], "-B", backup[1], viewFile)
 	}
 	if err != nil && !repaired(err) {
 		return nil, fmt.Errorf("the boot partition is damaged: %w", err)

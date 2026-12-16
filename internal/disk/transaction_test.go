@@ -510,7 +510,13 @@ func TestRecoverAfterATornSuperblock(t *testing.T) {
 func TestOtherDamageIsNotRepaired(t *testing.T) {
 	// Damage that e2fsck -p refuses but can open, as a corrupted inode
 	// table, is not repaired blindly: the boot partition is reported
-	// damaged.
+	// damaged, with a torn superblock too.
+	for _, torn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("torn=%v", torn), func(t *testing.T) { otherDamage(t, torn) })
+	}
+}
+
+func otherDamage(t *testing.T, torn bool) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	diskPath, _, tools := slotDisk(t, dir, booted)
@@ -532,11 +538,36 @@ func TestOtherDamageIsNotRepaired(t *testing.T) {
 	if err := writePartition(raw, model.Partition{Start: model.BootStart, Sectors: model.BootSectors}, filepath.Join(work, viewFile)); err != nil {
 		t.Fatal(err)
 	}
+	if torn {
+		// s_wtime, past its checksum, as in TestRecoverAfterATornSuperblock.
+		f, err := os.OpenFile(raw, os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b := make([]byte, 1)
+		at := int64(model.BootStart*512 + 1024 + 0x30)
+		if _, err := f.ReadAt(b, at); err != nil {
+			t.Fatal(err)
+		}
+		b[0]++
+		_, err = f.WriteAt(b, at)
+		if cerr := f.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.Remove(diskPath); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, diskPath); err != nil {
 		t.Fatal(err)
+	}
+	if torn {
+		if err := checkRaw(t, diskPath, "-p", tools); err == nil || !strings.Contains(err.Error(), "while trying to open") {
+			t.Fatalf("the torn superblock is not damage e2fsck refuses: %v", err)
+		}
 	}
 	if _, err := bootView(ctx, diskPath, t.TempDir(), tools); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Fatalf("bootView = %v", err)
