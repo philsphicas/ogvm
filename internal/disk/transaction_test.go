@@ -404,10 +404,17 @@ func TestRecoverAfterAPartialWrite(t *testing.T) {
 	if err := ownedByRoot(ctx, work, "/grub/grubenv"); err != nil {
 		t.Fatal(err)
 	}
-	commands, err := v.changes(ctx)
+	late, err := v.superblocks(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	all, err := v.changes(ctx, late...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As writeEnvironment writes them, in any order, as a host lost
+	// before a flush may leave them.
+	commands := slices.DeleteFunc(all, func(c string) bool { return c == "flush" })
 	if len(commands) < 2 {
 		t.Skipf("the write is %d run(s): nothing partial to test", len(commands))
 	}
@@ -539,33 +546,63 @@ func journaled(t *testing.T, diskPath string, tools Tools, name, data string) {
 	ctx := context.Background()
 	work, done := scratch(t)
 	defer done()
-	v, err := bootView(ctx, diskPath, work, tools)
-	if err != nil {
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
 		t.Fatal(err)
 	}
 	out, err := debugfs(ctx, work, "bmap "+name+" 0", false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	stats, err := debugfs(ctx, work, "stats", false, 0)
+	block, err := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
 	if err != nil {
 		t.Fatal(err)
 	}
-	size := 0
-	for _, line := range strings.Split(string(stats), "\n") {
-		if after, ok := strings.CutPrefix(line, "Block size:"); ok {
-			size, _ = strconv.Atoi(strings.TrimSpace(after))
-		}
+	contents := make([]byte, blockSize(t, work))
+	copy(contents, data)
+	journalBlock(t, diskPath, tools, block, contents)
+	// On the disk, only the journal has it.
+	if out, err := debugfs(ctx, extracted(t, diskPath, tools), "cat "+name, false, 0); err != nil || string(out) == data {
+		t.Fatalf("the change is not only in the journal: %q, %v", out, err)
 	}
-	block := make([]byte, size)
-	copy(block, data)
-	if err := os.WriteFile(filepath.Join(work, "block"), block, 0o600); err != nil {
+}
+
+// blockSize is the block size of the boot partition copy in work.
+func blockSize(t *testing.T, work string) int {
+	t.Helper()
+	stats, err := debugfs(context.Background(), work, "stats", false, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
-	script := fmt.Sprintf("jo\njw -b %s block\njc\n", strings.TrimSpace(string(out)))
+	for _, line := range strings.Split(string(stats), "\n") {
+		if after, ok := strings.CutPrefix(line, "Block size:"); ok {
+			if size, err := strconv.Atoi(strings.TrimSpace(after)); err == nil {
+				return size
+			}
+		}
+	}
+	t.Fatal("no block size")
+	return 0
+}
+
+// journalBlock commits contents for the boot partition's block to its
+// journal, and only there.
+func journalBlock(t *testing.T, diskPath string, tools Tools, block int64, contents []byte) {
+	t.Helper()
+	ctx := context.Background()
+	work, done := scratch(t)
+	defer done()
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "block"), contents, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	script := fmt.Sprintf("jo\njw -b %d block\njc\n", block)
 	if _, err := tool.RunIn(ctx, work, strings.NewReader(script), 0, "debugfs", "-w", "-f", "-", viewFile); err != nil {
 		t.Fatal(err)
 	}
+	// Written as is, as the guest's kernel would leave it.
 	commands, err := v.changes(ctx)
 	if err != nil || len(commands) == 0 {
 		t.Fatalf("changes %v, %v", commands, err)
@@ -577,10 +614,6 @@ func journaled(t *testing.T, diskPath string, tools Tools, name, data string) {
 	}
 	if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, append(args, abs)...); err != nil {
 		t.Fatal(err)
-	}
-	// On the disk, only the journal has it.
-	if out, err := debugfs(ctx, extracted(t, diskPath, tools), "cat "+name, false, 0); err != nil || string(out) == data {
-		t.Fatalf("the change is not only in the journal: %q, %v", out, err)
 	}
 }
 
@@ -782,47 +815,99 @@ func TestAFailedPhaseOfAWriteStopsIt(t *testing.T) {
 }
 
 func TestPrepareKilledDuringItsWrite(t *testing.T) {
-	// Prepare's own write, through a qemu-io that checks the attempt is
-	// recorded first, writes only its first run of blocks, and dies.
+	// Prepare's writes, through a qemu-io that checks the attempt is
+	// recorded first, die after each of their calls but the last. The
+	// guest left a journal whose metadata the edit changes: the block of
+	// the GRUB environment's inode.
 	if err := tool.Require("qemu-io"); err != nil {
 		t.Skip(err)
 	}
 	ctx := context.Background()
-	dir := t.TempDir()
-	diskPath, cert, tools := slotDisk(t, dir, booted)
-	rundir := filepath.Join(dir, "run")
-	if err := os.Mkdir(rundir, 0o700); err != nil {
+	diskPath, cert, tools := slotDisk(t, t.TempDir(), booted)
+	work, done := scratch(t)
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		t.Fatal(err)
+	}
+	out, err := debugfs(ctx, work, "imap /grub/grubenv", false, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var block int64
+	if _, err := fmt.Sscanf(string(out[strings.Index(string(out), "located at block"):]), "located at block %d", &block); err != nil {
+		t.Fatalf("imap: %q, %v", out, err)
+	}
+	size := int64(blockSize(t, work))
+	copied, err := os.ReadFile(filepath.Join(work, viewFile))
+	done()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// As the guest last committed it, before the edit.
+	journalBlock(t, diskPath, tools, block, copied[block*size:(block+1)*size])
+	original, err := os.ReadFile(diskPath)
+	if err != nil {
 		t.Fatal(err)
 	}
 	real, err := exec.LookPath("qemu-io")
 	if err != nil {
 		t.Fatal(err)
 	}
-	wrapper := filepath.Join(dir, "qemu-io")
-	script := fmt.Sprintf(`#!/bin/sh
+	// run prepares a copy of the disk, Prepare's on it through a qemu-io
+	// that dies after kill calls (or none), and returns the calls made.
+	run := func(t *testing.T, kill int) (string, string, string) {
+		dir := t.TempDir()
+		diskPath := filepath.Join(dir, "disk.qcow2")
+		if err := os.WriteFile(diskPath, original, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rundir := filepath.Join(dir, "run")
+		if err := os.Mkdir(rundir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		calls := filepath.Join(dir, "calls")
+		wrapper := filepath.Join(dir, "qemu-io")
+		script := fmt.Sprintf(`#!/bin/sh
 test -s %q || { echo "no attempt record" >&2; exit 3; }
-# -f qcow2 -c FIRST ... DISK: only the first command, then die.
-for disk; do :; done
-%q "$1" "$2" "$3" "$4" "$disk" || exit 4
-kill -9 $$
-`, filepath.Join(rundir, attemptFile), real)
-	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
-		t.Fatal(err)
-	}
-	killed := tools
-	killed.QEMUIO = wrapper
-	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", killed); err == nil || !strings.Contains(err.Error(), "signal: killed") {
-		t.Fatalf("Prepare = %v, not the killed write", err)
-	}
-	for _, want := range []Recovery{Undone, Untouched} {
-		if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
-			t.Fatalf("Recover = %v, %v; want %v", got, err, want)
+echo "$*" >> %q
+%q "$@" || exit 4
+test %d -eq 0 || test "$(wc -l < %q)" -lt %d || kill -9 $$
+`, filepath.Join(rundir, attemptFile), calls, real, kill, calls, kill)
+		if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+			t.Fatal(err)
 		}
-		if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
-			t.Fatalf("the environment is %v, want %v", env, booted)
+		killed := tools
+		killed.QEMUIO = wrapper
+		_, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", killed)
+		if kill > 0 && (err == nil || !strings.Contains(err.Error(), "signal: killed")) {
+			t.Fatalf("Prepare = %v, not the killed write", err)
+		} else if kill == 0 && err != nil {
+			t.Fatal(err)
 		}
+		data, _ := os.ReadFile(calls)
+		return diskPath, rundir, string(data)
 	}
-	if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
-		t.Fatalf("the next Prepare = %+v, %v", next, err)
+	_, _, all := run(t, 0)
+	n := strings.Count(all, "\n")
+	if n < 3 {
+		t.Fatalf("Prepare made %d calls: %q", n, all)
+	}
+	for kill := 1; kill < n; kill++ {
+		t.Run(fmt.Sprintf("killed after %d of %d", kill, n), func(t *testing.T) {
+			diskPath, rundir, _ := run(t, kill)
+			for _, want := range []Recovery{Undone, Untouched} {
+				if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
+					t.Fatalf("Recover = %v, %v; want %v", got, err, want)
+				}
+				if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
+					t.Fatalf("the environment is %v, want %v", env, booted)
+				}
+			}
+			if err := checkRaw(t, diskPath, "-n", tools); err != nil {
+				t.Fatalf("the boot partition after recovery: %v", err)
+			}
+			if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
+				t.Fatalf("the next Prepare = %+v, %v", next, err)
+			}
+		})
 	}
 }
