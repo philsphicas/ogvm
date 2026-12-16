@@ -398,6 +398,14 @@ provisioning then ends, and ogvm warns that the guest may hold part of the start
 as `ogvm show` reports. Recreate the VM to apply it whole, or, as root, restore the saved
 configuration, if there is one, with `ogcli restore /etc/ogvm-before-startup-config`.
 
+**If the firmware's `ogcli` crashes** (a Python traceback, rather than a refusal) on the
+import or on that restore, the next boot tries once more. An import that crashes again
+is taken as a crash on that startup config: ogvm fails provisioning with the exception,
+as `ogvm show` reports, restores the configuration from before it at the next boot (the
+firmware refuses a restore after a crash until the guest reboots), and doesn't import
+that startup config again. Fix it as for a refused one. A restore that crashes again
+ends as one that fails.
+
 **Once applied** it is not applied again: the guest owns its configuration, and a changed
 `OGVM_STARTUP_CONFIG` is ignored, with a note. `ogvm show` reports the SHA256 of the
 startup config applied. The opt-out (`OGVM_ROOT_PASSWORD=`) skips it with the rest of
