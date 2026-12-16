@@ -2,16 +2,10 @@ package disk
 
 import (
 	"context"
-	"crypto"
-	"crypto/rand"
-	"crypto/rsa"
-	"crypto/sha256"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
 	"fmt"
 	"maps"
-	"math/big"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,8 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
-	"time"
 
+	"github.com/philsphicas/ogvm/internal/disk/disktest"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/tool"
 )
@@ -29,7 +23,7 @@ import (
 // boot partition with both slots' signed kernels and boot entries, as the
 // firmware has it.
 
-const testOptions = "root=PARTLABEL=rootfs quiet"
+const testOptions = disktest.Options
 
 // slotDisk makes a qcow2 disk in dir with a boot partition holding env and
 // both slots, their kernels and command lines signed with the key of the
@@ -43,80 +37,8 @@ func slotDisk(t *testing.T, dir string, env map[string]string) (string, *x509.Ce
 // mkfs.ext4's choice for 0.
 func slotDiskBlocks(t *testing.T, dir string, env map[string]string, blockSize int) (string, *x509.Certificate, Tools) {
 	t.Helper()
-	tools := Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
-	if err := tool.Require("qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"); err != nil {
-		t.Skip(err)
-	}
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "unit test only"},
-		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
-	der, err := x509.CreateCertificate(rand.Reader, template, template, &key.PublicKey, key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	cert, err := x509.ParseCertificate(der)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sign := func(data []byte) []byte {
-		sum := sha256.Sum256(data)
-		sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, sum[:])
-		if err != nil {
-			t.Fatal(err)
-		}
-		return sig
-	}
-	block, err := encodeEnvironment(env)
-	if err != nil {
-		t.Fatal(err)
-	}
-	tree := filepath.Join(dir, "tree")
-	files := map[string][]byte{"grub/grubenv": block}
-	for _, slot := range Slots {
-		kernel := []byte("the kernel of " + slot)
-		files[slot+".bin"], files[slot+".bin.sig"], files[slot+".bin.cmdline.sig"] = kernel, sign(kernel), sign([]byte(testOptions))
-		files["loader/entries/"+slot+".conf"] = fmt.Appendf(nil, "title Opengear\nversion 1.0.%c\nlinux %s.bin\noptions %s\n",
-			slot[len(slot)-1], slot, testOptions)
-	}
-	for name, data := range files {
-		path := filepath.Join(tree, name)
-		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(path, data, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	boot, raw, qcow := filepath.Join(dir, "boot.ext4"), filepath.Join(dir, "disk.raw"), filepath.Join(dir, "disk.qcow2")
-	ctx := context.Background()
-	if err := sparseFile(boot, model.BootSectors*512); err != nil {
-		t.Fatal(err)
-	}
-	mkfs := []string{"-q", "-F", "-d", tree}
-	if blockSize != 0 {
-		mkfs = append(mkfs, "-b", strconv.Itoa(blockSize))
-	}
-	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", append(mkfs, boot)...); err != nil {
-		t.Fatal(err)
-	}
-	if err := sparseFile(raw, (model.BootStart+model.BootSectors)*512); err != nil {
-		t.Fatal(err)
-	}
-	if err := writePartition(raw, model.Partition{Start: model.BootStart, Sectors: model.BootSectors}, boot); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, qcow); err != nil {
-		t.Fatal(err)
-	}
-	for _, path := range []string{boot, raw, tree} {
-		if err := os.RemoveAll(path); err != nil {
-			t.Fatal(err)
-		}
-	}
-	return qcow, cert, tools
+	path, cert := disktest.SlotDisk(t, dir, env, blockSize)
+	return path, cert, Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"}
 }
 
 // scratch is a work directory for one look at a disk, removed when done.
@@ -332,6 +254,48 @@ func with(env map[string]string, changes ...string) map[string]string {
 		env[changes[i]] = changes[i+1]
 	}
 	return env
+}
+
+func TestRestoreReplacesAGarbledEnvironment(t *testing.T) {
+	// A runner killed in Prepare's write can leave the GRUB environment
+	// unreadable; the attempt is undone all the same.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, done := scratch(t)
+	defer done()
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "garbled"), []byte("not an environment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []string{"rm /grub/grubenv", "write garbled /grub/grubenv"} {
+		if _, err := debugfs(ctx, work, request, true, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.write(ctx, diskPath, tools); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MarkedGood(ctx, diskPath, rundir, s.Slot, tools); err == nil {
+		t.Fatal("the environment is not garbled")
+	}
+	if err := s.Restore(ctx, diskPath, rundir, tools); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
+		t.Fatalf("the environment is %v, want %v", env, booted)
+	}
 }
 
 func TestRecoverInterruptedDuringARecovery(t *testing.T) {

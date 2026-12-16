@@ -206,8 +206,11 @@ log "waiting for the password change"
 end=$(($(date +%s) + 2400))
 until vm_json_has '"pending_root_password"'; do
 	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the password change"
-	if vm_json_has '"root_password"'; then fail "the password change was done before it could be interrupted"; fi
-	over
+	# Done already: the password is recorded, or, once provisioning is
+	# complete, cleared again.
+	if vm_json_has '"root_password"' || status '.provisioning_state == "complete"'; then
+		fail "the password change was done before it could be interrupted"
+	fi
 	sleep 0.2
 done
 docker kill "clab-$LAB-og1" >/dev/null

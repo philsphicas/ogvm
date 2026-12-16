@@ -58,6 +58,10 @@ type VM struct {
 	// whose signature was checked: the slot keeps its trial. A vm.json
 	// from an ogvm that did not record this is taken as booted.
 	NeverBooted bool `json:"never_booted,omitempty"`
+	// TPMInitialized: the software TPM has made its state (TPMStateFile),
+	// which the guest may have sealed its disk keys to. From then on, the
+	// VM cannot run without that state.
+	TPMInitialized bool `json:"tpm_initialized,omitempty"`
 	// Provisioning records first-boot provisioning.
 	Provisioning Provisioning `json:"provisioning"`
 	// Golden is set on a golden image: a VM in its factory state, which
@@ -268,6 +272,14 @@ func NewID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b), nil
+}
+
+// NeedsTPMState reports whether vm.json shows that the VM cannot run
+// without its TPM state: its TPM was initialized or, for a VM from an ogvm
+// that did not record that, provisioning got past the guest's login.
+func (vm *VM) NeedsTPMState() bool {
+	p := vm.Provisioning
+	return vm.TPMInitialized || p.PendingRootPassword != "" || p.RootPassword != "" || p.Complete && !p.OptedOut
 }
 
 // Serial is the serial number. A clone of a golden image on the legacy

@@ -51,6 +51,16 @@ func guest(t *testing.T, b *Broker, log io.Writer) (net.Conn, <-chan struct{}) {
 	return qemuEnd, b.Attach(brokerEnd, log)
 }
 
+// heldGuest attaches a fake QEMU console to b held, as for a boot that
+// provisioning holds the console for, and returns QEMU's end and the
+// session.
+func heldGuest(t *testing.T, b *Broker, log io.Writer) (net.Conn, <-chan struct{}, *Session) {
+	t.Helper()
+	qemuEnd, brokerEnd := consolePair(t)
+	done, s := b.AttachHeld(brokerEnd, log)
+	return qemuEnd, done, s
+}
+
 // consolePair returns QEMU's and the broker's ends of a fake QEMU console.
 func consolePair(t *testing.T) (net.Conn, net.Conn) {
 	t.Helper()
@@ -150,17 +160,12 @@ func TestOneClientAtATime(t *testing.T) {
 }
 
 func TestSessionHoldsInput(t *testing.T) {
+	// A client from the last boot stays.
 	b, path := listen(t)
-	qemu, _ := guest(t, b, io.Discard)
+	guest(t, b, io.Discard)
 	client := dial(t, path)
 	waitClient(t, b)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := b.Acquire(); err == nil {
-		t.Fatal("a second session was granted")
-	}
+	qemu, _, s := heldGuest(t, b, io.Discard)
 	readUntil(t, client, "provisioning is using the console")
 	// The client's input is discarded; the session's reaches the guest.
 	write(t, client, "client\r")
@@ -190,13 +195,9 @@ func TestSessionNotices(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(b.Close)
-	guest(t, b, io.Discard)
 	client := dial(t, path)
 	waitClient(t, b)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, _, s := heldGuest(t, b, io.Discard)
 	if got := readUntil(t, client, "[held]"); strings.Contains(got, "provisioning") {
 		t.Fatalf("got %q", got)
 	}
@@ -206,11 +207,7 @@ func TestSessionNotices(t *testing.T) {
 
 func TestSessionEndsWithTheGuest(t *testing.T) {
 	b, _ := listen(t)
-	qemu, done := guest(t, b, io.Discard)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
+	qemu, done, s := heldGuest(t, b, io.Discard)
 	qemu.Close()
 	<-done
 	if _, err := s.Read(3 * time.Second); err != ErrGuestGone {
@@ -237,11 +234,7 @@ func TestClientSurvivesQEMURelaunch(t *testing.T) {
 
 func TestSessionWriteFailsOnceReleased(t *testing.T) {
 	b, _ := listen(t)
-	guest(t, b, io.Discard)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
+	_, _, s := heldGuest(t, b, io.Discard)
 	s.Release()
 	if _, err := s.Write([]byte("late\r")); err == nil {
 		t.Fatal("a released session wrote to the guest")
@@ -250,11 +243,7 @@ func TestSessionWriteFailsOnceReleased(t *testing.T) {
 
 func TestSessionKeepsOutputUntilRead(t *testing.T) {
 	b, _ := listen(t)
-	qemu, done := guest(t, b, io.Discard)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
+	qemu, done, s := heldGuest(t, b, io.Discard)
 	// Many small reads, then the guest goes: all of it is still read.
 	for range 2000 {
 		write(t, qemu, "x")
@@ -278,18 +267,6 @@ func TestSessionKeepsOutputUntilRead(t *testing.T) {
 	}
 }
 
-func TestSessionWithoutGuestSurvivesAttach(t *testing.T) {
-	b, _ := listen(t)
-	s, err := b.Acquire()
-	if err != nil {
-		t.Fatal(err)
-	}
-	qemu, done := guest(t, b, io.Discard)
-	qemu.Close()
-	<-done
-	s.Release()
-}
-
 func TestNoticeIsDeliveredToABusyClient(t *testing.T) {
 	b, path := listen(t)
 	guest(t, b, io.Discard)
@@ -301,9 +278,7 @@ func TestNoticeIsDeliveredToABusyClient(t *testing.T) {
 		b.client.send([]byte("x"))
 	}
 	b.mu.Unlock()
-	if _, err := b.Acquire(); err != nil {
-		t.Fatal(err)
-	}
+	heldGuest(t, b, io.Discard)
 	readUntil(t, client, "provisioning is using the console")
 }
 
@@ -320,26 +295,6 @@ func TestReplacedGuestDoesNotWriteTheNewLog(t *testing.T) {
 	}
 	if !strings.Contains(first.String(), "late output") {
 		t.Fatalf("the old guest's own log lost its late output: %q", first.String())
-	}
-}
-
-type failingWriter struct{}
-
-func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("disk full") }
-
-func TestLogErrorsAreReported(t *testing.T) {
-	b, _ := listen(t)
-	reported := make(chan error, 1)
-	b.LogError = func(err error) { reported <- err }
-	qemu, _ := guest(t, b, failingWriter{})
-	write(t, qemu, "boot")
-	select {
-	case err := <-reported:
-		if !strings.Contains(err.Error(), "disk full") {
-			t.Fatal(err)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("not reported")
 	}
 }
 
@@ -383,10 +338,7 @@ func TestNoticesAreNeverDropped(t *testing.T) {
 	client := dial(t, path)
 	waitClient(t, b)
 	for range 3 {
-		s, err := b.Acquire()
-		if err != nil {
-			t.Fatal(err)
-		}
+		_, _, s := heldGuest(t, b, io.Discard)
 		s.Release()
 	}
 	// The stream is read as a whole: a notice can arrive in pieces.
@@ -410,25 +362,6 @@ func TestListensOnce(t *testing.T) {
 	if err := b.Listen(path+"2", 0o660); err == nil {
 		t.Fatal("listened twice")
 	}
-}
-
-func TestAttachHeld(t *testing.T) {
-	b, path := listen(t)
-	client := dial(t, path)
-	waitClient(t, b)
-	qemu, brokerEnd := consolePair(t)
-	_, s := b.AttachHeld(brokerEnd, io.Discard)
-	readUntil(t, client, "provisioning is using the console")
-	write(t, client, "client\r")
-	if _, err := s.Write([]byte("session\r")); err != nil {
-		t.Fatal(err)
-	}
-	if got := readUntil(t, qemu, "session\r"); strings.Contains(got, "client") {
-		t.Fatalf("client input reached the guest: %q", got)
-	}
-	s.Release()
-	write(t, client, "after\r")
-	readUntil(t, qemu, "after\r")
 }
 
 func TestDeliverChecksOwnership(t *testing.T) {

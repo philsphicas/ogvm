@@ -360,12 +360,81 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	if err := r.checkIdentity(vm); err != nil {
 		return nil, err
 	}
+	// Before the boot environment, the networking or QEMU are touched.
+	if err := checkTPM(r.dir, vm); err != nil {
+		return nil, err
+	}
 	if vm.Clone != nil {
 		if err := r.checkClone(vm); err != nil {
 			return nil, err
 		}
 	}
 	return vm, nil
+}
+
+// checkTPM refuses to run vm, in dir, without the TPM state it needs: the
+// guest's disk keys are sealed to it, and a new TPM cannot unseal them.
+func checkTPM(dir string, vm *vmdir.VM) error {
+	// For a VM from an ogvm that did not record its TPM's initialization:
+	// the guest has run if it has booted (or the ogvm did not record that
+	// either), or a boot's log shows it was launched.
+	if !vm.NeedsTPMState() && vm.NeverBooted && !launched(filepath.Join(dir, vmdir.LogsDir)) {
+		return nil
+	}
+	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	err := tpmState(path)
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("this VM's software TPM has made its state (or, for a VM from an earlier ogvm, its guest may have run), but the TPM's state %s cannot be used: %v. "+
+		"The guest's disk keys may be sealed to that TPM state, so the VM may not boot without it; ogvm has not touched its disk or boot slots for this. "+
+		"Restore the TPM state that matches the disk (stop the VM and back up or restore its whole directory together), or recreate the VM",
+		path, err)
+}
+
+// tpmState checks the TPM state at path: a non-empty regular file, which
+// swtpm, running as ogvm does, can read and write, in a directory where it
+// can make its files, such as its lock.
+func tpmState(path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
+		f, err := os.OpenFile(path, os.O_RDWR, 0)
+		if err != nil {
+			return fmt.Errorf("it cannot be opened for reading and writing: %w", err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := syscall.Access(filepath.Dir(path), 3); err != nil {
+			return fmt.Errorf("its directory is not writable: %w", err)
+		}
+		lock := filepath.Join(filepath.Dir(path), ".lock")
+		if err := syscall.Access(lock, 6); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("swtpm's lock %s cannot be opened for reading and writing: %w", lock, err)
+		}
+		return nil
+	case err == nil && info.Mode().IsRegular():
+		return errors.New("it is empty")
+	case err == nil:
+		return errors.New("it is not a regular file")
+	case errors.Is(err, os.ErrNotExist):
+		return errors.New("it is missing")
+	}
+	return err
+}
+
+// launched reports whether logs (which preparation makes) show that QEMU,
+// and so the software TPM, was launched: it has a boot's serial log, or it
+// is missing or cannot be read.
+func launched(logs string) bool {
+	entries, err := os.ReadDir(logs)
+	if err != nil {
+		return true
+	}
+	return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+		return bootLog.MatchString(e.Name()) && strings.Contains(e.Name(), "-serial.log")
+	})
 }
 
 // checkIdentity refuses settings that contradict the VM's identity, and
@@ -744,7 +813,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		m.broker.HeldNotice = "\r\n[ogvm] Making a golden image: ogvm holds the console until it powers the guest off at its first login prompt; your input is discarded.\r\n"
 		m.broker.ReleasedNotice = "\r\n[ogvm] The golden image's first boot is over; the guest has stopped.\r\n"
 	}
-	m.broker.LogError = func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }
 	if err := m.broker.Listen(consoleSocket, 0o660); err != nil {
 		return fmt.Errorf("console: %w", err)
 	}
@@ -1018,6 +1086,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	r.linksEnded(m)
 	// A stop cuts the boot's preparation short, but not its write to the
 	// disk; a recorded attempt is undone at the next start.
+	// The TPM state may have gone since the last boot.
+	if err := checkTPM(r.dir, m.vm); err != nil {
+		return 0, "", err
+	}
 	sel, err := disk.Prepare(ctx, m.disk, m.rundir, m.cert, m.spec.Console, m.tools)
 	if err != nil {
 		return 0, "", err
@@ -1082,11 +1154,20 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			m.held = nil
 		}
 		var undo error
+		// The TPM state went while the guest ran: the disk is left as it
+		// is, with the attempt record, to recover once the state is back;
+		// the next boot, or start, refuses to run without it.
+		var tpmGone error
+		if ctx.Err() == nil {
+			tpmGone = checkTPM(r.dir, m.vm)
+		}
 		switch {
 		case ctx.Err() != nil:
 			// A host stop must finish within the container runtime's
 			// grace period: the attempt record stays, and the next start
 			// undoes the attempt (disk.Recover).
+		case tpmGone != nil:
+			err = errors.Join(err, tpmGone)
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
 		case stopped || retry:
@@ -1096,7 +1177,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			m.retried = retry && recovery == disk.Undone && sel.Again()
 		}
-		if undo == nil && ctx.Err() == nil {
+		if undo == nil && ctx.Err() == nil && tpmGone == nil {
 			undo = disk.Settled(m.rundir)
 		}
 		if undo != nil {
@@ -1151,12 +1232,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		func(err error) { r.logf("warning: %v; this boot's QEMU log is incomplete", err) }); err != nil {
 		return 0, "", err
 	}
-	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log"), maxSerialLog, ""); err != nil {
-		return 0, "", err
-	}
 	m.output, m.wrote = &bootOutput{}, diskUnknown
-	consoleLog := &watchedLog{watch: m.output, log: serialLog,
-		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
@@ -1209,6 +1285,21 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	defer q.Close()
+	// QEMU has connected to the TPM, which made its state as it started;
+	// the guest has not run yet. Provisioning is not running either: it
+	// starts below, and the last boot's has finished.
+	if !m.vm.TPMInitialized {
+		if err := tpmInitialized(r.dir, m.vm); err != nil {
+			return 0, "", err
+		}
+	}
+	// A serial log is evidence that the TPM made its state (launched), so
+	// it starts only now, before the guest runs.
+	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log"), maxSerialLog, ""); err != nil {
+		return 0, "", err
+	}
+	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 	// QMP calls give way to a stop.
 	call := func(command string, arguments any) (json.RawMessage, error) {
 		type reply struct {
@@ -1706,6 +1797,21 @@ func (r *runner) booted(m *machine) error {
 		return err
 	}
 	*m.vm = next
+	return nil
+}
+
+// tpmInitialized records in vm, in dir, that its TPM has made its state,
+// which must be there: from now on, the VM does not run without it.
+func tpmInitialized(dir string, vm *vmdir.VM) error {
+	if err := tpmState(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)); err != nil {
+		return fmt.Errorf("the software TPM started, but made no state: %w", err)
+	}
+	next := *vm
+	next.TPMInitialized = true
+	if err := next.Save(dir); err != nil {
+		return err
+	}
+	*vm = next
 	return nil
 }
 

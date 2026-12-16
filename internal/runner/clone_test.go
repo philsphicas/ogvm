@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,10 +28,20 @@ import (
 // qemu-io, and a BIOS, as the VM test assets pins them.
 func testStore(t *testing.T) (assets.Store, vmdir.Assets) {
 	t.Helper()
+	return testStoreWith(t, nil)
+}
+
+// testStoreWith is testStore with the QEMU build's bin also holding bins.
+func testStoreWith(t *testing.T, bins map[string][]byte) (assets.Store, vmdir.Assets) {
+	t.Helper()
 	store := assets.Store{Dir: t.TempDir()}
 	pins := vmdir.Assets{QEMU: "9.2.4-0123456789ab"}
 	build := filepath.Join(store.Dir, "qemu", pins.QEMU)
 	manifest := "# Files (SHA256)\n"
+	all := maps.Clone(bins)
+	if all == nil {
+		all = map[string][]byte{}
+	}
 	for _, name := range []string{"qemu-img", "qemu-io"} {
 		path, err := exec.LookPath(name)
 		if err != nil {
@@ -40,8 +51,11 @@ func testStore(t *testing.T) (assets.Store, vmdir.Assets) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		writeFile(t, filepath.Join(build, "bin", name), data, 0o555)
-		manifest += fmt.Sprintf("%x  bin/%s\n", sha256.Sum256(data), name)
+		all[name] = data
+	}
+	for _, name := range slices.Sorted(maps.Keys(all)) {
+		writeFile(t, filepath.Join(build, "bin", name), all[name], 0o555)
+		manifest += fmt.Sprintf("%x  bin/%s\n", sha256.Sum256(all[name]), name)
 	}
 	writeFile(t, filepath.Join(build, "share/doc/ogvm-qemu/build-manifest.txt"), []byte(manifest), 0o444)
 	pins.QEMUManifestSHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(manifest)))
