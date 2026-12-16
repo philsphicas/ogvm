@@ -1117,3 +1117,21 @@ func TestTPMInitializedIsRecordedOrTheBootFails(t *testing.T) {
 		t.Fatalf("vm.json: %v", err)
 	}
 }
+
+func TestBootRefusesLostTPMStateBeforeTouchingTheDisk(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) { vm.TPMInitialized = true })
+	vm, err := vmdir.Load(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := snapshot(t, r.dir)
+	// The state went between boots: no disk, tools or QEMU are needed to
+	// refuse it.
+	if _, _, err := r.boot(context.Background(), &machine{vm: vm}, 2); err == nil || !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
+		t.Fatalf("got %v", err)
+	}
+	if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+		t.Fatalf("boot changed the directory: %v, now %v", before, after)
+	}
+}
