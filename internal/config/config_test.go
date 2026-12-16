@@ -59,6 +59,21 @@ func TestGoldenMake(t *testing.T) {
 	}
 }
 
+func TestGolden(t *testing.T) {
+	if s, _, err := Parse(map[string]string{EnvGolden: "/golden/"}, false); err != nil || s.Golden != "/golden" {
+		t.Fatalf("%+v, %v", s, err)
+	}
+	for name, env := range map[string]map[string]string{
+		"relative":    {EnvGolden: "golden"},
+		"dot dot":     {EnvGolden: "/lab/current/../golden"},
+		"golden make": {EnvGolden: "/golden", EnvGoldenMake: "1"},
+	} {
+		if _, _, err := Parse(env, false); err == nil || !strings.Contains(err.Error(), EnvGolden) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
 func TestCheckProvisioning(t *testing.T) {
 	for name, env := range map[string]map[string]string{
 		"control character": {EnvRootPassword: "a\nb"},

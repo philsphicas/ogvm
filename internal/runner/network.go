@@ -91,7 +91,7 @@ func (r *runner) wire(m *machine) error {
 }
 
 // hello tells the privileged supervisor, if any, the ports it expects the
-// VM to have, from vm.json or OGVM_MODEL, before preparing it, so that it
+// VM to have, from vm.json, OGVM_GOLDEN's or OGVM_MODEL, before preparing it, so that it
 // can keep them quiet meanwhile. Settings that will stop the run leave
 // the container's interfaces alone.
 func (r *runner) hello() {
@@ -107,6 +107,12 @@ func (r *runner) hello() {
 			return
 		}
 		name, provisioning = vm.Model, vm.Provisioning
+	} else if r.settings.Golden != "" {
+		golden, err := loadGolden(r.settings.Golden)
+		if err != nil || r.cloneConflict(golden) != nil {
+			return
+		}
+		name = golden.Model
 	}
 	m, err := model.Lookup(name)
 	if err != nil || r.settings.CheckPorts(m) != nil {

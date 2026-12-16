@@ -118,6 +118,16 @@ func (p Pins) CurrentQEMU() QEMUBuild { return p.QEMU[len(p.QEMU)-1] }
 // CurrentBIOS is the BIOS new VMs use.
 func (p Pins) CurrentBIOS() BIOS { return p.BIOS[len(p.BIOS)-1] }
 
+// BIOSBySHA256 returns the pinned BIOS with SHA256 sum, if any.
+func (p Pins) BIOSBySHA256(sum string) (BIOS, bool) {
+	for _, b := range p.BIOS {
+		if b.SHA256 == sum {
+			return b, true
+		}
+	}
+	return BIOS{}, false
+}
+
 // CurrentKernel is the ogvm kernel a VM first booting a firmware kernel
 // of release uses.
 func (p Pins) CurrentKernel(release string) (Kernel, bool) {
