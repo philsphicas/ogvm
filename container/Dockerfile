@@ -18,7 +18,9 @@ RUN go mod download
 COPY cmd cmd
 COPY internal internal
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION}" -o /out/ogvm ./cmd/ogvm
+# The commit built, which ogvm version reports with the version.
+ARG COMMIT=
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=${VERSION} -X main.commit=${COMMIT}" -o /out/ogvm ./cmd/ogvm
 # The license notices of Go, of the modules vendored into Go (such as its
 # OpenSSL backend) and of the Go modules built into ogvm.
 RUN set -eu; \

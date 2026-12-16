@@ -300,6 +300,17 @@ func (s *session) expect(timeout, nudge time.Duration, patterns ...*regexp.Regex
 	}
 }
 
+// AwaitLoginPrompt waits, for at most timeout, for the console's login
+// prompt, without logging in: it sends only empty lines, which redraw the
+// prompt when later output has hidden it.
+func AwaitLoginPrompt(c Console, timeout time.Duration) error {
+	s := &session{c: c}
+	if _, err := s.expect(timeout, 15*time.Second, loginPrompt); err != nil {
+		return fmt.Errorf("waiting for the login prompt: %w", err)
+	}
+	return nil
+}
+
 // login logs in as root, doing the forced password change if it is still
 // pending, and leaves a root shell.
 func (s *session) login(plan Plan) error {

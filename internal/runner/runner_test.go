@@ -202,9 +202,11 @@ func TestPruneLogsKeepsWholeBoots(t *testing.T) {
 			}
 		}
 	}
-	// The oldest boot's serial log was rotated.
-	if err := os.WriteFile(filepath.Join(dir, stamps[0]+"-serial.log.1"), nil, 0o600); err != nil {
-		t.Fatal(err)
+	// The oldest boot's logs were rotated.
+	for _, suffix := range []string{"-serial.log.1", "-qemu.log.1"} {
+		if err := os.WriteFile(filepath.Join(dir, stamps[0]+suffix), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	// Someone else's files are neither boots nor removed.
 	for _, name := range []string{"zzz-notes.txt", "20250101T000000.000000Z-other.log", "20250101T000000Z-qemu.log"} {
@@ -920,4 +922,30 @@ func snapshot(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestGoldenMakeNeedsAnEmptyDirectory(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{config.EnvGoldenMake: "1"})
+	vm := testVM()
+	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
+	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+	vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+	if err := vm.Save(r.dir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.open(context.Background()); err == nil || !strings.Contains(err.Error(), config.EnvGoldenMake) {
+		t.Fatalf("a VM was taken for a golden image: %v", err)
+	}
+	// Run refuses it before it changes anything, such as the container's
+	// networking or the lock.
+	before := snapshot(t, r.dir)
+	options := Options{Dir: r.dir, Env: map[string]string{config.EnvGoldenMake: "1", config.EnvAssets: t.TempDir()}, Log: io.Discard}
+	if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), config.EnvGoldenMake) {
+		t.Fatalf("Run: %v", err)
+	}
+	if after := snapshot(t, r.dir); !maps.Equal(before, after) {
+		t.Fatalf("Run changed the directory: %v, now %v", before, after)
+	}
 }
