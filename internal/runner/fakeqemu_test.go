@@ -20,6 +20,7 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/disk/disktest"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/tool"
@@ -138,15 +139,18 @@ func fakeQEMU(args []string) int {
 		case "query-name":
 			result = map[string]string{"name": name}
 		}
-		send(map[string]any{"return": result, "id": request.ID})
-		switch request.Execute {
-		case "cont":
+		if request.Execute == "cont" {
+			// As the guest starts, before ogvm hears it has.
 			var vm struct {
 				TPMInitialized bool `json:"tpm_initialized"`
 			}
 			data, _ := os.ReadFile(filepath.Join(dir, vmdir.VMFile))
 			_ = json.Unmarshal(data, &vm)
 			logf("cont, tpm_initialized %v", vm.TPMInitialized)
+		}
+		send(map[string]any{"return": result, "id": request.ID})
+		switch request.Execute {
+		case "cont":
 			go func() {
 				select {
 				case c := <-consoles:
@@ -234,7 +238,7 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	if err := syscall.Access("/dev/kvm", 6); err != nil {
 		t.Skipf("the OM2200 needs /dev/kvm: %v", err)
 	}
-	if err := tool.Require(disktestTools...); err != nil {
+	if err := tool.Require(append([]string{"qemu-img", "qemu-io"}, disk.HostTools...)...); err != nil {
 		t.Skip(err)
 	}
 	exe, err := os.Executable()
@@ -292,11 +296,12 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	defer cancel()
 	err = Run(ctx, Options{Dir: dir, Env: map[string]string{config.EnvAssets: store.Dir}, Log: &out})
 	fake, _ := os.ReadFile(script + ".log")
+	if ctx.Err() != nil {
+		// Run takes it for a stop.
+		t.Fatalf("Run timed out: %v\nlog:\n%s\nQEMU:\n%s", err, out.String(), fake)
+	}
 	return dir, out.String(), string(fake), err
 }
-
-// disktestTools are what disktest and the runner's disk work need.
-var disktestTools = []string{"qemu-img", "qemu-io", "mkfs.ext4", "debugfs", "e2fsck"}
 
 func TestAQuietRestartWithoutDiskWritesStops(t *testing.T) {
 	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: kernelSays})
@@ -314,12 +319,14 @@ func TestARestartAfterDiskWritesFallsBack(t *testing.T) {
 	}
 }
 
+// fresh is the GRUB environment of a newly built VM: platypus_0 is on its
+// trial.
+var fresh = map[string]string{"ORDER": "platypus_0 platypus_1",
+	"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "0",
+	"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+
 func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
-	// A newly built VM: platypus_0 is on its trial.
-	trial := map[string]string{"ORDER": "platypus_0 platypus_1",
-		"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "0",
-		"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
-	_, log, qemu, err := fakeRun(t, trial, func(vm *vmdir.VM) { vm.NeverBooted = true },
+	_, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true },
 		fakeBoot{Say: "Loading...\n"}, fakeBoot{Say: "Welcome\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "platypus_0 keeps its trial; starting it again") ||
 		strings.Count(log, "booting platypus_0") != 2 || strings.Contains(log, "booting platypus_1") {
@@ -336,7 +343,7 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 
 func TestTheTPMIsRecordedBeforeTheGuestStarts(t *testing.T) {
 	// A new VM.
-	dir, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Say: "Welcome\n", Poweroff: true})
 	if err != nil || !strings.Contains(qemu, "cont, tpm_initialized true") {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
@@ -345,8 +352,8 @@ func TestTheTPMIsRecordedBeforeTheGuestStarts(t *testing.T) {
 	}
 	// Without a state made, the guest does not start.
 	t.Setenv("OGVM_FAKE_TPM_NO_STATE", "1")
-	_, log, qemu, err = fakeRun(t, booted, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Poweroff: true})
-	if err == nil || strings.Contains(qemu, "cont") {
+	_, log, qemu, err = fakeRun(t, fresh, func(vm *vmdir.VM) { vm.TPMInitialized, vm.NeverBooted = false, true }, fakeBoot{Poweroff: true})
+	if err == nil || !strings.Contains(err.Error(), "the software TPM started, but made no state") || strings.Contains(qemu, "cont") {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
 }
@@ -360,4 +367,31 @@ func TestTPMStateGoneDuringABootLeavesTheDisk(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(dir, vmdir.TmpDir, "attempt.json")); err != nil {
 		t.Fatalf("no attempt record: %v", err)
 	}
+	// And the disk as the attempt left it: platypus_0 on trial.
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); env["platypus_0_TRY"] != "1" || env["platypus_0_BOOTED"] != "0" {
+		t.Fatalf("the GRUB environment: %v", env)
+	}
+}
+
+// grubEnvironment reads the GRUB environment of the disk at path.
+func grubEnvironment(t *testing.T, path string) map[string]string {
+	t.Helper()
+	ctx := context.Background()
+	raw := filepath.Join(t.TempDir(), "boot.raw")
+	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "dd", "-f", "qcow2", "-O", "raw", "bs=1048576",
+		fmt.Sprintf("skip=%d", model.BootStart/2048), fmt.Sprintf("count=%d", (model.BootStart+model.BootSectors)/2048),
+		"if="+path, "of="+raw); err != nil {
+		t.Fatal(err)
+	}
+	out, err := tool.Run(ctx, nil, 0, "debugfs", "-R", "cat /grub/grubenv", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(k, "#") {
+			env[k] = v
+		}
+	}
+	return env
 }
