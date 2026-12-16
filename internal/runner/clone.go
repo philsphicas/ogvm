@@ -91,7 +91,11 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	if s.Firmware != "" {
-		sum, _, err := fsutil.HashRegular(s.Firmware, bundle.MaxBytes)
+		path, err := s.FirmwareFile()
+		if err != nil {
+			return nil, err
+		}
+		sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", config.EnvFirmware, err)
 		}
