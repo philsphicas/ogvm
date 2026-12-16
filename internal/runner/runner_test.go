@@ -1032,10 +1032,11 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		{"a password change started, no tpm/", func(vm *vmdir.VM) {
 			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{PendingRootPassword: "Opengear2"}
 		}, nil, false},
-		// swtpm, which leaves its files wherever it runs, never ran here:
-		// a VM prepared but never started.
 		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
-			map[string]string{vmdir.TPMDir + "/": ""}, true},
+			map[string]string{vmdir.TPMDir + "/": ""}, false},
+		{"opted out, unreadable logs/", func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
+		}, map[string]string{vmdir.LogsDir: "not a directory"}, false},
 		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
 			map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
 		{"provisioned, an empty tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},

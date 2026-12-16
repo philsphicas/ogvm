@@ -351,21 +351,13 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 // checkTPM refuses to run vm, in dir, without the TPM state it needs: the
 // guest's disk keys are sealed to it, and a new TPM cannot unseal them.
 func checkTPM(dir string, vm *vmdir.VM) error {
-	tpm := filepath.Join(dir, vmdir.TPMDir)
-	// For a VM from an ogvm that did not record its TPM's initialization,
-	// a boot's console output shows that the guest ran.
-	needed := vm.NeedsTPMState() || guestSpoke(filepath.Join(dir, vmdir.LogsDir))
-	if !needed && !vm.NeverBooted {
-		// From an ogvm that did not record whether it booted either: it
-		// did unless swtpm, which leaves its lock and state wherever it
-		// runs, never ran here.
-		entries, err := os.ReadDir(tpm)
-		needed = err != nil || len(entries) > 0
-	}
-	if !needed {
+	// For a VM from an ogvm that did not record its TPM's initialization:
+	// the guest has run if it has booted (or the ogvm did not record that
+	// either), or a boot's console output shows it.
+	if !vm.NeedsTPMState() && vm.NeverBooted && !guestSpoke(filepath.Join(dir, vmdir.LogsDir)) {
 		return nil
 	}
-	path := filepath.Join(tpm, vmdir.TPMStateFile)
+	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
 	err := tpmState(path)
 	if err == nil {
 		return nil
@@ -392,11 +384,18 @@ func tpmState(path string) error {
 	return err
 }
 
-// guestSpoke reports whether a serial log in logs has any output.
+// guestSpoke reports whether a serial log in logs has any output; logs
+// that cannot be read may.
 func guestSpoke(logs string) bool {
-	entries, _ := os.ReadDir(logs)
+	entries, err := os.ReadDir(logs)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return true
+	}
 	for _, e := range entries {
-		if info, err := e.Info(); err == nil && bootLog.MatchString(e.Name()) && strings.Contains(e.Name(), "-serial.log") && info.Mode().IsRegular() && info.Size() > 0 {
+		if !bootLog.MatchString(e.Name()) || !strings.Contains(e.Name(), "-serial.log") {
+			continue
+		}
+		if info, err := e.Info(); err != nil || info.Mode().IsRegular() && info.Size() > 0 {
 			return true
 		}
 	}
