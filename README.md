@@ -710,8 +710,10 @@ that image's bundle.
 
 A release tag, `vX.Y.Z`, publishes a candidate: the image `ghcr.io/philsphicas/ogvm:X.Y.Z`
 and a GitHub release, marked as a pre-release, with the image's `ogvm` binary (x86-64 Linux
-with glibc and OpenSSL 3), its license notices and links to the source of the image's
-assets. `candidate` names the newest release's image. The image is built for x86-64 only,
+with glibc and OpenSSL 3), its license notices, links to the source of the image's
+assets, the image's reference by digest, and the list of its OS packages as built (they
+are resolved when the image is built). `ogvm version` reports the version and the commit
+it was built from. `candidate` names the newest release's image. The image is built for x86-64 only,
 as its assets are. A version is published once: its release is never changed.
 
 Once a candidate has passed the firmware tests, the Promote workflow, run by hand with the
