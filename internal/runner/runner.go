@@ -1080,6 +1080,26 @@ const (
 	actionReboot
 )
 
+// disposition is what a boot's cleanup does with the boot attempt, as the
+// boot ended. Whatever it is, a host stop (ctx cancelled) leaves the
+// attempt for the next start to recover; the cleanup otherwise settles it
+// once it has done this.
+type disposition int
+
+const (
+	// notStarted: the guest never ran; the attempt is restored.
+	notStarted disposition = iota
+	// abandoned: the guest may have run, and the boot ended without its
+	// doing, as when ogvm stopped QEMU: the attempt is undone (Unwind).
+	abandoned
+	// retryFirst: the guest restarted before the VM's first boot finished:
+	// undone, the slot keeps its trial.
+	retryFirst
+	// ended: the guest restarted or powered off by itself: the attempt
+	// stays as the guest left it.
+	ended
+)
+
 // boot runs one QEMU launch of the guest.
 func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
 	// The supervisor's connection may have ended since the last boot.
@@ -1103,15 +1123,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// A reboot before the VM's first boot finished gives the slot its trial
 	// back (as Unwind does, if the firmware did not mark it). Read now:
 	// provisioning replaces m.vm while the guest runs.
-	neverBooted, retry := m.vm.NeverBooted, false
+	neverBooted := m.vm.NeverBooted
 	stamp := time.Now().UTC().Format("20060102T150405.000000Z")
 	logs := filepath.Join(r.dir, vmdir.LogsDir)
 	defer pruneLogs(logs, 10)
 
 	// The cleanup runs in this order: stop QEMU and swtpm; let the broker
-	// read the console to its end; wait for provisioning; then, for a guest
-	// that never ran or that the host stopped before it marked its slot,
-	// undo the boot attempt (on a host stop, at the next start).
+	// read the console to its end; wait for provisioning; then dispose of
+	// the boot attempt as the boot ended (on a host stop, at the next
+	// start).
 	var (
 		children     []*qemu.Child
 		serialLog    *logFile
@@ -1119,12 +1139,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		guestConsole net.Conn
 		attached     <-chan struct{}
 		provisioned  <-chan provisioning
-		started      bool
-		stopped      bool
+		disp         disposition
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
-		if started {
+		if disp != notStarted {
 			// Between boots, or before the run's end.
 			r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
 		}
@@ -1168,14 +1187,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// undoes the attempt (disk.Recover).
 		case tpmGone != nil:
 			err = errors.Join(err, tpmGone)
-		case !started:
+		case disp == notStarted:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
-		case stopped || retry:
+		case disp == abandoned || disp == retryFirst:
 			var recovery disk.Recovery
 			if recovery, undo = sel.Unwind(ctx, m.disk, m.rundir, m.tools); recovery == disk.TrialEnded {
 				r.logTrialEnded("this run", sel.Slot)
 			}
-			m.retried = retry && recovery == disk.Undone && sel.Again()
+			m.retried = disp == retryFirst && recovery == disk.Undone && sel.Again()
 		}
 		if undo == nil && ctx.Err() == nil && tpmGone == nil {
 			undo = disk.Settled(m.rundir)
@@ -1188,9 +1207,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 	}()
 	stop := func() (action, string, error) {
-		stopped = true
 		r.logf("stopping: QEMU and the software TPM")
 		return actionStop, sel.Slot, nil
+	}
+	// fail ends the boot with err, or as a stop if one cut it short.
+	fail := func(err error) (action, string, error) {
+		if ctx.Err() != nil {
+			return stop()
+		}
+		return 0, "", err
 	}
 	if ctx.Err() != nil {
 		return stop()
@@ -1254,10 +1279,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	if err := awaitSocket(ctx, filepath.Join(m.rundir, qemu.TPMSocket), tpm); err != nil {
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", fmt.Errorf("swtpm: %w", err)
+		return fail(fmt.Errorf("swtpm: %w", err))
 	}
 	name := machine.Name
 	// The TAPs as they are now.
@@ -1272,17 +1294,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	if err := awaitSocket(ctx, filepath.Join(m.rundir, qemu.QMPSocket), vm); err != nil {
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", fmt.Errorf("QEMU: %w (see %s)", err, processes.path)
+		return fail(fmt.Errorf("QEMU: %w (see %s)", err, processes.path))
 	}
 	q, err := openQMP(ctx, filepath.Join(m.rundir, qemu.QMPSocket), name)
 	if err != nil {
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", err
+		return fail(err)
 	}
 	defer q.Close()
 	// QEMU has connected to the TPM, which made its state as it started;
@@ -1342,20 +1358,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// A guest reboot ends QEMU, so the next boot reselects the slot.
 	if _, err := call("set-action", map[string]string{"reboot": "shutdown", "shutdown": "poweroff", "panic": "exit-failure"}); err != nil {
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", err
+		return fail(err)
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
 	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", err
+		return fail(err)
 	}
 	// The broker reads the console from before the guest starts.
 	if guestConsole, err = net.DialTimeout("unix", filepath.Join(m.rundir, qemu.SerialSocket), 3*time.Second); err != nil {
@@ -1416,18 +1426,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		var refused *qemu.Error
 		if !errors.As(err, &refused) {
 			// Without a reply, the guest may have run.
-			started, stopped = true, true
+			disp = abandoned
 		} else if notStarted := sel.NotStarted(m.rundir); notStarted != nil {
 			// The guest never ran; a record of it as started would
 			// take a new slot's trial as failed.
 			return 0, "", errors.Join(err, notStarted)
 		}
-		if ctx.Err() != nil {
-			return stop()
-		}
-		return 0, "", err
+		return fail(err)
 	}
-	started = true
+	// The guest runs: unless it ends the boot itself, the cleanup stops
+	// QEMU and undoes the attempt.
+	disp = abandoned
 	other := &vmdir.SlotStatus{Name: sel.Other.Name, FirmwareVersion: sel.Other.Version, State: sel.Other.State.Describe()}
 	r.publish(func(s *vmdir.Status) {
 		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
@@ -1447,16 +1456,23 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// follow applies the links' latest states, and their carrier. Its
 	// error, but for a stop, is QMP's refusal: QMP closing or stuck is
 	// closed, its end handled below either way.
-	follow := func() error {
-		if !r.updateLinks(m) {
-			return nil
-		}
+	// carrier sets the ports' carrier, and reports whether it did. Its
+	// error, but for a stop, is QMP's refusal: QMP closing (as when the
+	// guest resets) or stuck is ended, its end handled below either way.
+	carrier := func() (bool, error) {
 		err := r.setCarrier(m, call)
 		var refused *qemu.Error
 		if err != nil && ctx.Err() == nil && !errors.As(err, &refused) {
 			endQMP(ctx, q)
+			return false, nil
+		}
+		return err == nil, err
+	}
+	follow := func() error {
+		if !r.updateLinks(m) {
 			return nil
 		}
+		_, err := carrier()
 		return err
 	}
 	tpmDone := tpm.Done()
@@ -1479,6 +1495,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
 	for {
+		// linkErr: setting the carrier failed, which ends the boot.
 		var linkErr error
 		select {
 		case err := <-prompted:
@@ -1490,8 +1507,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				continue
 			}
 			if err != nil {
-				// QEMU is stopped by the cleanup: the attempt is undone.
-				stopped = true
 				return 0, "", fmt.Errorf("making the golden image: %w", err)
 			}
 			r.logf("golden image: the first boot reached its login prompt; powering it off")
@@ -1499,7 +1514,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				if ctx.Err() != nil {
 					return stop()
 				}
-				stopped = true
 				return 0, "", fmt.Errorf("making the golden image: powering it off: %w", err)
 			}
 			poweringOff = true
@@ -1511,7 +1525,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			press = time.NewTicker(goldenPress)
 			pressAgain = press.C
 		case <-consoleLost:
-			stopped = true
 			return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
 		case <-pressAgain:
 			// The guest may be shutting down already: QEMU may be gone.
@@ -1524,7 +1537,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				continue
 			default:
 			}
-			stopped = true
 			return 0, "", errors.New("making the golden image: the guest did not power off")
 		case <-ctx.Done():
 			return stop()
@@ -1549,23 +1561,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// The provisioning goroutine is done with vm.
 			m.provisioned = m.vm.Provisioning.Complete
 			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
-				if err := r.setCarrier(m, call); err != nil {
-					if ctx.Err() != nil {
-						return stop()
-					}
-					var refused *qemu.Error
-					if !errors.As(err, &refused) {
-						// QMP is closing, as when the guest resets
-						// now, or stuck: its end is handled below
-						// either way.
-						endQMP(ctx, q)
-						continue
-					}
-					// QEMU is stopped by the cleanup: the attempt is undone.
-					stopped = true
-					return 0, "", err
+				set, err := carrier()
+				if set {
+					r.logf("%s: the link has carrier", m.hold)
 				}
-				r.logf("%s: the link has carrier", m.hold)
+				linkErr = err
 			}
 		case <-tpmDone:
 			tpmDone = nil
@@ -1574,13 +1574,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 		case <-tpmGone:
 			if reason == "" && !vm.Exited() {
-				// QEMU is stopped by the cleanup: the attempt is undone.
-				stopped = true
 				return 0, "", errors.New("the software TPM exited while the guest was running")
 			}
 		case <-q.Done():
 			// When QEMU ended, whatever the wait to handle it.
-			ended := q.Ended()
+			exited := q.Ended()
 			for len(q.Events) > 0 {
 				if e := <-q.Events; e.Event == "SHUTDOWN" {
 					reason, _ = e.Data["reason"].(string)
@@ -1591,20 +1589,21 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			case <-ctx.Done():
 				return stop()
 			case <-time.After(10 * time.Second):
-				// QEMU is stopped by the cleanup: the attempt is undone.
-				stopped = true
 				return 0, "", errors.New("QMP closed while QEMU kept running")
 			}
 			switch {
 			case ctx.Err() != nil:
 				return stop()
 			case m.making && reason == "guest-shutdown" && !poweringOff:
+				disp = ended
 				return 0, "", errors.New("making the golden image: the guest powered off before its first login prompt")
 			case m.making && reason == "guest-reset":
 				// A golden image is what one first boot left.
+				disp = ended
 				return 0, "", fmt.Errorf("making the golden image: the guest restarted during its first boot (see the serial log in %s)",
 					filepath.Join(r.dir, vmdir.LogsDir))
-			case m.making && reason == "guest-shutdown" && vm.Err() == nil && ended.After(powerOffBy):
+			case m.making && reason == "guest-shutdown" && vm.Err() == nil && exited.After(powerOffBy):
+				disp = ended
 				return 0, "", errors.New("making the golden image: the guest did not power off in time")
 			case m.making && reason == "guest-shutdown" && vm.Err() == nil:
 				// QEMU stops the software TPM as it shuts down: its state
@@ -1613,17 +1612,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				select {
 				case <-tpm.Done():
 					if err := tpm.Err(); err != nil {
-						stopped = true
 						return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", err, processes.path)
 					}
 				case <-ctx.Done():
 					return stop()
 				case <-time.After(10 * time.Second):
-					stopped = true
 					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop with the guest; see %s", processes.path)
 				}
+				disp = ended
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-shutdown" && vm.Err() == nil:
+				disp = ended
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:
 				if stampErr == nil {
@@ -1637,20 +1636,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 						m.wrote = diskUnwritten
 					}
 				}
-				retry = neverBooted
+				disp = ended
+				if neverBooted {
+					disp = retryFirst
+				}
 				return actionReboot, sel.Slot, nil
 			}
-			// Not the guest's doing: the attempt is undone.
-			stopped = true
+			// Not the guest's doing: abandoned.
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processes.path)
 		}
 		if linkErr != nil {
-			if ctx.Err() != nil {
-				return stop()
-			}
-			// QEMU is stopped by the cleanup: the attempt is undone.
-			stopped = true
-			return 0, "", linkErr
+			return fail(linkErr)
 		}
 	}
 }
