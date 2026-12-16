@@ -1416,6 +1416,19 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					filepath.Join(r.dir, vmdir.LogsDir))
 			case m.making && reason == "guest-shutdown" && vm.Err() == nil && ended.After(powerOffBy):
 				return 0, "", errors.New("making the golden image: the guest did not power off in time")
+			case m.making && reason == "guest-shutdown" && vm.Err() == nil:
+				// QEMU stops the software TPM as it shuts down: its state
+				// is what the golden image keeps, so it must have exited
+				// cleanly.
+				select {
+				case <-tpm.Done():
+				case <-time.After(10 * time.Second):
+				}
+				if !tpm.Exited() || tpm.Err() != nil {
+					stopped = true
+					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", tpm.Err(), processLog.Name())
+				}
+				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-shutdown" && vm.Err() == nil:
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-reset" && vm.Err() == nil:
