@@ -154,7 +154,8 @@ const drainTimeout = time.Second
 // call Listen, Attach, Detach or Close, which may wait for them.
 type Ports struct {
 	// Event, if set, is called with a message whenever a client connects
-	// or disconnects, or a port cannot reach QEMU, in order.
+	// or disconnects, or a port cannot reach QEMU or reaches it again
+	// after retrying, in order.
 	Event func(msg string)
 	// Change, if set, is called after clients connect or disconnect, or a
 	// port reaches QEMU's side or loses it, so that the caller can look at
