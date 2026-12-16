@@ -97,7 +97,8 @@ type Clone struct {
 	// the clone disk's backing file, by that path.
 	Golden string `json:"golden"`
 	// InstanceID is the golden image's instance ID. An OM2200 clone keeps
-	// its serial number, which its disk keys are sealed against.
+	// its serial number, which on the legacy BIOS its disk keys are sealed
+	// against.
 	InstanceID string `json:"golden_instance_id"`
 	// DiskSHA256, DiskSize and DiskModTime are the golden image's disk's
 	// when the clone was made; later runs check its size and time.
@@ -130,9 +131,10 @@ type Assets struct {
 	Kernels map[string]string `json:"kernels,omitempty"`
 }
 
-// Resources are the VM's CPUs and memory, fixed at creation: the guest
-// seals its disk keys to the TPM against firmware measurements that
-// include them (the SMBIOS tables), so with others it cannot boot.
+// Resources are the VM's CPUs and memory, fixed at creation. On the legacy
+// OM2200 BIOS, seabios-vpd v0.1.0's, the guest seals its disk keys to the
+// TPM against firmware measurements that include them (the SMBIOS tables),
+// so with others it cannot boot.
 type Resources struct {
 	CPUs      int `json:"cpus"`
 	MemoryMiB int `json:"memory_mib"`
@@ -257,8 +259,9 @@ func NewID() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// Serial is the serial number. An OM2200 clone has its golden image's: its
-// disk keys are sealed against firmware measurements that include it.
+// Serial is the serial number. An OM2200 clone has its golden image's: on
+// the legacy BIOS, seabios-vpd v0.1.0's, its disk keys are sealed against
+// firmware measurements that include it.
 func (vm *VM) Serial() string {
 	if vm.Clone != nil && vm.Platform == string(model.OM2200) {
 		return "VM-LAB-" + vm.Clone.InstanceID
