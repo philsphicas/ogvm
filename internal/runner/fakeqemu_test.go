@@ -7,10 +7,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -41,11 +43,15 @@ func TestMain(m *testing.M) {
 }
 
 // fakeBoot is what the fake QEMU's guest does in one launch: it prints Say
-// on the console, writes to its disk (Write), removes its TPM's state
-// (RemoveTPM), and then resets, or with Poweroff powers off.
+// on the console, writes to its disk (Write), marks the slot it boots good
+// as the firmware does (MarkGood), removes its TPM's state (RemoveTPM), and
+// then resets, or with Poweroff powers off. Instead, QEMU
+// may refuse to start the guest (RefuseCont), exit without a shutdown once
+// it has (Crash), or keep it running until it is stopped (Hang).
 type fakeBoot struct {
-	Say                        string
-	Write, RemoveTPM, Poweroff bool
+	Say                                  string
+	Write, MarkGood, RemoveTPM, Poweroff bool
+	RefuseCont, Crash, Hang              bool
 }
 
 func fakeQEMU(args []string) int {
@@ -132,6 +138,11 @@ func fakeQEMU(args []string) int {
 		if json.Unmarshal(requests.Bytes(), &request) != nil {
 			continue
 		}
+		if request.Execute == "cont" && boot.RefuseCont {
+			send(map[string]any{"error": map[string]string{"class": "GenericError", "desc": "the guest cannot start"}, "id": request.ID})
+			logf("refused cont")
+			continue
+		}
 		var result any = map[string]any{}
 		switch request.Execute {
 		case "query-kvm":
@@ -160,12 +171,25 @@ func fakeQEMU(args []string) int {
 				case <-time.After(5 * time.Second):
 					logf("no console")
 				}
+				if boot.MarkGood {
+					if err := markGood(filepath.Join(dir, vmdir.DiskFile)); err != nil {
+						logf("marking good: %v", err)
+					}
+				}
 				if boot.Write {
 					later := time.Now().Add(time.Minute)
 					_ = os.Chtimes(filepath.Join(dir, vmdir.DiskFile), later, later)
 				}
 				if boot.RemoveTPM {
 					_ = os.Remove(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile))
+				}
+				switch {
+				case boot.Crash:
+					logf("crash")
+					os.Exit(1)
+				case boot.Hang:
+					logf("running")
+					return
 				}
 				if boot.Poweroff {
 					shutdown("guest-shutdown")
@@ -177,6 +201,54 @@ func fakeQEMU(args []string) int {
 		}
 	}
 	return 0
+}
+
+// markGood marks the slot on trial booted in the GRUB environment of the
+// disk at path, as the firmware does once it has booted.
+func markGood(path string) error {
+	ctx := context.Background()
+	work, err := os.MkdirTemp("", "ogvm-fake-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(work)
+	raw := filepath.Join(work, "boot.raw")
+	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "dd", "-f", "qcow2", "-O", "raw", "bs=1048576",
+		fmt.Sprintf("skip=%d", model.BootStart/2048), fmt.Sprintf("count=%d", (model.BootStart+model.BootSectors)/2048),
+		"if="+path, "of="+raw); err != nil {
+		return err
+	}
+	out, err := tool.Run(ctx, nil, 0, "debugfs", "-R", "cat /grub/grubenv", raw)
+	if err != nil {
+		return err
+	}
+	env := map[string]string{}
+	for _, line := range strings.Split(string(out), "\n") {
+		if k, v, ok := strings.Cut(line, "="); ok && !strings.HasPrefix(k, "#") {
+			env[k] = v
+		}
+	}
+	for _, slot := range disktest.Slots {
+		if env[slot+"_TRY"] == "1" {
+			env[slot+"_TRY"], env[slot+"_BOOTED"] = "0", "1"
+		}
+	}
+	block := "# GRUB Environment Block\n"
+	for _, k := range slices.Sorted(maps.Keys(env)) {
+		block += k + "=" + env[k] + "\n"
+	}
+	block += strings.Repeat("#", 1024-len(block))
+	if err := os.WriteFile(filepath.Join(work, "grubenv"), []byte(block), 0o600); err != nil {
+		return err
+	}
+	requests := "rm /grub/grubenv\nwrite " + filepath.Join(work, "grubenv") + " /grub/grubenv\n" +
+		"set_inode_field /grub/grubenv uid 0\nset_inode_field /grub/grubenv gid 0\n"
+	if _, err := tool.Run(ctx, strings.NewReader(requests), 0, "debugfs", "-w", "-f", "-", raw); err != nil {
+		return err
+	}
+	_, err = tool.Run(ctx, nil, 0, "qemu-io", "-f", "qcow2", "-c",
+		fmt.Sprintf("write -q -s %s %d %d", raw, model.BootStart*512, model.BootSectors*512), path)
+	return err
 }
 
 // fakeSwtpm makes the TPM's state, unless OGVM_FAKE_TPM_NO_STATE is set,
@@ -292,11 +364,24 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 		t.Fatal(err)
 	}
 	var out bytes.Buffer
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	deadline, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
+	// A guest that hangs is stopped as the host would, once it runs.
+	ctx, stop := context.WithCancel(deadline)
+	defer stop()
+	if boots[len(boots)-1].Hang {
+		go func() {
+			for ctx.Err() == nil {
+				if data, _ := os.ReadFile(script + ".log"); strings.Contains(string(data), "running") {
+					stop()
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+		}()
+	}
 	err = Run(ctx, Options{Dir: dir, Env: map[string]string{config.EnvAssets: store.Dir}, Log: &out})
 	fake, _ := os.ReadFile(script + ".log")
-	if ctx.Err() != nil {
+	if deadline.Err() != nil {
 		// Run takes it for a stop.
 		t.Fatalf("Run timed out: %v\nlog:\n%s\nQEMU:\n%s", err, out.String(), fake)
 	}
@@ -394,4 +479,91 @@ func grubEnvironment(t *testing.T, path string) map[string]string {
 		}
 	}
 	return env
+}
+
+// attempted reports whether the VM in dir has a boot attempt recorded, which
+// the next start recovers.
+func attempted(t *testing.T, dir string) bool {
+	t.Helper()
+	_, err := os.Stat(filepath.Join(dir, vmdir.TmpDir, "attempt.json"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	return err == nil
+}
+
+// The boot's cleanup disposes of its attempt by how the boot ended: one test
+// for each way.
+
+func TestARefusedStartRestoresTheAttempt(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{RefuseCont: true})
+	if err == nil || !strings.Contains(err.Error(), "the guest cannot start") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); !maps.Equal(env, booted) || attempted(t, dir) {
+		t.Fatalf("the GRUB environment %v, attempted %v", env, attempted(t, dir))
+	}
+}
+
+func TestACrashUnwindsTheAttempt(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Crash: true})
+	if err == nil || !strings.Contains(err.Error(), "QEMU exited unexpectedly") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); !maps.Equal(env, booted) || attempted(t, dir) {
+		t.Fatalf("the GRUB environment %v, attempted %v", env, attempted(t, dir))
+	}
+}
+
+func TestAHostStopLeavesTheAttemptForTheNextStart(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Hang: true})
+	if err != nil || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); env["platypus_0_TRY"] != "1" || !attempted(t, dir) {
+		t.Fatalf("the GRUB environment %v, attempted %v", env, attempted(t, dir))
+	}
+}
+
+func TestAPoweroffSettlesTheAttempt(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || attempted(t, dir) {
+		t.Fatalf("Run: %v, attempted %v\nlog:\n%s\nQEMU:\n%s", err, attempted(t, dir), log, qemu)
+	}
+	// As the guest left it: it did not mark the slot.
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); env["platypus_0_TRY"] != "1" || env["platypus_0_BOOTED"] != "0" {
+		t.Fatalf("the GRUB environment %v", env)
+	}
+}
+
+func TestTwoFailedBootsUseUpBothSlots(t *testing.T) {
+	failing := fakeBoot{Say: kernelSays, Write: true}
+	_, log, qemu, err := fakeRun(t, booted, nil, failing, failing, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err == nil || !strings.Contains(err.Error(), "no bootable slot") || strings.Count(qemu, "launch") != 2 ||
+		!strings.Contains(log, "booting platypus_1") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestThreeFailedFirstBootsStop(t *testing.T) {
+	// Each retries the slot, which keeps its trial; the third stops.
+	failing := fakeBoot{Say: "Loading...\n"}
+	_, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true }, failing, failing, failing, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err == nil || !strings.Contains(err.Error(), "rebooted three times without marking its boot slot good") || strings.Count(qemu, "launch") != 3 ||
+		strings.Contains(log, "booting platypus_1") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestAGoodBootThenARebootStartsAgain(t *testing.T) {
+	// The first boot of a VM: marked good, it is recorded as booted.
+	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true },
+		fakeBoot{Say: "Welcome\n", MarkGood: true}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "the guest rebooted; starting it again") || strings.Count(log, "booting platypus_0") != 2 ||
+		strings.Contains(qemu, "marking good") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if vm, err := vmdir.Load(dir); err != nil || vm.NeverBooted {
+		t.Fatalf("vm.json: %+v, %v", vm, err)
+	}
 }
