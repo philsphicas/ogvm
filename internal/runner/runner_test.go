@@ -1027,7 +1027,7 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		{"initialized, a directory for a state", func(vm *vmdir.VM) { vm.TPMInitialized = true }, map[string]string{state + "/": ""}, false},
 		// From an ogvm that did not record the TPM's initialization: the
 		// guest has run if it booted or got past provisioning's login.
-		{"booted, no tpm/", func(vm *vmdir.VM) {}, nil, false},
+		{"booted, no tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} }, nil, false},
 		{"provisioned, no tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, nil, false},
 		{"a password change started, no tpm/", func(vm *vmdir.VM) {
 			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{PendingRootPassword: "Opengear2"}
@@ -1036,7 +1036,8 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		// a VM prepared but never started.
 		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
 			map[string]string{vmdir.TPMDir + "/": ""}, true},
-		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) {}, map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
+		{"booted, tpm/ with only swtpm's lock", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
+			map[string]string{vmdir.TPMDir + "/.lock": ""}, false},
 		{"provisioned, an empty tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, map[string]string{vmdir.TPMDir + "/": ""}, false},
 		// An opt-out VM that ran but never got to record its boot: its
 		// console output shows it ran; an empty log does not.
@@ -1067,7 +1068,20 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		if c.ok != (err == nil) || err != nil && !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
 			t.Errorf("%s: %v", c.name, err)
 		}
-		// Nothing but the status changed.
+		if c.ok {
+			// The state is recorded once it is there, whatever it was
+			// inferred from.
+			_, state := c.files[filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile)]
+			vm, err := vmdir.Load(r.dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if vm.TPMInitialized != state {
+				t.Errorf("%s: tpm_initialized %v", c.name, vm.TPMInitialized)
+			}
+			continue
+		}
+		// Refused: nothing but the status changed.
 		after := snapshot(t, r.dir)
 		delete(after, filepath.Join(r.dir, vmdir.StatusFile))
 		delete(before, r.dir)
@@ -1089,13 +1103,13 @@ func TestTPMInitializedIsRecordedOrTheBootFails(t *testing.T) {
 	if err := os.Mkdir(filepath.Join(r.dir, vmdir.TPMDir), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.tpmInitialized(m); err == nil || m.vm.TPMInitialized {
+	if err := tpmInitialized(r.dir, m.vm); err == nil || m.vm.TPMInitialized {
 		t.Fatalf("without a state: %v, %v", m.vm.TPMInitialized, err)
 	}
 	if err := os.WriteFile(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.tpmInitialized(m); err != nil || !m.vm.TPMInitialized {
+	if err := tpmInitialized(r.dir, m.vm); err != nil || !m.vm.TPMInitialized {
 		t.Fatalf("with a state: %v, %v", m.vm.TPMInitialized, err)
 	}
 	if saved, err := vmdir.Load(r.dir); err != nil || !saved.TPMInitialized {

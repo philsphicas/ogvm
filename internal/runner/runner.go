@@ -338,6 +338,13 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	if err := checkTPM(r.dir, vm); err != nil {
 		return nil, err
 	}
+	// A VM from an ogvm that did not record it: recorded now, as the
+	// evidence it may have been inferred from, such as a boot's log, can go.
+	if !vm.TPMInitialized && tpmState(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)) == nil {
+		if err := tpmInitialized(r.dir, vm); err != nil {
+			return nil, err
+		}
+	}
 	return vm, nil
 }
 
@@ -359,21 +366,30 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 		return nil
 	}
 	path := filepath.Join(tpm, vmdir.TPMStateFile)
-	info, err := os.Lstat(path)
-	switch {
-	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
+	err := tpmState(path)
+	if err == nil {
 		return nil
-	case err == nil && info.Mode().IsRegular():
-		err = errors.New("it is empty")
-	case err == nil:
-		err = errors.New("it is not a regular file")
-	case errors.Is(err, os.ErrNotExist):
-		err = errors.New("it is missing")
 	}
 	return fmt.Errorf("this VM's guest has run with its software TPM, but the TPM's state %s cannot be used: %v. "+
 		"The guest's disk keys are sealed to that TPM state, so the VM cannot boot without it; its disk and boot slots are untouched. "+
 		"Restore the TPM state that matches the disk (stop the VM and back up or restore its whole directory together), or recreate the VM",
 		path, err)
+}
+
+// tpmState checks the TPM state at path: a non-empty regular file.
+func tpmState(path string) error {
+	info, err := os.Lstat(path)
+	switch {
+	case err == nil && info.Mode().IsRegular() && info.Size() > 0:
+		return nil
+	case err == nil && info.Mode().IsRegular():
+		return errors.New("it is empty")
+	case err == nil:
+		return errors.New("it is not a regular file")
+	case errors.Is(err, os.ErrNotExist):
+		return errors.New("it is missing")
+	}
+	return err
 }
 
 // guestSpoke reports whether a serial log in logs has any output.
@@ -1285,7 +1301,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// the guest has not run yet. Provisioning is not running either: it
 	// starts below, and the last boot's has finished.
 	if !m.vm.TPMInitialized {
-		if err := r.tpmInitialized(m); err != nil {
+		if err := tpmInitialized(r.dir, m.vm); err != nil {
 			return 0, "", err
 		}
 	}
@@ -1658,23 +1674,18 @@ func (r *runner) booted(m *machine) error {
 	return nil
 }
 
-// tpmInitialized records that the VM's TPM has made its state: from now on,
-// the VM does not run without it.
-func (r *runner) tpmInitialized(m *machine) error {
-	path := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
-	info, err := os.Lstat(path)
-	if err == nil && (!info.Mode().IsRegular() || info.Size() == 0) {
-		err = errors.New("it is empty or not a regular file")
-	}
-	if err != nil {
+// tpmInitialized records in vm, in dir, that its TPM has made its state,
+// which must be there: from now on, the VM does not run without it.
+func tpmInitialized(dir string, vm *vmdir.VM) error {
+	if err := tpmState(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)); err != nil {
 		return fmt.Errorf("the software TPM started, but made no state: %w", err)
 	}
-	next := *m.vm
+	next := *vm
 	next.TPMInitialized = true
-	if err := next.Save(r.dir); err != nil {
+	if err := next.Save(dir); err != nil {
 		return err
 	}
-	*m.vm = next
+	*vm = next
 	return nil
 }
 
