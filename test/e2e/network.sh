@@ -93,11 +93,6 @@ fatal() {
 		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
 }
-# over: fatal for og1's status snapshot, if there is one yet.
-over() {
-	snap=$(status_json) || return 0
-	fatal "$snap"
-}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -154,9 +149,9 @@ log "deploying $LAB in $work"
 # with net1's carrier, and provisioning under way with the links followed
 # and net3 wired, or done, settles it.
 snapshot() {
-	over
-	status_json >"$work/status" &&
-		jq -e "$(port net1).carrier and ((.provisioning_state == \"in_progress\" and .wiring == \"followed\" and ($(port net3) | .wired)) or .provisioning_state == \"complete\")" "$work/status" >/dev/null
+	status_json >"$work/status" || return 1
+	fatal "$(cat "$work/status")"
+	jq -e "$(port net1).carrier and ((.provisioning_state == \"in_progress\" and .wiring == \"followed\" and ($(port net3) | .wired)) or .provisioning_state == \"complete\")" "$work/status" >/dev/null
 }
 wait_for 300 "net1's carrier" snapshot
 jq -e '.provisioning_state == "in_progress"' "$work/status" >/dev/null || fail "net1 had no carrier before provisioning was done"

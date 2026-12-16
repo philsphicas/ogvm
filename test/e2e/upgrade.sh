@@ -113,11 +113,6 @@ fatal() {
 		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
 }
-# over [RUN]: fatal for og1's status snapshot, if there is one yet.
-over() {
-	snap=$(status_json) || return 0
-	fatal "$snap" "${1:-}"
-}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -137,13 +132,15 @@ boot_mark() {
 }
 # rebooted_since MARK: MARK's run, og1's, has booted again since MARK.
 rebooted_since() {
-	over
-	status_json | jq -e --argjson m "$1" '.state == "running" and .run_id == $m.run_id and (.boots // 0) > $m.boots' >/dev/null
+	snap=$(status_json) || return 1
+	fatal "$snap"
+	printf '%s' "$snap" | jq -e --argjson m "$1" '.state == "running" and .run_id == $m.run_id and (.boots // 0) > $m.boots' >/dev/null
 }
 # restarted_since MARK: a run of og1 after MARK's has booted.
 restarted_since() {
-	over "$(printf '%s' "$1" | jq -r .run_id)"
-	status_json | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and .run_id != $m.run_id' >/dev/null
+	snap=$(status_json) || return 1
+	fatal "$snap" "$(printf '%s' "$1" | jq -r .run_id)"
+	printf '%s' "$snap" | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and .run_id != $m.run_id' >/dev/null
 }
 logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
