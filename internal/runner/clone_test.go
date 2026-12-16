@@ -135,7 +135,8 @@ func TestPrepareClone(t *testing.T) {
 		_ = os.Chmod(filepath.Join(golden, vmdir.TPMDir), 0o755)
 	})
 	before := snapshot(t, golden)
-	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvRootPassword: "Clone123"})
+	// The golden image has 4 CPUs; this clone is created with 2.
+	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvRootPassword: "Clone123", config.EnvCPUs: "2"})
 	r.store = store
 	vm, err := r.prepareClone(context.Background())
 	if err != nil {
@@ -144,7 +145,7 @@ func TestPrepareClone(t *testing.T) {
 	r.golden.Close()
 	c := vm.Clone
 	if c == nil || c.Golden != golden || c.InstanceID != "0123456789abcdef01234567" || vm.ID == c.InstanceID ||
-		vm.Serial() != "VM-LAB-"+vm.ID || vm.Provisioning.Complete || vm.Resources.MemoryMiB != 2048 {
+		vm.Serial() != "VM-LAB-"+vm.ID || vm.Provisioning.Complete || *vm.Resources != (vmdir.Resources{CPUs: 2, MemoryMiB: 2048}) {
 		t.Fatalf("vm %+v, clone %+v", vm, c)
 	}
 	m, err := model.Lookup(vm.Model)
@@ -399,11 +400,11 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	}
 	// Its disk keys are not sealed against its CPUs and memory, so the
 	// settings may change the golden image's, within the model's range.
-	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvCPUs: "4"})
+	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvCPUs: "1"})
 	r.dir, r.store = t.TempDir(), store
 	vm, err = r.prepareClone(context.Background())
 	r.golden.Close()
-	if err != nil || *vm.Resources != (vmdir.Resources{CPUs: 4, MemoryMiB: 2048}) {
+	if err != nil || *vm.Resources != (vmdir.Resources{CPUs: 1, MemoryMiB: 2048}) {
 		t.Fatalf("got %+v, %v", vm, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden, config.EnvMemory: "4096"})
