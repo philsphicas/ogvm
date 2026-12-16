@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -71,6 +72,59 @@ func TestQMPReplyBeforeClose(t *testing.T) {
 	if err != nil || string(result) != `{"done": true}` {
 		t.Fatalf("got %s, %v", result, err)
 	}
+}
+
+func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
+	ours, theirs, err := unixPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// QEMU reports its shutdown and exits before ogvm's next command, and
+	// before the reader sees the event.
+	if _, err := fmt.Fprintln(theirs, `{"event": "SHUTDOWN", "data": {"reason": "guest-shutdown"}}`); err != nil {
+		t.Fatal(err)
+	}
+	theirs.Close()
+	q := &QMP{conn: ours, reader: bufio.NewScanner(ours), pending: map[uint64]chan Message{},
+		Events: make(chan Message, 64), done: make(chan struct{})}
+	if _, err := q.Call("system_powerdown", nil); err == nil {
+		t.Fatal("a command reached an exited QEMU")
+	}
+	start := time.Now()
+	go q.readLoop()
+	// The reader reads to the end, then the event must be there.
+	<-q.Done()
+	if q.Ended().Before(start) || q.Ended().After(time.Now()) {
+		t.Fatalf("ended at %v", q.Ended())
+	}
+	select {
+	case e := <-q.Events:
+		if e.Event != "SHUTDOWN" {
+			t.Fatalf("event %+v", e)
+		}
+	default:
+		t.Fatalf("the event was lost: %v", q.Err())
+	}
+	q.Close()
+}
+
+// unixPair is a connected pair of Unix stream sockets.
+func unixPair() (net.Conn, net.Conn, error) {
+	l, err := net.Listen("unix", filepath.Join(os.TempDir(), fmt.Sprintf("qmp-%d.sock", time.Now().UnixNano())))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer l.Close()
+	ours, err := net.Dial("unix", l.Addr().String())
+	if err != nil {
+		return nil, nil, err
+	}
+	theirs, err := l.Accept()
+	if err != nil {
+		ours.Close()
+		return nil, nil, err
+	}
+	return ours, theirs, nil
 }
 
 func TestQMPChecksTheName(t *testing.T) {

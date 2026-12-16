@@ -155,6 +155,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
+| `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -399,7 +400,7 @@ provisioning.
 |---|---|
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
-| `logs/` | Each boot's serial console log and QEMU log. |
+| `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. |
@@ -710,8 +711,10 @@ that image's bundle.
 
 A release tag, `vX.Y.Z`, publishes a candidate: the image `ghcr.io/philsphicas/ogvm:X.Y.Z`
 and a GitHub release, marked as a pre-release, with the image's `ogvm` binary (x86-64 Linux
-with glibc and OpenSSL 3), its license notices and links to the source of the image's
-assets. `candidate` names the newest release's image. The image is built for x86-64 only,
+with glibc and OpenSSL 3), its license notices, links to the source of the image's
+assets, the image's reference by digest, and the list of its OS packages as built (they
+are resolved when the image is built). `ogvm version` reports the version and the commit
+it was built from. `candidate` names the newest release's image. The image is built for x86-64 only,
 as its assets are. A version is published once: its release is never changed.
 
 Once a candidate has passed the firmware tests, the Promote workflow, run by hand with the

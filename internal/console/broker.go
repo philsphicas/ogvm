@@ -40,6 +40,10 @@ type Broker struct {
 	// LogError, if set, is called once per attachment when writing the
 	// serial log fails.
 	LogError func(error)
+	// HeldNotice and ReleasedNotice, if set before the broker is used,
+	// tell clients that a session holds the console, and that it released
+	// it, in place of the notices about first-boot provisioning.
+	HeldNotice, ReleasedNotice string
 
 	mu       sync.Mutex
 	guest    net.Conn
@@ -176,7 +180,7 @@ func (b *Broker) admit(l *listener.Listener, conn net.Conn) {
 	c := &client{conn: conn, out: make(chan []byte, clientBuffer), signal: make(chan struct{}, 1), done: make(chan struct{})}
 	b.client = c
 	if b.session != nil {
-		c.notify(provisioningNotice)
+		c.notify(b.heldNotice())
 	}
 	go b.write(c)
 	go b.read(c)
@@ -393,9 +397,16 @@ func (b *Broker) newSession() *Session {
 	b.session = s
 	b.epoch++
 	if b.client != nil {
-		b.client.notify(provisioningNotice)
+		b.client.notify(b.heldNotice())
 	}
 	return s
+}
+
+func (b *Broker) heldNotice() string {
+	if b.HeldNotice != "" {
+		return b.HeldNotice
+	}
+	return provisioningNotice
 }
 
 // ErrGuestGone means the guest's console closed: QEMU exited.
@@ -496,6 +507,10 @@ func (s *Session) Release() {
 	b.session = nil
 	b.epoch++
 	if b.client != nil {
-		b.client.notify(releasedNotice)
+		notice := releasedNotice
+		if b.ReleasedNotice != "" {
+			notice = b.ReleasedNotice
+		}
+		b.client.notify(notice)
 	}
 }
