@@ -94,7 +94,7 @@ func (r *runner) logf(format string, args ...any) {
 // overwrite the next runner's status once the lock is released.
 func (r *runner) publishLast(err error) {
 	r.publish(func(s *vmdir.Status) {
-		s.State, s.ConnectedPorts = vmdir.StateStopped, nil
+		s.State, s.ConnectedPorts, s.UnreachablePorts = vmdir.StateStopped, nil, nil
 		if err != nil {
 			s.State, s.Error = vmdir.StateFailed, err.Error()
 		}
@@ -104,40 +104,11 @@ func (r *runner) publishLast(err error) {
 	r.mu.Unlock()
 }
 
-// publisher calls publish on a goroutine of its own whenever signalled,
-// coalescing signals that arrive meanwhile, until stopped.
-type publisher struct {
-	signal, stop chan struct{}
-	done         sync.WaitGroup
-}
-
-func startPublisher(publish func()) *publisher {
-	p := &publisher{signal: make(chan struct{}, 1), stop: make(chan struct{})}
-	p.done.Go(func() {
-		for {
-			select {
-			case <-p.signal:
-				publish()
-			case <-p.stop:
-				return
-			}
-		}
-	})
-	return p
-}
-
-// Signal asks for a publish, never waiting.
-func (p *publisher) Signal() {
-	select {
-	case p.signal <- struct{}{}:
-	default:
-	}
-}
-
-// Stop waits for a publish in progress; there is none afterwards.
-func (p *publisher) Stop() {
-	close(p.stop)
-	p.done.Wait()
+// publishSerial publishes which of ports have a client, and which of those
+// cannot reach the guest.
+func (r *runner) publishSerial(ports *serial.Ports) {
+	connected, unreachable := ports.Connected()
+	r.publish(func(s *vmdir.Status) { s.ConnectedPorts, s.UnreachablePorts = connected, unreachable })
 }
 
 // publish updates the status snapshot.
@@ -726,14 +697,11 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	defer m.broker.Close()
 	portsDir, portsNote := "", "empty jacks"
 	if servePorts && m.model.SerialPorts > 0 {
-		// Changes are published by a worker, which coalesces them and never
-		// holds up a port; it stops once the ports have closed.
-		connected := startPublisher(func() { r.publish(func(s *vmdir.Status) { s.ConnectedPorts = m.serialPorts.Connected() }) })
-		defer connected.Stop()
-		m.serialPorts = &serial.Ports{
-			Event:  func(msg string) { r.logf("serial %s", msg) },
-			Change: connected.Signal,
-		}
+		// The ports call Change on a goroutine of their own, never holding
+		// up a port, and never once they have closed, which they do before
+		// the last status is published.
+		m.serialPorts = &serial.Ports{Event: func(msg string) { r.logf("serial %s", msg) }}
+		m.serialPorts.Change = func() { r.publishSerial(m.serialPorts) }
 		if err := m.serialPorts.Listen(consoles, m.model.SerialPorts, 0o660); err != nil {
 			return err
 		}

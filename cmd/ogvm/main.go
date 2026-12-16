@@ -410,6 +410,14 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 	names := make([]string, len(status.ConnectedPorts))
 	for i, n := range status.ConnectedPorts {
 		names[i] = serial.Name(n)
+		switch {
+		case !slices.Contains(status.UnreachablePorts, n):
+		case alive:
+			names[i] += " (client attached, but not connected to the guest: retrying)"
+		default:
+			// As last observed, as is the list.
+			names[i] += " (client attached, but not connected to the guest)"
+		}
 	}
 	label := "connected"
 	if !alive {

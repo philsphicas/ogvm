@@ -165,7 +165,7 @@ func TestCarrierFollowsTheClient(t *testing.T) {
 	readUntil(t, client, "login: ")
 	write(t, client, "root\r")
 	readUntil(t, guest, "root\r")
-	if got := p.Connected(); !slices.Equal(got, []int{2}) {
+	if got, _ := p.Connected(); !slices.Equal(got, []int{2}) {
 		t.Fatalf("connected %v", got)
 	}
 	// Unplugging the cable drops carrier.
@@ -275,7 +275,7 @@ func unplugged(t *testing.T, p *Ports) {
 	t.Helper()
 	// Unplugging may first spend up to drainTimeout flushing the guest.
 	for range 300 {
-		if len(p.Connected()) == 0 {
+		if connected, _ := p.Connected(); len(connected) == 0 {
 			return
 		}
 		time.Sleep(10 * time.Millisecond)
@@ -535,4 +535,247 @@ func TestUnreachableQEMUIsReported(t *testing.T) {
 			t.Fatalf("no %q", want)
 		}
 	}
+}
+
+// fastRetries makes retries to reach QEMU's side quick, for the test.
+func fastRetries(t *testing.T) {
+	first, most := retryFirst, retryMax
+	retryFirst, retryMax = 10*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { retryFirst, retryMax = first, most })
+}
+
+// eventually waits for cond.
+func eventually(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(3 * time.Second); !cond(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal(what)
+		}
+	}
+}
+
+func TestAPortReachesQEMUThatComesLate(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	// QEMU's socket is not there yet when the client connects.
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	client := dial(t, dir, 1)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	time.Sleep(50 * time.Millisecond)
+	q := &fakeQEMU{rundir: rundir, conns: make(chan net.Conn, 8)}
+	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+			q.conns <- conn
+		}
+	}()
+	// The same client reaches it, both ways, without reconnecting.
+	guest := q.carrier(t)
+	write(t, guest, "from the guest")
+	readUntil(t, client, "from the guest")
+	write(t, client, "to the guest")
+	readUntil(t, guest, "to the guest")
+	eventually(t, "still reported unreachable", func() bool { return len(unreachable(p)) == 0 })
+}
+
+func TestAPortReachesQEMUAgainAfterItClosesTheConnection(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	client := dial(t, dir, 1)
+	guest := q.carrier(t)
+	// QEMU drops the connection while it runs.
+	guest.Close()
+	guest = q.carrier(t)
+	write(t, guest, "again")
+	readUntil(t, client, "again")
+}
+
+func TestNoRetryReachesARetiredQEMU(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	dial(t, dir, 1)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	// That QEMU is gone; a socket appearing at its path is not to be
+	// reached, nor reported as unreachable.
+	p.Detach()
+	if got := unreachable(p); len(got) != 0 {
+		t.Fatalf("unreachable %v with no QEMU", got)
+	}
+	q := newQEMU(t)
+	q.rundir = rundir
+	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+			q.conns <- conn
+		}
+	}()
+	q.noCarrier(t)
+}
+
+func unreachable(p *Ports) []int {
+	_, unreachable := p.Connected()
+	return unreachable
+}
+
+func TestRetriesBackOffUpToTheirCap(t *testing.T) {
+	fastRetries(t)
+	retryFirst, retryMax = time.Hour, 4*time.Hour
+	port := &port{n: 1, ports: &Ports{}, qemu: "/nonexistent"}
+	client := &end{}
+	var backoffs []time.Duration
+	for range 4 {
+		port.mu.Lock()
+		port.retryLater(client)
+		backoffs = append(backoffs, port.backoff)
+		port.retry.Stop()
+		port.retry = nil
+		port.mu.Unlock()
+	}
+	if want := []time.Duration{2 * time.Hour, 4 * time.Hour, 4 * time.Hour, 4 * time.Hour}; !slices.Equal(backoffs, want) {
+		t.Fatalf("backoffs %v, want %v", backoffs, want)
+	}
+	// A new QEMU or client starts again.
+	port.mu.Lock()
+	port.stopRetry()
+	port.mu.Unlock()
+	if port.backoff != 0 {
+		t.Fatal("the backoff stayed")
+	}
+}
+
+func TestABackoffStaysAcrossAShortLivedConnection(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	q := newQEMU(t, 1)
+	p.Attach(q.rundir)
+	dial(t, dir, 1)
+	q.carrier(t).Close()
+	q.carrier(t)
+	port := p.ports[0]
+	port.mu.Lock()
+	defer port.mu.Unlock()
+	if port.backoff == 0 {
+		t.Fatal("a reconnection reset the backoff")
+	}
+}
+
+func TestARetryForARetiredQEMUNeverReachesTheNext(t *testing.T) {
+	fastRetries(t)
+	// The next QEMU's retry stays pending throughout.
+	retryFirst, retryMax = time.Hour, time.Hour
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	dial(t, dir, 1)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	port := p.ports[0]
+	port.mu.Lock()
+	client, retired := port.client, port.gen
+	port.mu.Unlock()
+	// The next QEMU, at the same path, which is not yet listening either.
+	p.Detach()
+	p.Attach(rundir)
+	port.mu.Lock()
+	next := port.retry
+	port.mu.Unlock()
+	if next == nil {
+		t.Fatal("no retry for the next QEMU")
+	}
+	q := &fakeQEMU{rundir: rundir, conns: make(chan net.Conn, 8)}
+	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+			q.conns <- conn
+		}
+	}()
+	// The retired QEMU's retry runs late.
+	port.reconnect(client, retired)
+	q.noCarrier(t)
+	port.mu.Lock()
+	defer port.mu.Unlock()
+	if port.retry != next || port.guest != nil {
+		t.Fatal("the retired QEMU's retry disturbed the next QEMU's")
+	}
+}
+
+// lateQEMU starts listening on port 1's socket in rundir, as a QEMU that
+// came late.
+func lateQEMU(t *testing.T, rundir string) *fakeQEMU {
+	t.Helper()
+	q := &fakeQEMU{rundir: rundir, conns: make(chan net.Conn, 8)}
+	l, err := net.Listen("unix", filepath.Join(rundir, Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { l.Close() })
+	go func() {
+		for {
+			conn, err := l.Accept()
+			if err != nil {
+				return
+			}
+			t.Cleanup(func() { conn.Close() })
+			q.conns <- conn
+		}
+	}()
+	return q
+}
+
+func TestAClientFromBeforeAttachReachesQEMUThatComesLate(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	// The client is there first; QEMU's socket is not, as the ports are
+	// attached to it.
+	client := dial(t, dir, 1)
+	eventually(t, "no client", func() bool { connected, _ := p.Connected(); return len(connected) == 1 })
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	guest := lateQEMU(t, rundir).carrier(t)
+	write(t, guest, "late")
+	readUntil(t, client, "late")
+}
+
+func TestANewClientTakesOverAPendingRetry(t *testing.T) {
+	fastRetries(t)
+	p := &Ports{}
+	dir := listen(t, p, 1)
+	rundir := t.TempDir()
+	p.Attach(rundir)
+	first := dial(t, dir, 1)
+	eventually(t, "not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	// The first client leaves with its retry pending; another plugs in.
+	first.Close()
+	unplugged(t, p)
+	second := dial(t, dir, 1)
+	eventually(t, "the second client not reported unreachable", func() bool { return slices.Equal(unreachable(p), []int{1}) })
+	guest := lateQEMU(t, rundir).carrier(t)
+	write(t, guest, "for the second")
+	readUntil(t, second, "for the second")
 }

@@ -448,7 +448,11 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   ports listen. In a container without either, nothing outside could reach them, so they
   are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
   mounting only another node's leaves this node's sockets inside the container.
-- `ogvm show` lists the ports that have a client. The console can be cabled too, for
+- If a port with a client can't reach the guest's side, for example if the connection to
+  QEMU fails, it keeps trying, backing off up to five seconds, for as long as that
+  client stays and that QEMU runs.
+- `ogvm show` lists the ports that have a client, and, while a QEMU is attached, marks
+  any that has a client but no connection to the guest. The console can be cabled too, for
   example to another Opengear's port; `ogvm console` then reports it as in use.
 
 Every container that mounts a lab's consoles directory is trusted: each can already
