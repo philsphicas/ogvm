@@ -1033,21 +1033,9 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 			t.Errorf("%s: %v", c.name, err)
 		}
 		if c.ok {
-			// The state is recorded once it is there, whatever it was
-			// inferred from, by run, not open.
+			// Recorded by a boot, once QEMU has started: open saves nothing.
 			if saved, err := vmdir.Load(r.dir); err != nil || saved.TPMInitialized != vm.TPMInitialized {
 				t.Fatalf("%s: open saved vm.json: %v", c.name, err)
-			}
-			if err := recordTPM(r.dir, vm); err != nil {
-				t.Fatal(err)
-			}
-			_, state := c.files[filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile)]
-			vm, err := vmdir.Load(r.dir)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if vm.TPMInitialized != state {
-				t.Errorf("%s: tpm_initialized %v", c.name, vm.TPMInitialized)
 			}
 			continue
 		}

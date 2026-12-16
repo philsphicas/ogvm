@@ -352,15 +352,6 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 		path, err)
 }
 
-// recordTPM records in dir's vm.json that the TPM of vm has made its
-// state, if it has and that is not recorded yet.
-func recordTPM(dir string, vm *vmdir.VM) error {
-	if vm.TPMInitialized || tpmState(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)) != nil {
-		return nil
-	}
-	return tpmInitialized(dir, vm)
-}
-
 // tpmState checks the TPM state at path: a non-empty regular file, which
 // swtpm, running as ogvm does, can read and write, in a directory where it
 // can make its files, such as its lock.
@@ -702,12 +693,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			}
 			return fmt.Errorf("%s needs read/write access to /dev/kvm%s: %w", m.model.Name, hint, err)
 		}
-	}
-	// A VM from an ogvm that did not record its TPM's state: recorded now,
-	// once this ogvm can run it (saving vm.json takes it to this ogvm's
-	// schema), and before the boot logs it may be inferred from are pruned.
-	if err := recordTPM(r.dir, vm); err != nil {
-		return err
 	}
 	m.rundir = filepath.Join(r.dir, vmdir.TmpDir)
 	m.disk = filepath.Join(r.dir, vmdir.DiskFile)
