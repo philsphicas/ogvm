@@ -81,6 +81,11 @@ type fakeGuest struct {
 	importSetsPassword string
 	// restoreFails: ogcli restore fails; restoreHangs: it never returns.
 	restoreFails, restoreHangs bool
+	// importCrashes and restoreCrashes: ogcli import, after applying the
+	// config, and ogcli restore crash that many more times.
+	importCrashes, restoreCrashes int
+	// importTries counts the imports run.
+	importTries int
 	// importKilled: ogcli import dies, after applying the config, without
 	// refusing it.
 	importKilled bool
@@ -115,6 +120,12 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		data, err := os.ReadFile(config)
 		if err != nil {
 			return "Error: " + err.Error() + "\r\n", "1", true
+		}
+		g.importTries++
+		if g.importCrashes > 0 {
+			g.importCrashes--
+			g.imported = append(g.imported, data)
+			return crashOutput, "1", true
 		}
 		if g.importHangs && !g.importApplies {
 			return "", "", true
@@ -151,6 +162,10 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		}
 		if g.restoreFails {
 			return "running restore\r\nrestore failed with the following error(s):\r\n* Error: no\r\n", "1", true
+		}
+		if g.restoreCrashes > 0 {
+			g.restoreCrashes--
+			return crashOutput, "1", true
 		}
 		n, _ := strconv.Atoi(string(data))
 		g.imported = g.imported[:n]
@@ -1509,5 +1524,93 @@ func TestBoundedOutputKeepsItsEnds(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 8300 ||
 		!strings.HasPrefix(string(out), "Error detected during IMPORT operation") || !strings.HasSuffix(string(out), "rollback successful\n") {
 		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
+	}
+}
+
+// crashOutput is how ogcli crashes, as the firmware's does on some
+// startup configs.
+const crashOutput = "running import\r\nTraceback (most recent call last):\r\n" +
+	"  File \"/usr/lib/python3/site-packages/ogcli/mergelist.py\", line 79, in validate_input\r\n" +
+	"UnboundLocalError: cannot access local variable 'key' where it is not associated with a value\r\n"
+
+const crashException = "UnboundLocalError: cannot access local variable 'key' where it is not associated with a value"
+
+// crashedGuest is a guest whose ogcli import crashes crashes times, and
+// restore restoreCrashes times, from now on, across reboots.
+type crashedGuest struct {
+	g                 *fakeGuest
+	imports, restores int
+	t                 *testing.T
+}
+
+func (c *crashedGuest) boot(progress Progress) (Progress, error) {
+	c.g = rebooted(c.t, c.g)
+	c.g.importCrashes, c.g.restoreCrashes = c.imports, c.restores
+	got, _, err := runGuest(c.t, c.g, startupPlan, progress)
+	c.imports, c.restores = c.g.importCrashes, c.g.restoreCrashes
+	return got, err
+}
+
+func TestStartupConfigImportCrashIsTriedOnceMore(t *testing.T) {
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 1, t: t}
+	got, err := c.boot(beforeStartupConfig)
+	if err == nil || !strings.Contains(err.Error(), "crashed ("+crashException+"); the next boot undoes") || !got.ImportCrashed || got.Complete {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	// The next boot undoes what it applied, and imports it again.
+	if got, err = c.boot(got); err != nil || !got.StartupConfigApplied || got.ImportCrashed || len(c.g.imported) != 1 {
+		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(c.g.imported))
+	}
+}
+
+func TestStartupConfigImportCrashingTwiceIsNotTriedAgain(t *testing.T) {
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 99, t: t}
+	got, _ := c.boot(beforeStartupConfig)
+	got, err := c.boot(got)
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || !refused.Crashed || !strings.HasSuffix(err.Error(), "twice: "+crashException) {
+		t.Fatalf("got %v", err)
+	}
+	// Undone: the guest holds none of it, and nothing is left of it.
+	if got.CrashedStartupConfig != startupConfigSum() || got.StartupConfigCrash != crashException || got.StartupConfig != "" ||
+		got.ImportCrashed || got.Complete || len(c.g.imported) != 0 || len(leftovers(c.g)) != 0 {
+		t.Fatalf("progress %+v, imported %d, left %v", got, len(c.g.imported), leftovers(c.g))
+	}
+	// Later boots do not import it again.
+	tries := c.g.importTries
+	if got, err = c.boot(got); !errors.As(err, &refused) || !refused.Crashed || c.g.importTries != 0 || got.Complete {
+		t.Fatalf("got %v, imports %d (had %d), progress %+v", err, c.g.importTries, tries, got)
+	}
+	// Another startup config is imported.
+	c.g = rebooted(t, c.g)
+	other := startupPlan
+	other.StartupConfig = append([]byte("# fixed\n"), startupConfig...)
+	got, _, err = runGuest(t, c.g, other, got)
+	if err != nil || !got.StartupConfigApplied || got.CrashedStartupConfig != "" || got.StartupConfigCrash != "" {
+		t.Fatalf("another config: got %v, progress %+v", err, got)
+	}
+}
+
+func TestStartupConfigRestoreCrashIsTriedOnceMore(t *testing.T) {
+	for _, crashes := range []int{1, 2} {
+		g := startupGuest(t, "Opengear1")
+		g.importHangs, g.importApplies = true, true
+		got, _, _ := runGuest(t, g, startupPlan, beforeStartupConfig)
+		c := &crashedGuest{g: g, restores: crashes, t: t}
+		got, err := c.boot(got)
+		if err == nil || !strings.Contains(err.Error(), "ogcli restore crashed ("+crashException+"); the next boot tries once more") || !got.RestoreCrashed {
+			t.Fatalf("%d crashes: got %v, progress %+v", crashes, err, got)
+		}
+		got, err = c.boot(got)
+		if crashes == 1 {
+			if err != nil || !got.StartupConfigApplied || got.RestoreCrashed || len(c.g.imported) != 1 {
+				t.Fatalf("got %v, progress %+v, imported %d", err, got, len(c.g.imported))
+			}
+			continue
+		}
+		// Twice: it cannot be undone, as for any restore that fails.
+		if err != nil || !got.Complete || !got.StartupConfigPartial || got.RestoreCrashed {
+			t.Fatalf("twice: got %v, progress %+v", err, got)
+		}
 	}
 }

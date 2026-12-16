@@ -1529,7 +1529,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 func progressOf(p vmdir.Provisioning) provision.Progress {
 	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
 		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
-		StartupConfigPartial: p.StartupConfigPartial}
+		StartupConfigPartial: p.StartupConfigPartial, ImportCrashed: p.ImportCrashed, RestoreCrashed: p.RestoreCrashed,
+		CrashedStartupConfig: p.CrashedStartupConfig, StartupConfigCrash: p.StartupConfigCrash}
 	for _, a := range p.Addresses {
 		// vm.json's addresses were checked when it was loaded.
 		prefix, gateway, _ := a.Parse()
@@ -1548,6 +1549,8 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	p.StartupConfig = progress.StartupConfig
 	p.StartupConfigApplied = progress.StartupConfigApplied
 	p.StartupConfigPartial = progress.StartupConfigPartial
+	p.ImportCrashed, p.RestoreCrashed = progress.ImportCrashed, progress.RestoreCrashed
+	p.CrashedStartupConfig, p.StartupConfigCrash = progress.CrashedStartupConfig, progress.StartupConfigCrash
 	p.Addresses = nil
 	for _, a := range progress.Addresses {
 		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
@@ -1597,9 +1600,13 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		m.held = res.session
 		return
 	case errors.As(res.err, &refused):
-		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
+		undone := "the firmware rolled it back"
+		if refused.Crashed {
+			undone = "ogvm undid what it applied, and does not import it again"
+		}
+		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
-			res.err, config.EnvStartupConfig)
+			res.err, undone, config.EnvStartupConfig)
 		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)

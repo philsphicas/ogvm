@@ -62,6 +62,14 @@ type Progress struct {
 	// StartupConfigPartial: its import was interrupted and could not be
 	// applied again, so the guest may hold only part of it.
 	StartupConfigPartial bool
+	// ImportCrashed and RestoreCrashed: ogcli import crashed on the
+	// startup config being imported, or ogcli restore as it undid an
+	// interrupted import; each is tried once more, at the next boot.
+	ImportCrashed, RestoreCrashed bool
+	// CrashedStartupConfig is the SHA256 of a startup config that ogcli
+	// import crashed on twice, which is not imported again, and
+	// StartupConfigCrash the exception it crashed with.
+	CrashedStartupConfig, StartupConfigCrash string
 	// Complete: every step is done and the console was logged out.
 	Complete bool
 }
@@ -580,12 +588,40 @@ const uploadChunk = 1024
 // guest's persistent /etc, until the import's outcome is recorded.
 const guestSnapshot = "/etc/ogvm-before-startup-config"
 
-// ConfigRefusedError means ogcli import refused the startup config. The
-// firmware rolls a refused import back.
-type ConfigRefusedError struct{ Reason string }
+// ConfigRefusedError means ogcli import refused the startup config, or
+// (Crashed) crashed on it twice. The firmware rolls a refused import back;
+// ogvm undoes a crashed one.
+type ConfigRefusedError struct {
+	Reason  string
+	Crashed bool
+}
 
 func (e *ConfigRefusedError) Error() string {
+	if e.Crashed {
+		return "the firmware's ogcli import crashed on the startup config, twice: " + e.Reason
+	}
 	return "the firmware refused the startup config: " + e.Reason
+}
+
+// crashed reports whether a command that exited with status, printing
+// output, crashed: it printed a Python traceback, or died of SIGSEGV,
+// SIGABRT or SIGBUS. (SIGKILL, as of the OOM killer, is an interruption.)
+func crashed(status, output string) bool {
+	return strings.Contains(output, "Traceback (most recent call last)") || status == "139" || status == "134" || status == "135"
+}
+
+// exception is a crash's last line, which names its exception, in at most
+// 200 bytes.
+func exception(output string) string {
+	all := lines(output)
+	if len(all) == 0 {
+		return "no output"
+	}
+	last := all[len(all)-1]
+	if len(last) > 200 {
+		last = strings.ToValidUTF8(last[:200], "") + "..."
+	}
+	return last
 }
 
 // startupConfig applies the startup config with ogcli import, after every
@@ -620,12 +656,19 @@ func (s *session) startupConfig(config []byte) error {
 	}
 	digest := sha256.Sum256(config)
 	sum := hex.EncodeToString(digest[:])
+	if sum == s.progress.CrashedStartupConfig {
+		return &ConfigRefusedError{Reason: s.progress.StartupConfigCrash, Crashed: true}
+	}
 	s.logf("first boot: applying the startup config (%d bytes, sha256 %s)", len(config), sum)
 	if err := s.upload(config, sum); err != nil {
 		return fmt.Errorf("copying the startup config to the guest: %w", err)
 	}
 	if _, err := s.commandWithin(s.t.Import, fmt.Sprintf(`rm -f %[1]s.new && (umask 077 && ogcli --no-color export %[1]s.new) && mv %[1]s.new %[1]s && sync`, guestSnapshot)); err != nil {
 		return fmt.Errorf("saving the guest's configuration before the startup config: %w", err)
+	}
+	if s.progress.CrashedStartupConfig != "" {
+		// Another startup config than the one it crashed on.
+		s.progress.CrashedStartupConfig, s.progress.StartupConfigCrash, s.progress.ImportCrashed = "", "", false
 	}
 	s.progress.StartupConfig = sum
 	if err := s.save(); err != nil {
@@ -635,7 +678,7 @@ func (s *session) startupConfig(config []byte) error {
 	var exit *exitError
 	switch {
 	case err == nil:
-		s.progress.StartupConfigApplied = true
+		s.progress.StartupConfigApplied, s.progress.ImportCrashed = true, false
 	case errors.As(err, &exit) && importRefused(out):
 		// Nothing of it is applied; the next boot tries again.
 		s.progress.StartupConfig = ""
@@ -645,7 +688,31 @@ func (s *session) startupConfig(config []byte) error {
 		if err := s.removeStartupCopies(true); err != nil {
 			return err
 		}
-		return &ConfigRefusedError{importErrors(out)}
+		return &ConfigRefusedError{Reason: importErrors(out)}
+	case errors.As(err, &exit) && crashed(exit.status, out) && !s.progress.ImportCrashed:
+		// As an interrupted import, the next boot undoes it and tries
+		// once more.
+		s.progress.ImportCrashed = true
+		if err := s.save(); err != nil {
+			return err
+		}
+		return fmt.Errorf("applying the startup config: the firmware's ogcli import crashed (%s); the next boot undoes what it applied and tries once more", exception(out))
+	case errors.As(err, &exit) && crashed(exit.status, out):
+		// Twice: on this startup config. What it applied is undone now,
+		// and it is never imported again.
+		crash := exception(out)
+		s.logf("warning: first boot: the firmware's ogcli import crashed again on the startup config (%s); undoing what it applied", crash)
+		if undone, err := s.undoInterruptedImport(); err != nil || !undone {
+			return err
+		}
+		s.progress.CrashedStartupConfig, s.progress.StartupConfigCrash, s.progress.ImportCrashed = sum, crash, false
+		if err := s.save(); err != nil {
+			return err
+		}
+		if err := s.removeStartupCopies(true); err != nil {
+			return err
+		}
+		return &ConfigRefusedError{Reason: crash, Crashed: true}
 	case errors.As(err, &exit):
 		// Not a refusal the firmware rolled back: as an interrupted
 		// import, the next boot undoes it and applies it again.
@@ -690,17 +757,26 @@ func (s *session) undoInterruptedImport() (bool, error) {
 	if err != nil && (!errors.As(err, &exit) || exit.status == notRun) {
 		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: %w", err)
 	}
+	if err != nil && crashed(exit.status, out) && !s.progress.RestoreCrashed {
+		// A crash is not a refusal: the restore can be repeated.
+		s.progress.RestoreCrashed = true
+		if err := s.save(); err != nil {
+			return false, err
+		}
+		return false, fmt.Errorf("restoring the configuration from before the interrupted import of the startup config: "+
+			"the firmware's ogcli restore crashed (%s); the next boot tries once more", exception(out))
+	}
 	if err != nil {
 		s.logf("warning: first boot: cannot restore the configuration from before the interrupted import of the startup config: %s; "+
 			"the guest keeps whatever that import applied, perhaps none or part of it", importErrors(out))
-		s.progress.StartupConfigPartial = true
+		s.progress.StartupConfigPartial, s.progress.RestoreCrashed, s.progress.ImportCrashed = true, false, false
 		if err := s.save(); err != nil {
 			return false, err
 		}
 		// What was saved stays, to restore by hand.
 		return false, s.removeStartupCopies(false)
 	}
-	s.progress.StartupConfig = ""
+	s.progress.StartupConfig, s.progress.RestoreCrashed = "", false
 	return true, s.save()
 }
 
