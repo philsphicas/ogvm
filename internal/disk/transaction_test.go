@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -594,6 +595,94 @@ func extracted(t *testing.T, diskPath string, tools Tools) string {
 	return work
 }
 
+func TestRecoverAfterAPartialWriteOfAReplayedJournal(t *testing.T) {
+	// The write that follows a journal's replay, in a copy, is several runs
+	// of blocks, then, each after a flush, the superblocks that say the
+	// journal was replayed. It may stop after any of them; before the first
+	// flush, any run may be all that is missing. The guest's journaled
+	// change is kept either way.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	guestWrites(t, diskPath, tools, nil, "/guest")
+	journaled(t, diskPath, tools, "/guest", "THE GUEST'S")
+	original, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	block, err := encodeEnvironment(booted)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "grubenv"), block, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []string{"rm /grub/grubenv", "write grubenv /grub/grubenv"} {
+		if _, err := debugfs(ctx, work, request, true, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ownedByRoot(ctx, work, "/grub/grubenv"); err != nil {
+		t.Fatal(err)
+	}
+	late, err := v.superblocks(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commands, err := v.changes(ctx, late...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	flushed := slices.Index(commands, "flush")
+	if flushed < 2 || len(commands) != flushed+4 {
+		t.Fatalf("the write: %q", commands)
+	}
+	type written struct {
+		name string
+		runs func(i int) bool
+	}
+	var cases []written
+	for k := 1; k < len(commands); k++ {
+		cases = append(cases, written{fmt.Sprintf("the first %d of %d", k, len(commands)), func(i int) bool { return i < k }})
+	}
+	for missing := range flushed {
+		cases = append(cases, written{fmt.Sprintf("the first %d but %d", flushed, missing), func(i int) bool { return i < flushed && i != missing }})
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			diskPath := filepath.Join(t.TempDir(), "disk.qcow2")
+			if err := os.WriteFile(diskPath, original, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"-f", "qcow2"}
+			for i, command := range commands {
+				if c.runs(i) {
+					args = append(args, "-c", command)
+				}
+			}
+			if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, append(args, diskPath)...); err != nil {
+				t.Fatal(err)
+			}
+			rundir := t.TempDir()
+			if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil {
+				t.Fatalf("Prepare: %v", err)
+			}
+			if err := checkRaw(t, diskPath, "-n", tools); err != nil {
+				t.Fatalf("the boot partition after Prepare: %v", err)
+			}
+			if out, err := debugfs(ctx, extracted(t, diskPath, tools), "cat /guest", false, 0); err != nil || string(out) != "THE GUEST'S" {
+				t.Fatalf("the guest's file: %q, %v", out, err)
+			}
+		})
+	}
+}
+
 func TestOtherDamageIsNotRepaired(t *testing.T) {
 	// Damage that e2fsck -p refuses but can open, as a corrupted inode
 	// table, is not repaired blindly: the boot partition is reported
@@ -658,6 +747,37 @@ func otherDamage(t *testing.T, torn bool) {
 	}
 	if _, err := bootView(ctx, diskPath, t.TempDir(), tools); err == nil || !strings.Contains(err.Error(), "damaged") {
 		t.Fatalf("bootView = %v", err)
+	}
+}
+
+func TestAFailedPhaseOfAWriteStopsIt(t *testing.T) {
+	// qemu-io goes on after a failed command: a phase of the write that
+	// fails is the last one tried, so the superblocks after it are not
+	// written.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	calls := filepath.Join(dir, "calls")
+	wrapper := filepath.Join(dir, "qemu-io")
+	if err := os.WriteFile(wrapper, []byte(fmt.Sprintf("#!/bin/sh\necho \"$*\" >> %q\nexit 1\n", calls)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	failing := tools
+	failing.QEMUIO = wrapper
+	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", failing); err == nil {
+		t.Fatal("Prepare succeeded")
+	}
+	data, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	primary := fmt.Sprintf(" %d %d ", model.BootStart*512+superblockSize, superblockSize)
+	if got := strings.Split(strings.TrimSpace(string(data)), "\n"); len(got) != 1 || strings.Contains(got[0], primary) {
+		t.Fatalf("qemu-io was run %d times: %q", len(got), got)
 	}
 }
 
