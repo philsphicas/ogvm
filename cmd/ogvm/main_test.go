@@ -66,7 +66,20 @@ func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
 	if err := show(&out, dir); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "ogcli import crashed twice on the startup config sha256 "+sum+" (UnboundLocalError: no key): it is not imported again") {
+	want := "ogcli import crashed twice on the startup config sha256 " + sum + " (UnboundLocalError: no key): it is not imported again"
+	if !strings.Contains(out.String(), want) {
 		t.Fatalf("show:\n%s", out.String())
+	}
+	// Still shown once provisioning is complete: its undo failed.
+	vm.Provisioning.Complete, vm.Provisioning.StartupConfigPartial, vm.Provisioning.StartupConfig = true, true, sum
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := show(&out, dir); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "complete: ") || !strings.Contains(out.String(), want+"; recreate the VM to apply a fixed one") {
+		t.Fatalf("show, complete:\n%s", out.String())
 	}
 }

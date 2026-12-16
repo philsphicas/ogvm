@@ -293,7 +293,7 @@ func show(out io.Writer, dir string) error {
 		case p.StartupConfigPartial:
 			startup = ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
 		}
-		row("Provisioning", "complete: root password set%s, hostname %s%s", given, p.Hostname, startup)
+		row("Provisioning", "complete: root password set%s, hostname %s%s%s", given, p.Hostname, startup, crashNote(p, true))
 	default:
 		var done []string
 		if p.RootPassword != "" {
@@ -315,9 +315,8 @@ func show(out io.Writer, dir string) error {
 		case p.StartupConfig != "":
 			done = append(done, "startup config import started, outcome pending (sha256 "+p.StartupConfig+")")
 		}
-		if p.CrashedStartupConfig != "" {
-			done = append(done, "the firmware's ogcli import crashed twice on the startup config sha256 "+p.CrashedStartupConfig+
-				" ("+p.StartupConfigCrash+"): it is not imported again; fix "+config.EnvStartupConfig)
+		if note := crashNote(p, false); note != "" {
+			done = append(done, note)
 		}
 		if len(done) == 0 {
 			done = append(done, "nothing done yet")
@@ -440,4 +439,19 @@ func stopSignals() []os.Signal {
 		signals = append(signals, syscall.SIGHUP)
 	}
 	return signals
+}
+
+// crashNote is vm.json's record of a startup config the firmware's ogcli
+// import crashed on twice, if any; with complete, provisioning is done,
+// and a fixed config is applied only to a recreated VM.
+func crashNote(p vmdir.Provisioning, complete bool) string {
+	if p.CrashedStartupConfig == "" {
+		return ""
+	}
+	note := "the firmware's ogcli import crashed twice on the startup config sha256 " + p.CrashedStartupConfig +
+		" (" + p.StartupConfigCrash + "): it is not imported again; "
+	if complete {
+		return ", " + note + "recreate the VM to apply a fixed one"
+	}
+	return note + "fix " + config.EnvStartupConfig
 }

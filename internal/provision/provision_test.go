@@ -84,6 +84,8 @@ type fakeGuest struct {
 	// importCrashes and restoreCrashes: ogcli import, after applying the
 	// config, and ogcli restore crash that many more times.
 	importCrashes, restoreCrashes int
+	// importCrashOutput, if set, is what a crashing ogcli import prints.
+	importCrashOutput string
 	// importTries counts the imports run; restoreCrashAfterImport: ogcli
 	// restore crashes once an import has run.
 	importTries             int
@@ -127,6 +129,9 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		if g.importCrashes > 0 {
 			g.importCrashes--
 			g.imported = append(g.imported, data)
+			if g.importCrashOutput != "" {
+				return g.importCrashOutput, "1", true
+			}
 			return crashOutput, "1", true
 		}
 		if g.importHangs && !g.importApplies {
@@ -1679,5 +1684,57 @@ func TestATracebackLostFromTheMiddleIsStillACrash(t *testing.T) {
 	}
 	if !crashed("1", string(out)) || exception(string(out)) != crashException {
 		t.Fatalf("crashed %v, exception %q", crashed("1", string(out)), exception(string(out)))
+	}
+}
+
+func TestTheExceptionIsTheTracebacksLastLine(t *testing.T) {
+	for _, output := range []string{
+		crashOutput,
+		// Progress flushed after the traceback.
+		crashOutput + "running import\r\n",
+		// A chained exception: the last traceback's.
+		"Traceback (most recent call last):\r\n  File \"a.py\", line 1, in f\r\nKeyError: 'x'\r\n\r\n" +
+			"During handling of the above exception, another exception occurred:\r\n\r\n" + crashOutput,
+		// Cut by bounded inside the frames, in a line.
+		"Traceback (most recent call last):\r\n  File \"a.py\", line 1, in f\r\n\n[...]\nsite-packages/b.py\", line 2, in g\r\n" +
+			"    g()\r\n" + crashException + "\r\n",
+	} {
+		if got := exception(output); got != crashException {
+			t.Errorf("exception(%q) = %q", output, got)
+		}
+	}
+	if got := exception("Segmentation fault\r\n"); got != "Segmentation fault" {
+		t.Errorf("got %q", got)
+	}
+}
+
+func TestAnImportCrashWithARefusalIsACrash(t *testing.T) {
+	g := startupGuest(t, "Opengear1")
+	g.importCrashes, g.importCrashOutput = 1, crashOutput+"Error detected during IMPORT operation\r\n"
+	got, _, err := runGuest(t, g, startupPlan, beforeStartupConfig)
+	var refused *ConfigRefusedError
+	if err == nil || errors.As(err, &refused) || got.ImportCrashed != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+}
+
+func TestACrashRecordStaysUntilAnotherConfigIsApplied(t *testing.T) {
+	// A crashes twice; B is refused; A, given again, is not imported.
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 2, t: t}
+	got, _ := c.boot(beforeStartupConfig)
+	got, _ = c.boot(got)
+	c.g = rebooted(t, c.g)
+	c.g.importRefuses = true
+	b := startupPlan
+	b.StartupConfig = append([]byte("# B\n"), startupConfig...)
+	got, _, err := runGuest(t, c.g, b, got)
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || refused.Crashed || got.CrashedStartupConfig != startupConfigSum() {
+		t.Fatalf("B: got %v, progress %+v", err, got)
+	}
+	c.g = rebooted(t, c.g)
+	got, _, err = runGuest(t, c.g, startupPlan, got)
+	if !errors.As(err, &refused) || !refused.Crashed || c.g.importTries != 0 {
+		t.Fatalf("A again: got %v, %d imports, progress %+v", err, c.g.importTries, got)
 	}
 }

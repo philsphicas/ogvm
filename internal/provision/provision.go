@@ -620,18 +620,47 @@ func crashed(status, output string) bool {
 		status == "139" || status == "134" || status == "135"
 }
 
-// exception is a crash's last line, which names its exception, in at most
-// 200 bytes.
+// exception is the line of a crash's output that names its exception, in
+// at most 200 bytes: the first unindented line after its last traceback's
+// start (output flushed later may follow it), or after bounded's cut if
+// that start is lost; else its last line.
 func exception(output string) string {
-	all := lines(output)
-	if len(all) == 0 {
-		return "no output"
+	raw := strings.Split(output, "\n")
+	from := -1
+	for i := len(raw) - 1; i >= 0 && from < 0; i-- {
+		if strings.HasPrefix(raw[i], traceback) {
+			from = i + 1
+		}
 	}
-	last := all[len(all)-1]
-	if len(last) > 200 {
-		last = strings.ToValidUTF8(last[:200], "") + "..."
+	for i := len(raw) - 1; i >= 0 && from < 0; i-- {
+		if strings.TrimSpace(raw[i]) == "[...]" {
+			// Past the line the cut may start in.
+			from = i + 2
+		}
 	}
-	return last
+	line := ""
+	for i := max(from, 0); from >= 0 && i < len(raw); i++ {
+		if strings.TrimSpace(raw[i]) == "[...]" {
+			// The cut, and the line it may start in.
+			i++
+			continue
+		}
+		if r := raw[i]; r != "" && r[0] != ' ' && r[0] != '\t' && len(lines(r)) == 1 {
+			line = lines(r)[0]
+			break
+		}
+	}
+	if line == "" {
+		all := lines(output)
+		if len(all) == 0 {
+			return "no output"
+		}
+		line = all[len(all)-1]
+	}
+	if len(line) > 200 {
+		line = strings.ToValidUTF8(line[:200], "") + "..."
+	}
+	return line
 }
 
 // startupConfig applies the startup config with ogcli import, after every
@@ -679,8 +708,6 @@ func (s *session) startupConfig(config []byte) error {
 	if _, err := s.commandWithin(s.t.Import, fmt.Sprintf(`rm -f %[1]s.new && (umask 077 && ogcli --no-color export %[1]s.new) && mv %[1]s.new %[1]s && sync`, guestSnapshot)); err != nil {
 		return fmt.Errorf("saving the guest's configuration before the startup config: %w", err)
 	}
-	// Another startup config than one it crashed on.
-	s.progress.CrashedStartupConfig, s.progress.StartupConfigCrash = "", ""
 	if s.progress.ImportCrashed != sum {
 		s.progress.ImportCrashed = ""
 	}
@@ -692,17 +719,10 @@ func (s *session) startupConfig(config []byte) error {
 	var exit *exitError
 	switch {
 	case err == nil:
+		// The record of another config that crashed goes once this one
+		// is applied.
 		s.progress.StartupConfigApplied, s.progress.ImportCrashed = true, ""
-	case errors.As(err, &exit) && importRefused(out):
-		// Nothing of it is applied; the next boot tries again.
-		s.progress.StartupConfig, s.progress.ImportCrashed = "", ""
-		if err := s.save(); err != nil {
-			return err
-		}
-		if err := s.removeStartupCopies(true); err != nil {
-			return err
-		}
-		return &ConfigRefusedError{Reason: importErrors(out)}
+		s.progress.CrashedStartupConfig, s.progress.StartupConfigCrash = "", ""
 	case errors.As(err, &exit) && crashed(exit.status, out) && s.progress.ImportCrashed != sum:
 		// As an interrupted import, the next boot undoes it and tries
 		// once more.
@@ -729,6 +749,16 @@ func (s *session) startupConfig(config []byte) error {
 			return err
 		}
 		return &ConfigRefusedError{Reason: crash, Crashed: true}
+	case errors.As(err, &exit) && importRefused(out):
+		// Nothing of it is applied; the next boot tries again.
+		s.progress.StartupConfig, s.progress.ImportCrashed = "", ""
+		if err := s.save(); err != nil {
+			return err
+		}
+		if err := s.removeStartupCopies(true); err != nil {
+			return err
+		}
+		return &ConfigRefusedError{Reason: importErrors(out)}
 	case errors.As(err, &exit):
 		// Not a refusal the firmware rolled back: as an interrupted
 		// import, the next boot undoes it and applies it again.
