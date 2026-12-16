@@ -1082,8 +1082,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
-		if processes != nil {
-			processes.Close(2 * time.Second)
+		// Within the container runtime's grace period, after QEMU's stop.
+		if processes != nil && !processes.Close(500*time.Millisecond) {
+			r.logf("warning: this boot's QEMU log %s may be incomplete: writing it did not finish", processes.path)
 		}
 		if m.serialPorts != nil {
 			m.serialPorts.Detach()

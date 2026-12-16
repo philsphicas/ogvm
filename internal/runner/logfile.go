@@ -103,8 +103,8 @@ func (l *logFile) Close() error {
 // processLog is the log of a boot's child processes, QEMU and the software
 // TPM, which write to a pipe. Its reader only queues what they write, and a
 // writer of its own writes the log, so that a child never waits for the
-// log, even a stuck one: beyond processLogQueue chunks, output is dropped,
-// and the log says how much.
+// log, even a stuck one: beyond processLogQueue chunks, the oldest output
+// waiting is dropped, so that the latest is kept, and the log says how much.
 type processLog struct {
 	*logFile
 	// w is the pipe the children write to.
@@ -140,11 +140,16 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 		for {
 			buf := make([]byte, 32*1024)
 			n, err := r.Read(buf)
-			if n > 0 {
+			for n > 0 {
 				select {
 				case queue <- buf[:n]:
+					n = 0
 				default:
-					dropped.Add(int64(n))
+					select {
+					case old := <-queue:
+						dropped.Add(int64(len(old)))
+					default:
+					}
 				}
 			}
 			if err != nil {
@@ -176,14 +181,17 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 
 // Close ends the log once its writers, which have exited, are done: it
 // waits at most wait for the rest of their output to be written, and then
-// not for a log that is stuck.
-func (p *processLog) Close(wait time.Duration) {
+// not for a log that is stuck. It reports whether the log was finished.
+func (p *processLog) Close(wait time.Duration) bool {
 	_ = p.w.Close()
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	finished := true
 	select {
 	case <-p.written:
 	case <-timer.C:
+		finished = false
 	}
 	_ = p.r.Close()
+	return finished
 }

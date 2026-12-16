@@ -88,7 +88,9 @@ func TestProcessLogCloseDoesNotWaitForAStuckLog(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	p.Close(100 * time.Millisecond)
+	if p.Close(100 * time.Millisecond) {
+		t.Fatal("a stuck log reported finished")
+	}
 	if time.Since(start) > time.Second {
 		t.Fatalf("Close took %v", time.Since(start))
 	}
@@ -120,13 +122,19 @@ func TestProcessLogDropsRatherThanHoldUpItsWriters(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("a stuck log held up its writers")
 	}
+	// The last output is kept.
+	if _, err := p.w.Write([]byte("the last line\n")); err != nil {
+		t.Fatal(err)
+	}
 	p.mu.Unlock()
-	p.Close(3 * time.Second)
+	if !p.Close(3 * time.Second) {
+		t.Fatal("the log did not finish")
+	}
 	data, err := os.ReadFile(p.path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(data, []byte("bytes of output were dropped")) {
-		t.Fatalf("no note of the dropped output in %d bytes", len(data))
+	if !bytes.Contains(data, []byte("the last line\n[ogvm: ")) || !bytes.Contains(data, []byte("bytes of output were dropped")) {
+		t.Fatalf("no last line, or no note of the dropped output, in %d bytes", len(data))
 	}
 }
