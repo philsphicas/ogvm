@@ -1692,6 +1692,9 @@ func TestATracebackLostFromTheMiddleIsStillACrash(t *testing.T) {
 		// The exception is in the middle, before flushed output.
 		{strings.Repeat("noise\n", 1250) + "Traceback (most recent call last):\n  File \"a.py\", line 1, in f\n    f()\n" +
 			crashException + "\n" + strings.Repeat("progress\n", 500), crashException},
+		// A long exception, cut in the guest: the marker stays short.
+		{strings.Repeat("noise\n", 1250) + "Traceback (most recent call last):\n  File \"a.py\", line 1, in f\n" +
+			"ValueError: " + strings.Repeat("x", 20000) + "\n", "ValueError: " + strings.Repeat("x", 188)},
 		// Not a traceback: the last line, past the cut.
 		{strings.Repeat("noise\n", 2000) + "Segmentation fault\n", "Segmentation fault"},
 	} {

@@ -839,7 +839,7 @@ func (s *session) undoInterruptedImport() (bool, error) {
 func bounded(command string) string {
 	return fmt.Sprintf(`{ if : > %[2]s; then { %[1]s; } > %[2]s 2>&1; rc=$?; `+
 		`t=$(grep -n '`+traceback+`' %[2]s | tail -n 1); if [ -n "$t" ]; then t=${t%%%%:*}; `+
-		`printf '%%s: %%s]\n' '`+tracebackMarker+`' "$(tail -n +$((t + 1)) %[2]s | grep -v '^[[:space:]]' | grep -m 1 .)"; fi; `+
+		`printf '%%s: %%s]\n' '`+tracebackMarker+`' "$(tail -n +$((t + 1)) %[2]s | grep -v '^[[:space:]]' | grep -m 1 . | cut -c 1-200)"; fi; `+
 		`if [ "$(wc -c < %[2]s)" -le 8192 ]; then cat %[2]s; `+
 		`else head -c 6144 %[2]s; printf '\n[...]\n'; tail -c 2048 %[2]s; fi; (exit $rc); else (exit %[3]s); fi; }`, command, guestOutput, notRun)
 }
