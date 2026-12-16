@@ -1602,7 +1602,7 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	case errors.As(res.err, &refused):
 		undone := "the firmware rolled it back"
 		if refused.Crashed {
-			undone = "ogvm undid what it applied, and does not import it again"
+			undone = "ogvm undid what it applied, and does not import that startup config again"
 		}
 		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",

@@ -84,8 +84,10 @@ type fakeGuest struct {
 	// importCrashes and restoreCrashes: ogcli import, after applying the
 	// config, and ogcli restore crash that many more times.
 	importCrashes, restoreCrashes int
-	// importTries counts the imports run.
-	importTries int
+	// importTries counts the imports run; restoreCrashAfterImport: ogcli
+	// restore crashes once an import has run.
+	importTries             int
+	restoreCrashAfterImport bool
 	// importKilled: ogcli import dies, after applying the config, without
 	// refusing it.
 	importKilled bool
@@ -163,8 +165,9 @@ func (g *fakeGuest) startupConfigCommand(command string) (string, string, bool) 
 		if g.restoreFails {
 			return "running restore\r\nrestore failed with the following error(s):\r\n* Error: no\r\n", "1", true
 		}
-		if g.restoreCrashes > 0 {
+		if g.restoreCrashes > 0 || g.restoreCrashAfterImport && g.importTries > 0 {
 			g.restoreCrashes--
+			g.restoreCrashAfterImport = false
 			return crashOutput, "1", true
 		}
 		n, _ := strconv.Atoi(string(data))
@@ -1541,24 +1544,26 @@ type crashedGuest struct {
 	g                 *fakeGuest
 	imports, restores int
 	t                 *testing.T
+	log               strings.Builder
 }
 
 func (c *crashedGuest) boot(progress Progress) (Progress, error) {
 	c.g = rebooted(c.t, c.g)
 	c.g.importCrashes, c.g.restoreCrashes = c.imports, c.restores
-	got, _, err := runGuest(c.t, c.g, startupPlan, progress)
+	record := func(p Progress) error { progress = p; return nil }
+	err := Run(c.g, startupPlan, progress, testTimeouts, record, func(format string, args ...any) { fmt.Fprintf(&c.log, format+"\n", args...) })
 	c.imports, c.restores = c.g.importCrashes, c.g.restoreCrashes
-	return got, err
+	return progress, err
 }
 
 func TestStartupConfigImportCrashIsTriedOnceMore(t *testing.T) {
 	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 1, t: t}
 	got, err := c.boot(beforeStartupConfig)
-	if err == nil || !strings.Contains(err.Error(), "crashed ("+crashException+"); the next boot undoes") || !got.ImportCrashed || got.Complete {
+	if err == nil || !strings.Contains(err.Error(), "crashed ("+crashException+"); the next boot undoes") || got.ImportCrashed != startupConfigSum() || got.Complete {
 		t.Fatalf("got %v, progress %+v", err, got)
 	}
 	// The next boot undoes what it applied, and imports it again.
-	if got, err = c.boot(got); err != nil || !got.StartupConfigApplied || got.ImportCrashed || len(c.g.imported) != 1 {
+	if got, err = c.boot(got); err != nil || !got.StartupConfigApplied || got.ImportCrashed != "" || len(c.g.imported) != 1 {
 		t.Fatalf("got %v, progress %+v, imported %d", err, got, len(c.g.imported))
 	}
 }
@@ -1573,7 +1578,7 @@ func TestStartupConfigImportCrashingTwiceIsNotTriedAgain(t *testing.T) {
 	}
 	// Undone: the guest holds none of it, and nothing is left of it.
 	if got.CrashedStartupConfig != startupConfigSum() || got.StartupConfigCrash != crashException || got.StartupConfig != "" ||
-		got.ImportCrashed || got.Complete || len(c.g.imported) != 0 || len(leftovers(c.g)) != 0 {
+		got.ImportCrashed != "" || got.Complete || len(c.g.imported) != 0 || len(leftovers(c.g)) != 0 {
 		t.Fatalf("progress %+v, imported %d, left %v", got, len(c.g.imported), leftovers(c.g))
 	}
 	// Later boots do not import it again.
@@ -1612,5 +1617,67 @@ func TestStartupConfigRestoreCrashIsTriedOnceMore(t *testing.T) {
 		if err != nil || !got.Complete || !got.StartupConfigPartial || got.RestoreCrashed {
 			t.Fatalf("twice: got %v, progress %+v", err, got)
 		}
+		if !strings.Contains(c.log.String(), "ogcli restore crashed twice: "+crashException) {
+			t.Fatalf("twice: logged %q", c.log.String())
+		}
+	}
+}
+
+func TestStartupConfigCrashedTwiceStaysRecordedThroughAFailedUndo(t *testing.T) {
+	// The second crash's undo crashes too: the next boot undoes it, and
+	// imports the startup config no third time.
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 99, t: t}
+	got, _ := c.boot(beforeStartupConfig)
+	imports := c.g.importTries
+	c.restores = 0
+	c.g = rebooted(t, c.g)
+	c.g.importCrashes = 99
+	// The restore before the second import works; the one after it
+	// crashes.
+	c.g.restoreCrashAfterImport = true
+	got, _, err := runGuest(t, c.g, startupPlan, got)
+	imports += c.g.importTries
+	if err == nil || !strings.Contains(err.Error(), "ogcli restore crashed") || got.CrashedStartupConfig != startupConfigSum() {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	got, err = c.boot(got)
+	imports += c.g.importTries
+	var refused *ConfigRefusedError
+	if !errors.As(err, &refused) || !refused.Crashed || imports != 2 || len(c.g.imported) != 0 || got.StartupConfig != "" {
+		t.Fatalf("got %v, %d imports, imported %d, progress %+v", err, imports, len(c.g.imported), got)
+	}
+}
+
+func TestStartupConfigCrashIsCountedPerConfig(t *testing.T) {
+	// A crashes once; B, given before the next boot, crashes once too: its
+	// first crash, which the next boot tries once more.
+	c := &crashedGuest{g: startupGuest(t, "Opengear1"), imports: 2, t: t}
+	got, _ := c.boot(beforeStartupConfig)
+	c.g = rebooted(t, c.g)
+	c.g.importCrashes = c.imports
+	b := startupPlan
+	b.StartupConfig = append([]byte("# B\n"), startupConfig...)
+	got, _, err := runGuest(t, c.g, b, got)
+	digest := sha256.Sum256(b.StartupConfig)
+	if err == nil || !strings.Contains(err.Error(), "tries once more") || got.ImportCrashed != hex.EncodeToString(digest[:]) || got.CrashedStartupConfig != "" {
+		t.Fatalf("got %v, progress %+v", err, got)
+	}
+}
+
+func TestATracebackLostFromTheMiddleIsStillACrash(t *testing.T) {
+	// bounded keeps the start and end of long output: a traceback's start
+	// may be in the middle it drops, but not its exception.
+	dir := t.TempDir()
+	long := strings.Repeat("noise\n", 1250) + "Traceback (most recent call last):\n" + strings.Repeat("  frame\n", 300) + crashException + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "out"), []byte(long), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := strings.ReplaceAll(bounded("cat "+filepath.Join(dir, "out")+"; false"), guestOutput, filepath.Join(dir, "output"))
+	out, err := exec.Command("sh", "-c", command).CombinedOutput()
+	if err == nil || strings.Contains(string(out), "Traceback (most recent call last):\n") {
+		t.Fatalf("the middle was kept, or the status lost: %v", err)
+	}
+	if !crashed("1", string(out)) || exception(string(out)) != crashException {
+		t.Fatalf("crashed %v, exception %q", crashed("1", string(out)), exception(string(out)))
 	}
 }

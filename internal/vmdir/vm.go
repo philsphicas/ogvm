@@ -164,11 +164,11 @@ type Provisioning struct {
 	// StartupConfigPartial: its import was interrupted and could not be
 	// applied again, so the guest may hold only part of it.
 	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
-	// ImportCrashed and RestoreCrashed: ogcli import crashed on the
-	// startup config, or ogcli restore as it undid an interrupted import;
-	// each is tried once more.
-	ImportCrashed  bool `json:"import_crashed,omitempty"`
-	RestoreCrashed bool `json:"restore_crashed,omitempty"`
+	// ImportCrashed is the SHA256 of a startup config that ogcli import
+	// crashed on once; RestoreCrashed: ogcli restore crashed as it undid an
+	// interrupted import. Each is tried once more.
+	ImportCrashed  string `json:"import_crashed,omitempty"`
+	RestoreCrashed bool   `json:"restore_crashed,omitempty"`
 	// CrashedStartupConfig is the SHA256 of a startup config ogcli import
 	// crashed on twice, which is not imported again; StartupConfigCrash is
 	// the exception it crashed with.
@@ -336,6 +336,7 @@ func (vm *VM) validate() error {
 		p.StartupConfig == "" && (p.StartupConfigApplied || p.StartupConfigPartial) || p.StartupConfigApplied && p.StartupConfigPartial ||
 		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial ||
 		p.CrashedStartupConfig != "" && !sha256Pattern.MatchString(p.CrashedStartupConfig) ||
+		p.ImportCrashed != "" && !sha256Pattern.MatchString(p.ImportCrashed) ||
 		(p.CrashedStartupConfig == "") != (p.StartupConfigCrash == "") || len(p.StartupConfigCrash) > 1024 {
 		return errors.New("invalid startup config progress")
 	}

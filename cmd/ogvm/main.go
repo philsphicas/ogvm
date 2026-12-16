@@ -315,6 +315,10 @@ func show(out io.Writer, dir string) error {
 		case p.StartupConfig != "":
 			done = append(done, "startup config import started, outcome pending (sha256 "+p.StartupConfig+")")
 		}
+		if p.CrashedStartupConfig != "" {
+			done = append(done, "the firmware's ogcli import crashed twice on the startup config sha256 "+p.CrashedStartupConfig+
+				" ("+p.StartupConfigCrash+"): it is not imported again; fix "+config.EnvStartupConfig)
+		}
 		if len(done) == 0 {
 			done = append(done, "nothing done yet")
 		}
