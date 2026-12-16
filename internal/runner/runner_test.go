@@ -829,24 +829,36 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote, false, true)
-		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
+		err := quietRestartError("platypus_0", "/data/logs", wrote, false, "the VM's TPM state is")
+		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") ||
+			!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
 			t.Errorf("%v: %v", wrote, err)
 		}
 	}
-	// CPUs and memory are a likely cause only where the disk keys are
-	// sealed against them.
-	if err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, false, true); !strings.Contains(err.Error(), "CPUs or memory") {
-		t.Error(err)
+}
+
+// The likely causes are what the disk keys are sealed against: CPUs and
+// memory only on the legacy BIOS, the model and BIOS on any OM2200.
+func TestUnsealCause(t *testing.T) {
+	vm := testVM()
+	vm.Platform = "om2200"
+	for bios, want := range map[string]string{
+		"c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f": "CPUs or memory",
+		assets.Pinned().CurrentBIOS().SHA256:                               "its model or BIOS",
+	} {
+		vm.Assets.BIOSSHA256 = bios
+		if got := unsealCause(vm); !strings.Contains(got, want) {
+			t.Errorf("BIOS %s: %q", bios, got)
+		}
 	}
-	if err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, false, false); strings.Contains(err.Error(), "CPUs or memory") ||
-		!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
-		t.Error(err)
+	vm.Platform, vm.Model, vm.Assets.BIOSSHA256 = "cm8100", "CM8148-10G", ""
+	if got := unsealCause(vm); got != "the VM's TPM state is" {
+		t.Errorf("CM8100: %q", got)
 	}
 }
 
 func TestQuietRestartErrorAfterARetry(t *testing.T) {
-	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true, true)
+	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true, "the VM's TPM state is")
 	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
 		t.Fatal(err)
 	}

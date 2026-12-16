@@ -763,7 +763,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		if !good && m.output != nil && !m.output.spoke() {
 			if unsealFailure(m.wrote) {
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried, m.vm.LegacyBIOS())
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried, unsealCause(m.vm))
 			}
 			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
@@ -1598,9 +1598,8 @@ func (r *runner) booted(m *machine) error {
 
 // quietRestartError explains a stop after a quiet restart, in which the
 // guest, as wrote says, did not write to its disk. retried: the slot kept
-// its trial, as the VM had never booted. legacy: the VM is on the legacy
-// BIOS, so its disk keys are sealed against its CPUs and memory too.
-func quietRestartError(slot, logs string, wrote diskWrites, retried, legacy bool) error {
+// its trial, as the VM had never booted. changed is unsealCause's.
+func quietRestartError(slot, logs string, wrote diskWrites, retried bool, changed string) error {
 	stopped := "Stopped so as not to use up the other slot's trial too"
 	next := "the next start boots the other slot if it is still good"
 	if retried {
@@ -1611,15 +1610,24 @@ func quietRestartError(slot, logs string, wrote diskWrites, retried, legacy bool
 	if wrote == diskUnknown {
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
 	}
-	changed := "the VM's TPM state is"
-	if legacy { // Legacy BIOS
-		changed = "the VM's virtual hardware (such as its CPUs or memory) or its TPM state is"
-	}
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
 		"Likely causes: the firmware could not unseal its disk keys from the TPM, because %s not what it was when it sealed them; "+
 		"or the firmware restarted itself early in its boot. "+
 		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
 		slot, what, logs, changed, stopped, next)
+}
+
+// unsealCause says what, changed, would keep the firmware of vm from
+// unsealing its disk keys: what they are sealed against.
+func unsealCause(vm *vmdir.VM) string {
+	switch {
+	case vm.LegacyBIOS(): // Legacy BIOS
+		return "the VM's virtual hardware (such as its CPUs or memory) or its TPM state is"
+	case vm.Platform == string(model.OM2200):
+		// The normalized BIOS still measures the SKU and its own version.
+		return "the VM's TPM state, or its model or BIOS, is"
+	}
+	return "the VM's TPM state is"
 }
 
 // stampDisk returns the disk image's stamp.
