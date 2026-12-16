@@ -17,7 +17,7 @@ jobs:
         with:
           go-version-file: go.mod
       - name: make build
-        run: make build VERSION=ci && test "$(./build/ogvm version)" = "ogvm ci"
+        run: make build VERSION=ci && test "$(./build/ogvm version | head -n 1)" = "ogvm ci"
       - name: go vet
         run: go vet ./...
       - name: go test -race
@@ -54,7 +54,7 @@ jobs:
             git config --global --add safe.directory /src
             go version
             make build VERSION=ci
-            test "$(./build/ogvm version)" = "ogvm ci"
+            test "$(./build/ogvm version | head -n 1)" = "ogvm ci"
             go version -m build/ogvm | grep -x ".*microsoft_systemcrypto=1"
             go vet ./...
             go test -race ./...
@@ -69,6 +69,8 @@ jobs:
       - name: Smoke test
         run: |
           docker run --rm ogvm:ci version
+          # The release lists the image's OS packages this way.
+          docker run --rm --entrypoint rpm ogvm:ci -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' | grep -q '^swtpm '
           # Without a model, an empty VM directory is refused with advice.
           if docker run --rm ogvm:ci run 2>err.txt; then exit 1; fi
           grep 'set OGVM_MODEL' err.txt
