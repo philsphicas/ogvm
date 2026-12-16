@@ -11,8 +11,8 @@
 # - making the golden image exits 0, and the golden image never runs;
 # - each clone is provisioned, with its own SSH keys, HTTPS certificate and
 #   machine ID, which sshd and the web server use, and its own MAC
-#   addresses; an OM2200 clone has the golden image's serial number, a
-#   CM8100 clone its own;
+#   addresses and serial number; and c2 runs with other CPUs than the
+#   golden image's (on OM2200, the normalized BIOS does not measure them);
 # - the clones reach each other on the segment;
 # - a clone keeps its identity when its container is stopped and started;
 # - with OGVM_UPGRADE, a newer bundle that web serves, a clone upgrades
@@ -186,8 +186,14 @@ clone() {
       env:
         OGVM_GOLDEN: /golden
         OGVM_NET3_ADDR: $(address "$1")/24
+$([ "$1" != c2 ] || echo "        OGVM_CPUS: \"$c2_cpus\"")
 YAML
 }
+# The golden image has the model's CPUs; c2 runs with fewer.
+case $platform in
+om2200) c2_cpus=2 ;;
+cm8100) c2_cpus=1 ;;
+esac
 cat >"$work/lab.clab.yml" <<YAML
 name: $LAB
 topology:
@@ -229,15 +235,9 @@ done
 serial() { field "$1" Instance | sed -n 's/.*serial number \([^ ,)]*\).*/\1/p'; }
 s0=$(serial golden) s1=$(serial c1) s2=$(serial c2)
 if [ -z "$s0" ] || [ -z "$s1" ] || [ -z "$s2" ]; then fail "ogvm show reports no serial numbers: '$s0' '$s1' '$s2'"; fi
-case $platform in
-om2200)
-	if [ "$s1" != "$s0" ] || [ "$s2" != "$s0" ]; then fail "the OM2200 clones do not have the golden image's serial number $s0: $s1, $s2"; fi
-	;;
-cm8100)
-	if [ "$s1" = "$s2" ] || [ "$s1" = "$s0" ] || [ "$s2" = "$s0" ]; then fail "the CM8100 clones share a serial number: $s0, $s1, $s2"; fi
-	;;
-esac
+if [ "$s1" = "$s2" ] || [ "$s1" = "$s0" ] || [ "$s2" = "$s0" ]; then fail "the clones share a serial number: $s0, $s1, $s2"; fi
 log "serial numbers: golden image $s0, clones $s1, $s2"
+field c2 Resources | grep -q "this run has $c2_cpus CPUs" || fail "c2 does not run with $c2_cpus CPUs: $(field c2 Resources)"
 for i in 1 2 3; do
 	[ "$(line c1 "$i")" != "$(line c2 "$i")" ] || fail "the clones share $(line c1 "$i")"
 done

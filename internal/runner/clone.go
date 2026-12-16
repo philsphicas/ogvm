@@ -87,6 +87,12 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if err := r.cloneConflict(golden); err != nil {
 		return nil, err
 	}
+	// The clone's CPUs and memory at creation: the golden image's, unless
+	// the settings change them.
+	cpus, mem, err := r.resources(m.Spec(), golden)
+	if err != nil {
+		return nil, err
+	}
 	// A firmware image's clones are of its own bundle's golden images.
 	if _, err := os.Lstat(bakedFirmware); err == nil {
 		sum, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
@@ -225,7 +231,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	resources := *golden.Resources
+	resources := vmdir.Resources{CPUs: cpus, MemoryMiB: mem}
 	assets := golden.Assets
 	assets.Kernels = maps.Clone(assets.Kernels)
 	vm := &vmdir.VM{
@@ -252,20 +258,21 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 }
 
 // cloneConflict refuses settings that contradict what the golden image
-// fixed for its clones: its model, CPUs and memory may be set only to its
-// own, and a startup config must be for its firmware.
+// fixed for its clones: its model may be set only to its own, as may its
+// CPUs and memory on the legacy BIOS, and a startup config must be for its
+// firmware.
 func (r *runner) cloneConflict(golden *vmdir.VM) error {
 	s := r.settings
 	if s.Model != "" && s.Model != golden.Model {
 		return fmt.Errorf("%s=%s, but the golden image %s is a %s; unset %s", config.EnvModel, s.Model, s.Golden, golden.Model, config.EnvModel)
 	}
-	if golden.Resources == nil || s.CPUs != 0 && s.CPUs != golden.Resources.CPUs || s.MemoryMiB != 0 && s.MemoryMiB != golden.Resources.MemoryMiB {
-		cpus, mem := 0, 0
-		if golden.Resources != nil {
-			cpus, mem = golden.Resources.CPUs, golden.Resources.MemoryMiB
+	if golden.Resources == nil {
+		return fmt.Errorf("the golden image %s records no CPUs and memory", s.Golden)
+	}
+	if golden.LegacyBIOS() { // Legacy BIOS
+		if err := r.legacyCloneResources(golden); err != nil {
+			return err
 		}
-		return fmt.Errorf("the golden image %s has %d CPUs and %d MiB, which its clones keep; unset %s and %s",
-			s.Golden, cpus, mem, config.EnvCPUs, config.EnvMemory)
 	}
 	if !s.OptOut {
 		// Its VERSION line, against the firmware the clone first boots.
