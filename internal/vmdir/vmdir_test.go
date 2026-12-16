@@ -231,17 +231,17 @@ func TestCM8100RoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":                  func(vm *VM) { vm.Schema = Schema + 1 },
-		"schema 1 with resources": func(vm *VM) { vm.Schema = LegacySchema },
-		"no resources":            func(vm *VM) { vm.Resources = nil },
-		"ID":                      func(vm *VM) { vm.ID = "../x" },
-		"bundle pin":              func(vm *VM) { vm.Firmware.BundleSHA256 = "x" },
-		"QEMU pin":                func(vm *VM) { vm.Assets.QEMUManifestSHA256 = "" },
-		"QEMU build":              func(vm *VM) { vm.Assets.QEMU = "x" },
-		"model":                   func(vm *VM) { vm.Model = "OM9999" },
-		"platform":                func(vm *VM) { vm.Platform = "cm8100" },
-		"BIOS pin":                func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
-		"OM2200 kernel pin":       func(vm *VM) { vm.Assets.Kernels = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256} },
+		"schema":            func(vm *VM) { vm.Schema = Schema + 1 },
+		"schema 2":          func(vm *VM) { vm.Schema = 2 },
+		"no resources":      func(vm *VM) { vm.Resources = nil },
+		"ID":                func(vm *VM) { vm.ID = "../x" },
+		"bundle pin":        func(vm *VM) { vm.Firmware.BundleSHA256 = "x" },
+		"QEMU pin":          func(vm *VM) { vm.Assets.QEMUManifestSHA256 = "" },
+		"QEMU build":        func(vm *VM) { vm.Assets.QEMU = "x" },
+		"model":             func(vm *VM) { vm.Model = "OM9999" },
+		"platform":          func(vm *VM) { vm.Platform = "cm8100" },
+		"BIOS pin":          func(vm *VM) { vm.Assets.BIOSSHA256 = "" },
+		"OM2200 kernel pin": func(vm *VM) { vm.Assets.Kernels = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256} },
 		"CM8100 BIOS pin": func(vm *VM) {
 			vm.Model, vm.Platform = "CM8148-10G", "cm8100"
 			vm.Assets.Kernels = map[string]string{"6.18.33-og": vm.Assets.BIOSSHA256}
@@ -486,16 +486,21 @@ func TestInspectUnreadableLostAndFound(t *testing.T) {
 	}
 }
 
-func TestLoadLegacySchema(t *testing.T) {
-	dir := t.TempDir()
-	vm := testVM(t)
-	vm.Schema, vm.Resources = LegacySchema, nil
-	if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	got, err := Load(dir)
-	if err != nil || got.Resources != nil {
-		t.Fatalf("got %+v, %v", got, err)
+func TestPreReleaseSchemasAreRefused(t *testing.T) {
+	// Schemas 1 and 2 came only from builds before v0.1.0.
+	for _, schema := range []int{1, 2} {
+		dir := t.TempDir()
+		vm := testVM(t)
+		vm.Schema = schema
+		if schema == 1 {
+			vm.Resources = nil
+		}
+		if err := os.WriteFile(filepath.Join(dir, VMFile), []byte(mustJSON(t, vm)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Load(dir); err == nil || !strings.Contains(err.Error(), "recreate this VM") {
+			t.Errorf("schema %d: %v", schema, err)
+		}
 	}
 }
 
