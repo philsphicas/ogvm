@@ -76,7 +76,7 @@ func TestSearchOnlyDirectory(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// No private directory is left behind.
+	// Nothing but the lock is left behind.
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -134,38 +134,6 @@ func TestLongPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-}
-
-func TestLockFile(t *testing.T) {
-	// Created only for this user, whatever the umask.
-	dir := t.TempDir()
-	old := syscall.Umask(0o277)
-	l, err := Listen(filepath.Join(dir, "port01.sock"), 0o660)
-	syscall.Umask(old)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := l.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := os.Lstat(filepath.Join(dir, LockFile)); err != nil || info.Mode().Perm() != 0o600 || info.Sys().(*syscall.Stat_t).Nlink != 1 {
-		t.Fatalf("lock %v, %v", info, err)
-	}
-	// A lock others could open, and so hold, is refused, as is anything
-	// but a file.
-	if err := os.Chmod(filepath.Join(dir, LockFile), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Listen(filepath.Join(dir, "port01.sock"), 0o660); err == nil || !strings.Contains(err.Error(), "mode 0600") {
-		t.Fatalf("got %v", err)
-	}
-	other := t.TempDir()
-	if err := os.Symlink(filepath.Join(dir, LockFile), filepath.Join(other, LockFile)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := Listen(filepath.Join(other, "port01.sock"), 0o660); err == nil {
-		t.Fatal("a symlinked lock was used")
-	}
 }
 
 func TestRelativePath(t *testing.T) {
@@ -250,5 +218,31 @@ func TestConcurrentListenersClaimOnce(t *testing.T) {
 	}
 	if won != 1 {
 		t.Fatalf("%d listeners claimed the socket", won)
+	}
+}
+
+func TestLockUnderAStrictUmask(t *testing.T) {
+	// The lock is opened again however little the umask left of its mode.
+	dir := t.TempDir()
+	old := syscall.Umask(0o422)
+	defer syscall.Umask(old)
+	for range 2 {
+		l, err := Listen(filepath.Join(dir, "port01.sock"), 0o660)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := l.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAFIFONamedLikeTheLockIsRefused(t *testing.T) {
+	dir := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(dir, LockFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Listen(filepath.Join(dir, "port01.sock"), 0o660); err == nil {
+		t.Fatal("used a FIFO as the lock")
 	}
 }

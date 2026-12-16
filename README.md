@@ -156,7 +156,7 @@ with a suggestion when one is a likely typo.
 | `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_DIR` | The VM directory. |
-| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if `/consoles` (or `/consoles/NODE` itself) is a mount in the container, else `DIR/consoles`. |
+| `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
@@ -435,9 +435,10 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   guest isn't running, input is discarded.
 - There's no flow control: up to 1 MiB waits for a side that isn't taking data, and
   beyond that it's dropped, so one side never holds up the other.
-- Natively, and in a container with `/consoles` mounted (or `OGVM_CONSOLES` set), the
+- Natively, and in a container with a `/consoles` (a mount) or `OGVM_CONSOLES` set, the
   ports listen. In a container without either, nothing outside could reach them, so they
-  are empty jacks.
+  are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
+  mounting only another node's leaves this node's sockets inside the container.
 - `ogvm show` lists the ports that have a client. The console can be cabled too, for
   example to another Opengear's port; `ogvm console` then reports it as in use.
 
