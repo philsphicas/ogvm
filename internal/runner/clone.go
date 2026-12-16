@@ -259,8 +259,8 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 
 // cloneConflict refuses settings that contradict what the golden image
 // fixed for its clones: its model may be set only to its own, as may its
-// CPUs and memory on the legacy BIOS, and a startup config must be for its
-// firmware.
+// CPUs and memory on the legacy BIOS (others must be in the model's range),
+// and a startup config must be for its firmware.
 func (r *runner) cloneConflict(golden *vmdir.VM) error {
 	s := r.settings
 	if s.Model != "" && s.Model != golden.Model {
@@ -273,6 +273,13 @@ func (r *runner) cloneConflict(golden *vmdir.VM) error {
 		if err := r.legacyCloneResources(golden); err != nil {
 			return err
 		}
+	}
+	m, err := model.Lookup(golden.Model)
+	if err != nil {
+		return fmt.Errorf("the golden image: %w", err)
+	}
+	if _, _, err := r.resources(m.Spec(), golden); err != nil {
+		return err
 	}
 	if !s.OptOut {
 		// Its VERSION line, against the firmware the clone first boots.
