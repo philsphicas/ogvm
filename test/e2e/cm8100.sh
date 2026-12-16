@@ -38,7 +38,7 @@ exec 3>&2
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
+	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 cleanup() {
@@ -87,16 +87,26 @@ identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
 # status_json: og1's status snapshot, read from its VM directory, which
 # outlives its container.
 status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
-# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { status_json | jq -e "$1" >/dev/null; }
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
-# over: fail at once if og1's run is over.
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed")' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed: $(printf '%s' "$1" | jq -c '{state, error, provisioning}')"
+	fi
+}
+# over: fatal for og1's status snapshot, if there is one yet.
 over() {
 	snap=$(status_json) || return 0
-	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped"' >/dev/null 2>&1; then
-		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
-	fi
+	fatal "$snap"
 }
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
@@ -263,7 +273,7 @@ log "a restarted container"
 docker stop "clab-$LAB-og1" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker start "clab-$LAB-og1" >/dev/null
-wait_for 120 "the restarted run" status "(.run_id // \"\") != \"\" and .run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\""
+wait_for 120 "the restarted run" status "(.run_id // \"\") != \"\" and .run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\"" "$run"
 wait_for 1200 "the login prompt after the restart" console_shows 'og1 login:'
 [ "$(identity)" = "$id" ] || fail "the restarted container has another identity"
 if docker logs --since "$since" "clab-$LAB-og1" 2>&1 | grep -q "first boot:"; then fail "the restarted container provisioned again"; fi

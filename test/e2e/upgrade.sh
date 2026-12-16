@@ -46,7 +46,7 @@ exec 3>&2
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "$og1" 2>&1 | tail -20 >&2 || true
+	docker logs "$og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 # destroy: destroy the lab, if deployed, and make sure its containers are gone.
@@ -93,16 +93,26 @@ node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
 # status_json: og1's status snapshot, read from its VM directory, which
 # outlives its container.
 status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
-# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { status_json | jq -e "$1" >/dev/null; }
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
-# over [RUN]: fail at once if og1's run (not RUN) is over.
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed")' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed: $(printf '%s' "$1" | jq -c '{state, error, provisioning}')"
+	fi
+}
+# over [RUN]: fatal for og1's status snapshot, if there is one yet.
 over() {
 	snap=$(status_json) || return 0
-	if printf '%s' "$snap" | jq -e --arg old "${1:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped")' >/dev/null 2>&1; then
-		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
-	fi
+	fatal "$snap" "${1:-}"
 }
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails

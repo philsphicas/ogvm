@@ -15,6 +15,7 @@ import (
 	"io/fs"
 	"maps"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"slices"
@@ -27,6 +28,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
@@ -967,6 +969,48 @@ func TestHeartbeatStopsBeforeTheLastStatus(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if s, err := vmdir.ReadStatus(r.dir); err != nil || !s.Updated.Equal(last.Updated) || s.State != vmdir.StateStopped {
 		t.Fatalf("a heartbeat after the last status: %+v, %v", s, err)
+	}
+}
+
+func TestProvisioningOutcomesArePublished(t *testing.T) {
+	for _, c := range []struct {
+		name              string
+		err               error
+		complete, partial bool
+		state, text       string
+	}{
+		{"complete", nil, true, false, vmdir.ProvisioningComplete, "complete"},
+		{"complete, part of the startup config", nil, true, true, vmdir.ProvisioningComplete, "complete"},
+		{"interrupted", console.ErrGuestGone, false, false, vmdir.ProvisioningPending, "interrupted; it resumes at the next boot"},
+		{"a shell left open", &provision.ShellOpenError{Err: errors.New("no prompt")}, false, false, vmdir.ProvisioningFailed,
+			"failed; it resumes when the guest reboots: no prompt; the console may still hold a root shell"},
+		{"a refused startup config", &provision.ConfigRefusedError{Reason: "no"}, false, false, vmdir.ProvisioningFailed,
+			"failed; fix " + config.EnvStartupConfig + ", then start ogvm again: the firmware refused the startup config: no"},
+		{"another failure", errors.New("boom"), false, true, vmdir.ProvisioningFailed, "failed; it resumes at the next boot: boom"},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		r.publishing = true
+		vm := testVM()
+		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear2", Complete: c.complete, StartupConfig: strings.Repeat("a", 64),
+			StartupConfigApplied: !c.partial, StartupConfigPartial: c.partial}
+		m := &machine{vm: vm, hold: "net3", ports: []port{{name: "net3", link: "TAP tap0", linked: true}}}
+		guestEnd, _ := net.Pipe()
+		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
+		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
+		guestEnd.Close()
+		s, err := vmdir.ReadStatus(r.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Held until provisioning is complete.
+		if s.ProvisioningState != c.state || s.Provisioning != c.text || s.StartupConfigPartial != c.partial ||
+			len(s.Ports) != 1 || s.Ports[0].Held == c.complete {
+			t.Errorf("%s: %+v", c.name, s)
+		}
+		// The boot's cleanup releases a session that may hold a shell.
+		if _, open := c.err.(*provision.ShellOpenError); (m.held == session) != open {
+			t.Errorf("%s: held %v", c.name, m.held)
+		}
 	}
 }
 

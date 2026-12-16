@@ -645,7 +645,15 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return err
 	}
 	if m.links != nil {
-		defer m.links.Close()
+		defer func() {
+			// As after a guest's poweroff: the last snapshot says if
+			// the links were no longer followed. A stop may end the
+			// supervisor's connection too.
+			if ctx.Err() == nil {
+				r.linksEnded(m)
+			}
+			m.links.Close()
+		}()
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
@@ -883,6 +891,20 @@ func (r *runner) planProvisioning(m *machine) error {
 
 // lostLinks records that the container's links are no longer followed:
 // the supervisor's connection ended.
+// linksEnded takes the links' end, if the supervisor's connection has
+// ended: their last states, then the loss.
+func (r *runner) linksEnded(m *machine) {
+	if m.links == nil || m.linksLost {
+		return
+	}
+	select {
+	case <-m.links.Done():
+		r.updateLinks(m)
+		r.lostLinks(m)
+	default:
+	}
+}
+
 func (r *runner) lostLinks(m *machine) {
 	m.linksLost = true
 	r.publishPorts(m)
@@ -1008,14 +1030,7 @@ const (
 // boot runs one QEMU launch of the guest.
 func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
 	// The supervisor's connection may have ended since the last boot.
-	if m.links != nil && !m.linksLost {
-		select {
-		case <-m.links.Done():
-			r.updateLinks(m)
-			r.lostLinks(m)
-		default:
-		}
-	}
+	r.linksEnded(m)
 	// A stop cuts the boot's preparation short, but not its write to the
 	// disk; a recorded attempt is undone at the next start.
 	sel, err := disk.Prepare(ctx, m.disk, m.rundir, m.cert, m.spec.Console, m.tools)

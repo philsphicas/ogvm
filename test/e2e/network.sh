@@ -27,7 +27,7 @@ exec 3>&2
 log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
+	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 cleanup() {
@@ -75,14 +75,24 @@ carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" =
 # status_json: og1's status snapshot, read from its VM directory, which
 # outlives its container.
 status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
-# status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { status_json | jq -e "$1" >/dev/null; }
-# over: fail at once if og1's run is over.
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed")' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed: $(printf '%s' "$1" | jq -c '{state, error, provisioning}')"
+	fi
+}
+# over: fatal for og1's status snapshot, if there is one yet.
 over() {
 	snap=$(status_json) || return 0
-	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped"' >/dev/null 2>&1; then
-		fail "og1's run is over: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
-	fi
+	fatal "$snap"
 }
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
@@ -139,11 +149,12 @@ log "deploying $LAB in $work"
 
 # Only net3's carrier waits for provisioning, which replaces its factory
 # address; net1 has carrier as the guest starts. The first status snapshot
-# with net1's carrier, and provisioning under way or done, settles it.
+# with net1's carrier, and provisioning under way with the links followed
+# and net3 wired, or done, settles it.
 snapshot() {
 	over
 	status_json >"$work/status" &&
-		jq -e "$(port net1).carrier and (.provisioning_state == \"in_progress\" or .provisioning_state == \"complete\")" "$work/status" >/dev/null
+		jq -e "$(port net1).carrier and ((.provisioning_state == \"in_progress\" and .wiring == \"followed\" and ($(port net3) | .wired)) or .provisioning_state == \"complete\")" "$work/status" >/dev/null
 }
 wait_for 300 "net1's carrier" snapshot
 jq -e '.provisioning_state == "in_progress"' "$work/status" >/dev/null || fail "net1 had no carrier before provisioning was done"
