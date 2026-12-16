@@ -15,10 +15,10 @@ pr: none
 
 parameters:
   - name: bundle
-    displayName: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+    displayName: "The bundle's blob name, such as CM81xx-26.11.1-production-signed.raucb"
     type: string
   - name: ogvm
-    displayName: "The ogvm release to build on, such as 0.1.0"
+    displayName: "The ogvm release to build on, such as 0.2.0"
     type: string
 
 variables:

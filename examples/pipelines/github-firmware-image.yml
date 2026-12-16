@@ -15,10 +15,10 @@ on:
   workflow_dispatch:
     inputs:
       bundle:
-        description: "The bundle's blob name, such as CM81xx-26.11.0-production-signed.raucb"
+        description: "The bundle's blob name, such as CM81xx-26.11.1-production-signed.raucb"
         required: true
       ogvm:
-        description: "The ogvm release to build on, such as 0.1.0"
+        description: "The ogvm release to build on, such as 0.2.0"
         required: true
 
 permissions:

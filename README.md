@@ -76,6 +76,15 @@ signer, its platform and, on CM8100, that it has the ogvm kernel for the firmwar
 when it creates a VM, the only time it needs it, and fails clearly if it can't use it. One
 bundle serves every model of its platform.
 
+| Platform | Firmware | Kernel |
+|---|---|---|
+| OM2200 (`OM22xx-*.raucb`) | 22.11.0, 25.11.9, 26.08.2, 26.11.1 tested | the firmware's own |
+| CM8100 (`CM81xx-*.raucb`) | 25.11.9, 26.08.2, 26.11.0, 26.11.1 | the ogvm kernel for the firmware's: `6.6.84-og`, `6.6.142-og`, `6.18.33-og`, `6.18.57-og` |
+
+An OM2200 boots the firmware's own kernel, so other versions should work too. A CM8100
+needs an ogvm kernel for the firmware kernel's release (see [CM8100](#cm8100)); ogvm names
+the releases it has when a bundle's kernel isn't one of them.
+
 1. **A bundle on disk** (the default). Put the bundle where the host can read it, fetched
    from wherever you keep it (such as a storage account), bind-mount it into the container
    and name it with `OGVM_FIRMWARE`, as in the [quick start](#quick-start-container).
@@ -83,11 +92,11 @@ bundle serves every model of its platform.
 2. **A local firmware image**: an ogvm image with the bundle in it.
 
    ```sh
-   make firmware-image BUNDLE=/path/to/CM81xx-26.11.0-production-signed.raucb \
+   make firmware-image BUNDLE=/path/to/CM81xx-26.11.1-production-signed.raucb \
      BASE=ghcr.io/philsphicas/ogvm:VERSION      # BASE defaults to ogvm:dev (make image)
    ```
 
-   builds `ogvm-cm8100:26.11.0-ogvmVERSION` (and `ogvm-cm8100:26.11.0`), and pushes
+   builds `ogvm-cm8100:26.11.1-ogvmVERSION` (and `ogvm-cm8100:26.11.1`), and pushes
    nothing.
 3. **A firmware image built in a pipeline** and pushed to a private registry. Nothing from
    this repository is needed: a firmware image is the ogvm image with the bundle at
@@ -97,7 +106,7 @@ bundle serves every model of its platform.
 
    ```dockerfile
    FROM ghcr.io/philsphicas/ogvm:VERSION
-   COPY --chmod=0444 CM81xx-26.11.0-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
+   COPY --chmod=0444 CM81xx-26.11.1-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
    ```
 
    Name it `ogvm-PLATFORM:FIRMWARE-ogvmVERSION`, as `make firmware-image` does, with the
@@ -111,7 +120,7 @@ model:
 
 ```sh
 docker run -d --name og1 --hostname og1 -v og1-data:/data \
-  -e OGVM_MODEL=CM8148-10G ogvm-cm8100:26.11.0-ogvmVERSION
+  -e OGVM_MODEL=CM8148-10G ogvm-cm8100:26.11.1-ogvmVERSION
 ```
 
 (an OM2200 also needs `--device /dev/kvm`). `OGVM_FIRMWARE`, if set, must name the same
@@ -124,7 +133,7 @@ the Docker daemon's credentials, log in first:
 az acr login --name REGISTRY          # or docker login REGISTRY.azurecr.io
 ```
 
-and give the node `image: REGISTRY.azurecr.io/ogvm-cm8100:26.11.0-ogvmVERSION`, without
+and give the node `image: REGISTRY.azurecr.io/ogvm-cm8100:26.11.1-ogvmVERSION`, without
 `OGVM_FIRMWARE` or the bundle's bind.
 
 ## Commands
@@ -553,8 +562,10 @@ other boot slot (`platypus_0` or `platypus_1`) and puts that slot first in its b
 order. When the guest reboots, ogvm starts QEMU again and, as the firmware's boot
 loader does, boots the first slot in the boot order that can boot, after checking its
 signed kernel and command line against the pinned signer. The firmware marks the new
-slot booted once it is up. If the slot's first boot ends before that, the next boot
-falls back to the other slot, as on hardware.
+slot booted once it is up: its `rauc-mark-good` service runs when boot completes, just
+before the console shows its login prompt. On a CM8100 that can be minutes after the
+guest answers SSH. If the slot's first boot ends before that, the next boot falls back
+to the other slot, as on hardware.
 
 A new VM is the exception: until one of its slots has booted, a guest reboot before the
 firmware marks its slot booted (such as the firmware restarting a slow first boot after a
@@ -576,7 +587,9 @@ necessarily upgraded: check the slot and firmware. `Created` still names the bun
 VM was created from, and `OGVM_FIRMWARE`, if set, must still name that bundle.
 
 On a CM8100, the new slot's kernel release needs an ogvm kernel in this ogvm (see
-[CM8100](#cm8100)). The firmware refuses to install the version it runs again, unless told
+[CM8100](#cm8100)). A CM8148-10G upgraded from 25.11.9 to 26.08.2 and then to 26.11.1,
+each in turn into the other slot, with ogvm pinning each new kernel release as the new
+slot first booted. The firmware refuses to install the version it runs again, unless told
 to ignore the version (`puginstall -I URL`). Reinstalling 26.11.0 that way on a CM8148-10G
 switched slots as an upgrade does, and the new slot booted and stayed.
 
@@ -818,7 +831,7 @@ the console, a guest reboot, and a restarted and a recreated container keeping t
 identity:
 
 ```sh
-IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.0-production-signed.raucb test/e2e/cm8100.sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.1-production-signed.raucb test/e2e/cm8100.sh
 ```
 
 [`test/e2e/startup-config.sh`](test/e2e/startup-config.sh) applies
