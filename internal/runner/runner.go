@@ -1345,7 +1345,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					if !errors.As(err, &refused) {
 						// QMP is closing or stuck: its end is handled
 						// below either way.
-						endQMP(q)
+						endQMP(ctx, q)
 						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
@@ -1368,7 +1368,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 						// QMP is closing, as when the guest resets
 						// now, or stuck: its end is handled below
 						// either way.
-						endQMP(q)
+						endQMP(ctx, q)
 						continue
 					}
 					// QEMU is stopped by the cleanup: the attempt is undone.
@@ -1422,11 +1422,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				// cleanly.
 				select {
 				case <-tpm.Done():
+					if err := tpm.Err(); err != nil {
+						stopped = true
+						return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", err, processLog.Name())
+					}
+				case <-ctx.Done():
+					return stop()
 				case <-time.After(10 * time.Second):
-				}
-				if !tpm.Exited() || tpm.Err() != nil {
 					stopped = true
-					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", tpm.Err(), processLog.Name())
+					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop with the guest; see %s", processLog.Name())
 				}
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-shutdown" && vm.Err() == nil:
@@ -1454,10 +1458,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 }
 
 // endQMP ends q after a call failed: one closing is read to its end, with
-// the SHUTDOWN event of a QEMU that has just exited; one stuck is closed.
-func endQMP(q *qemu.QMP) {
+// the SHUTDOWN event of a QEMU that has just exited; one stuck, or any
+// once ctx ends, is closed.
+func endQMP(ctx context.Context, q *qemu.QMP) {
 	select {
 	case <-q.Done():
+	case <-ctx.Done():
+		q.Close()
 	case <-time.After(5 * time.Second):
 		q.Close()
 	}
