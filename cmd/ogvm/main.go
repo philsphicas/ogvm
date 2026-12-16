@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -248,8 +249,8 @@ func show(out io.Writer, dir string) error {
 		row("Clone", "of the golden image %s (instance %s, disk SHA256 %s)", c.Golden, c.InstanceID, c.DiskSHA256)
 	}
 	pins := []string{"QEMU " + vm.Assets.QEMU}
-	if vm.Assets.BIOSSHA256 != "" {
-		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))
+	if sum := vm.Assets.BIOSSHA256; sum != "" {
+		pins = append(pins, biosPin(sum))
 	}
 	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
 		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
@@ -418,6 +419,14 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 		label = "connected when last observed"
 	}
 	return ports + "; " + label + ": " + strings.Join(names, ", ")
+}
+
+// biosPin describes the BIOS with SHA256 sum, by name if this ogvm pins it.
+func biosPin(sum string) string {
+	if b, ok := assets.Pinned().BIOSBySHA256(sum); ok {
+		return "BIOS " + short(sum) + " (" + b.Name + ")"
+	}
+	return "BIOS " + short(sum)
 }
 
 func short(sum string) string {

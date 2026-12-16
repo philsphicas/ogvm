@@ -18,6 +18,21 @@ func TestPinnedParses(t *testing.T) {
 	}
 }
 
+// The BIOSes VMs pin: new ones the normalized SMBIOS build, and those
+// created before it, v0.1.0's.
+func TestPinnedBIOS(t *testing.T) {
+	p := Pinned()
+	if c := p.CurrentBIOS(); c.SHA256 != "99bdb7e21fbfbc18a1cec1b82def298fcb581874a9fa660671586565f39bc843" {
+		t.Errorf("new VMs get %+v", c)
+	}
+	if b, ok := p.BIOSBySHA256("c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f"); !ok || b.Name != "seabios-vpd-v0.1.0" {
+		t.Errorf("v0.1.0: %+v, %v", b, ok)
+	}
+	if _, ok := p.BIOSBySHA256(strings.Repeat("0", 64)); ok {
+		t.Error("found an unpinned BIOS")
+	}
+}
+
 func TestParsePinsRejects(t *testing.T) {
 	sum := strings.Repeat("a", 64)
 	for _, text := range []string{
