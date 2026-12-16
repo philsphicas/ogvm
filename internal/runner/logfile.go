@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -100,21 +101,26 @@ func (l *logFile) Close() error {
 }
 
 // processLog is the log of a boot's child processes, QEMU and the software
-// TPM, which write to a pipe that it reads. It keeps reading whatever
-// happens to the log, so that a child never waits for it. Its reader owns
-// the log file, which it closes as it ends.
+// TPM, which write to a pipe. Its reader only queues what they write, and a
+// writer of its own writes the log, so that a child never waits for the
+// log, even a stuck one: beyond processLogQueue chunks, output is dropped,
+// and the log says how much.
 type processLog struct {
 	*logFile
 	// w is the pipe the children write to.
-	w      *os.File
-	r      *os.File
-	copied chan struct{}
+	w, r *os.File
+	// written closes when the writer is done.
+	written chan struct{}
 }
 
-// processLogNotice starts a rotated process log.
-const processLogNotice = "[ogvm: this log reached its size limit; the output before this is in %s, and anything older was dropped]\n"
+// processLogQueue bounds the output waiting for the log, in reads of up to
+// 32 KiB.
+const processLogQueue = 64
 
-// startProcessLog creates the process log at path; failed is called once
+// processLogNotice starts a rotated process log.
+const processLogNotice = "[ogvm: this log reached its size limit and started again; the output before this was moved to %s, replacing older output there]\n"
+
+// startProcessLog creates the process log at path; failed is called, once,
 // if writing it fails.
 func startProcessLog(path string, max int64, failed func(error)) (*processLog, error) {
 	log, err := newLogFile(path, max, processLogNotice)
@@ -126,19 +132,19 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 		_ = log.Close()
 		return nil, err
 	}
-	p := &processLog{logFile: log, w: w, r: r, copied: make(chan struct{})}
+	p := &processLog{logFile: log, w: w, r: r, written: make(chan struct{})}
+	queue := make(chan []byte, processLogQueue)
+	var dropped atomic.Int64
 	go func() {
-		defer close(p.copied)
-		defer func() { _ = log.Close() }()
-		buf := make([]byte, 32*1024)
-		broken := false
+		defer close(queue)
 		for {
+			buf := make([]byte, 32*1024)
 			n, err := r.Read(buf)
-			if n > 0 && !broken {
-				if _, werr := log.Write(buf[:n]); werr != nil {
-					broken = true
-					// Not to hold up the reading.
-					go failed(werr)
+			if n > 0 {
+				select {
+				case queue <- buf[:n]:
+				default:
+					dropped.Add(int64(n))
 				}
 			}
 			if err != nil {
@@ -146,18 +152,38 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 			}
 		}
 	}()
+	go func() {
+		defer close(p.written)
+		defer func() { _ = log.Close() }()
+		broken := false
+		write := func(data []byte) {
+			if _, err := log.Write(data); err != nil && !broken {
+				broken = true
+				failed(err)
+			}
+		}
+		for data := range queue {
+			if !broken {
+				write(data)
+			}
+		}
+		if n := dropped.Load(); n > 0 && !broken {
+			write(fmt.Appendf(nil, "[ogvm: %d bytes of output were dropped: the log was not keeping up]\n", n))
+		}
+	}()
 	return p, nil
 }
 
 // Close ends the log once its writers, which have exited, are done: it
-// waits at most wait for the rest of their output, and then not for the
-// reader, which may be stuck writing the log.
+// waits at most wait for the rest of their output to be written, and then
+// not for a log that is stuck.
 func (p *processLog) Close(wait time.Duration) {
 	_ = p.w.Close()
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 	select {
-	case <-p.copied:
-	case <-time.After(wait):
-		// Something holds the pipe open, or the log is stuck.
+	case <-p.written:
+	case <-timer.C:
 	}
 	_ = p.r.Close()
 }

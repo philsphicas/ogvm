@@ -25,7 +25,7 @@ func TestProcessLogKeepsTheLatestWithinItsBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close(time.Second)
-	<-p.copied
+	<-p.written
 	latest, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -37,7 +37,7 @@ func TestProcessLogKeepsTheLatestWithinItsBound(t *testing.T) {
 	if len(latest) > 1000 || len(older) > 1000 {
 		t.Fatalf("%d and %d bytes", len(latest), len(older))
 	}
-	if !bytes.HasPrefix(latest, []byte("[ogvm: this log reached its size limit; the output before this is in x-qemu.log.1")) ||
+	if !bytes.HasPrefix(latest, []byte("[ogvm: this log reached its size limit and started again; the output before this was moved to x-qemu.log.1")) ||
 		!bytes.HasSuffix(latest, []byte("the last line\n")) {
 		t.Fatalf("latest %q", latest)
 	}
@@ -70,10 +70,7 @@ func TestProcessLogNeverHoldsUpItsWriters(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Fatalf("Close took %v", time.Since(start))
 	}
-	<-p.copied
-	for deadline := time.Now().Add(3 * time.Second); failures.Load() == 0 && time.Now().Before(deadline); {
-		time.Sleep(time.Millisecond)
-	}
+	// Reported before Close returned.
 	if failures.Load() != 1 {
 		t.Fatalf("%d failures reported", failures.Load())
 	}
@@ -94,5 +91,42 @@ func TestProcessLogCloseDoesNotWaitForAStuckLog(t *testing.T) {
 	p.Close(100 * time.Millisecond)
 	if time.Since(start) > time.Second {
 		t.Fatalf("Close took %v", time.Since(start))
+	}
+}
+
+func TestProcessLogDropsRatherThanHoldUpItsWriters(t *testing.T) {
+	p, err := startProcessLog(t.TempDir()+"/x-qemu.log", maxProcessLog, func(error) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The log is stuck; the children write far more than the pipe and the
+	// queue hold.
+	p.mu.Lock()
+	wrote := make(chan error, 1)
+	go func() {
+		for range 256 {
+			if _, err := p.w.Write(make([]byte, 32*1024)); err != nil {
+				wrote <- err
+				return
+			}
+		}
+		wrote <- nil
+	}()
+	select {
+	case err := <-wrote:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a stuck log held up its writers")
+	}
+	p.mu.Unlock()
+	p.Close(3 * time.Second)
+	data, err := os.ReadFile(p.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("bytes of output were dropped")) {
+		t.Fatalf("no note of the dropped output in %d bytes", len(data))
 	}
 }
