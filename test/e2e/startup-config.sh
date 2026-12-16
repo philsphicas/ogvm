@@ -14,7 +14,7 @@
 # changed startup config, do not apply it again. A second VM gets a startup
 # config that the firmware refuses, then the fixed one, applied when the
 # container is recreated. It needs Docker, containerlab, sudo (for
-# containerlab), /dev/kvm for an OM2200, and the image IMAGE (default
+# containerlab), jq, /dev/kvm for an OM2200, and the image IMAGE (default
 # ogvm:dev, from make image). The lab is LAB (default ogvm-e2e-startup); it
 # is destroyed at the end unless KEEP=1. CPUS (default 4) speeds up a
 # CM8100's emulated boots. VERSION overrides the firmware version, which is
@@ -39,10 +39,13 @@ CM81*)
 	;;
 esac
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
+	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 # teardown: destroy the lab, if deployed, and make sure its containers are
@@ -101,6 +104,44 @@ provisioned_again() {
 	printf '%s\n' "$out" | grep -q "first boot:"
 }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
+# field JQ: the value of jq filter JQ in og1's status snapshot.
+field() { status_json | jq -r "$1"; }
+# stale: the jq predicate for a status snapshot three heartbeats old, as a
+# killed runner leaves it.
+stale='((.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds)'
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed, or
+# is stale.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or '"$stale"')' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
+	fi
+}
+# over: fatal for og1's status snapshot, if there is one yet.
+over() {
+	snap=$(status_json) || return 0
+	fatal "$snap"
+}
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
+provisioned() {
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
+	fatal "$(cat "$work/status")"
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
+
 same_vm() {
 	now=$(identity)
 	if [ -z "$now" ] || [ "$now" != "$id" ]; then fail "og1 is now instance '$now', not $id: $1"; fi
@@ -187,14 +228,18 @@ log "waiting for the import to start"
 end=$(($(date +%s) + LIMIT))
 until vm_json_has '"startup_config"'; do
 	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the import to start"
+	over
 	sleep 0.2
 done
 docker kill "clab-$LAB-og1" >/dev/null
+# SIGKILL leaves the run's last snapshot.
+killed=$(field .run_id)
 if vm_json_has '"startup_config_applied"'; then fail "the import was done before the kill: the interruption was missed"; fi
 log "killed as the import started"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning" logged "first boot: provisioning complete"
+wait_for "$LIMIT" "first-boot provisioning" provisioned "$killed"
+status '(.startup_config_partial // false) | not' || fail "the startup config is reported partly applied"
 id=$(identity)
 [ -n "$id" ] || fail "ogvm show reports no instance"
 logged "first boot: the import of the startup config (sha256 $sum) was interrupted; restoring the configuration from before it" ||
@@ -216,9 +261,11 @@ wait_for 120 "ping to net1's address from the startup config" node peer1 ping -c
 node og1 ogvm show | grep -q "startup config applied (sha256 $sum)" || fail "ogvm show does not report the startup config"
 
 log "a restarted container"
+run=$(field .run_id)
 docker stop "clab-$LAB-og1" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker start "clab-$LAB-og1" >/dev/null
+wait_for "$LIMIT" "the restarted run" provisioned "$run"
 wait_for "$LIMIT" "the login prompt after the restart" console_shows 'og1 login:'
 same_vm "after the restart"
 if provisioned_again "$since"; then fail "the restarted container provisioned again"; fi
@@ -239,15 +286,25 @@ sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
 mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
 sed 's/^  enabled=true$/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
 deploy
-wait_for "$LIMIT" "the refusal" logged "the firmware refused the startup config"
+# refusal: the provisioning failure a refused startup config makes, in a
+# run that is not over.
+refusal() {
+	snap=$(status_json) || return 1
+	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped" or '"$stale" >/dev/null; then
+		fail "og1's run is over, or its status is stale: $(printf '%s' "$snap" | jq -c '{state, updated, error, provisioning}')"
+	fi
+	printf '%s' "$snap" | jq -e '.provisioning_state == "failed"' >/dev/null
+}
+wait_for "$LIMIT" "the refusal" refusal
+logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
 node og1 ogvm show | grep -q "^Provisioning *pending: root password set" || fail "ogvm show does not report provisioning pending"
 console_shows 'og1 login:' || fail "the console is not back at the login prompt"
-id=$(identity)
+id=$(identity) refused=$(field .run_id)
 cp "$work/good.cfg" "$work/startup.cfg"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" \
-	logged "applied the startup config sha256 $sum"
+wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" provisioned "$refused"
+logged "applied the startup config sha256 $sum" || fail "provisioning did not report the fixed startup config applied"
 same_vm "after recreating it with the fixed startup config"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true
 wait_for 600 "LLDP on" lldp_on

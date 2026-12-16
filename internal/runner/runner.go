@@ -81,6 +81,8 @@ type runner struct {
 	// publishing is false until the directory is known to be ogvm's, so a
 	// refused directory's files are left alone.
 	publishing bool
+	// stopHeartbeat stops the heartbeat, once it has started.
+	stopHeartbeat func()
 }
 
 func (r *runner) logf(format string, args ...any) {
@@ -93,15 +95,42 @@ func (r *runner) logf(format string, args ...any) {
 // then nothing more: nothing late, such as a serial port's callback, may
 // overwrite the next runner's status once the lock is released.
 func (r *runner) publishLast(err error) {
-	r.publish(func(s *vmdir.Status) {
+	if r.stopHeartbeat != nil {
+		r.stopHeartbeat()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.publishLocked(func(s *vmdir.Status) {
 		s.State, s.ConnectedPorts, s.UnreachablePorts = vmdir.StateStopped, nil, nil
 		if err != nil {
 			s.State, s.Error = vmdir.StateFailed, err.Error()
 		}
 	})
-	r.mu.Lock()
 	r.publishing = false
-	r.mu.Unlock()
+}
+
+// heartbeatEvery is vmdir.Heartbeat, but for tests.
+var heartbeatEvery = vmdir.Heartbeat
+
+// heartbeat republishes the status every vmdir.Heartbeat until stopped, so
+// that a reader in another PID namespace can tell a live runner's status
+// from a stale one.
+func (r *runner) heartbeat() (stop func()) {
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		tick := time.NewTicker(heartbeatEvery)
+		defer tick.Stop()
+		for {
+			select {
+			case <-tick.C:
+				r.publish(func(*vmdir.Status) {})
+			case <-done:
+				return
+			}
+		}
+	})
+	return func() { close(done); wg.Wait() }
 }
 
 // publishSerial publishes which of ports have a client, and which of those
@@ -115,6 +144,11 @@ func (r *runner) publishSerial(ports *serial.Ports) {
 func (r *runner) publish(update func(*vmdir.Status)) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.publishLocked(update)
+}
+
+// publishLocked is publish, with r.mu held.
+func (r *runner) publishLocked(update func(*vmdir.Status)) {
 	update(&r.status)
 	if !r.publishing {
 		return
@@ -203,7 +237,12 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err != nil {
 		return err
 	}
-	r.status = vmdir.Status{PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
+	runID, err := vmdir.NewID()
+	if err != nil {
+		return err
+	}
+	r.status = vmdir.Status{RunID: runID, HeartbeatSeconds: int(vmdir.Heartbeat / time.Second),
+		PID: pid, PIDStart: start, BootID: vmdir.BootID(), PIDNamespace: vmdir.PIDNamespace(), State: vmdir.StateStarting}
 	defer func() {
 		if err != nil && ctx.Err() != nil && onlyCancellation(err) && !r.settings.GoldenMake {
 			// A stop requested while preparing or starting is a clean
@@ -301,6 +340,7 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	r.mu.Unlock()
 	// Replace the last run's status with this run's.
 	r.publish(func(*vmdir.Status) {})
+	r.stopHeartbeat = r.heartbeat()
 	switch state {
 	case vmdir.Staging:
 		r.logf("cleaning up an interrupted preparation of %s", r.dir)
@@ -629,8 +669,10 @@ type machine struct {
 	// retried is whether the last boot's slot kept its trial: the VM had
 	// never booted, and the boot ended before the firmware marked it.
 	retried bool
-	// links follows the container's links.
-	links *netwire.Client
+	// links follows the container's links; linksKnown: their states have
+	// come; linksLost: it stopped.
+	links                 *netwire.Client
+	linksKnown, linksLost bool
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string, servePorts bool) error {
@@ -657,12 +699,24 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.planProvisioning(m); err != nil {
 		return err
 	}
+	p := m.vm.Provisioning
+	r.publish(func(s *vmdir.Status) {
+		s.ProvisioningState, s.StartupConfigPartial = provisioningState(p), p.StartupConfigPartial
+	})
 	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	if err := r.wire(m); err != nil {
 		return err
 	}
 	if m.links != nil {
-		defer m.links.Close()
+		defer func() {
+			// As after a guest's poweroff: the last snapshot says if
+			// the links were no longer followed. A stop may end the
+			// supervisor's connection too.
+			if ctx.Err() == nil {
+				r.linksEnded(m)
+			}
+			m.links.Close()
+		}()
 	}
 	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
 		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
@@ -779,16 +833,19 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	} else if r.inContainer {
 		portsNote += " (mount /consoles to serve them)"
 	}
-	ports := m.portStatus()
+	// The container's links as they are now, if they are known yet.
+	r.updateLinks(m)
+	ports, wiring := m.portStatus(), m.wiring()
 	r.publish(func(s *vmdir.Status) {
-		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports
+		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports, s.Wiring = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports, wiring
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
+	// A container's links are reported as they are followed.
 	for _, p := range m.ports {
-		if p.linked {
+		if p.linked && m.links == nil {
 			r.logf("%s: %s", p.name, p.link)
 			if m.carrierHeld(p.name) {
 				r.logf("%s: no carrier until first-boot provisioning has replaced its factory address", p.name)
@@ -895,6 +952,40 @@ func (r *runner) planProvisioning(m *machine) error {
 	return nil
 }
 
+// lostLinks records that the container's links are no longer followed:
+// the supervisor's connection ended.
+// linksEnded takes the links' end, if the supervisor's connection has
+// ended: their last states, then the loss.
+func (r *runner) linksEnded(m *machine) {
+	if m.links == nil || m.linksLost {
+		return
+	}
+	select {
+	case <-m.links.Done():
+		r.updateLinks(m)
+		r.lostLinks(m)
+	default:
+	}
+}
+
+func (r *runner) lostLinks(m *machine) {
+	m.linksLost = true
+	r.publishPorts(m)
+	r.logf("warning: the container's links are no longer followed (the supervisor's connection ended): the ports' link states are as last seen")
+}
+
+// provisioningState is the state, for the status snapshot, of first-boot
+// provisioning p as vm.json records it.
+func provisioningState(p vmdir.Provisioning) string {
+	switch {
+	case p.OptedOut:
+		return vmdir.ProvisioningOptedOut
+	case p.Complete:
+		return vmdir.ProvisioningComplete
+	}
+	return vmdir.ProvisioningPending
+}
+
 // optingOut reports whether provisioning p is to be opted out of: that is
 // possible only before a password change has started.
 func (r *runner) optingOut(p vmdir.Provisioning) bool {
@@ -991,6 +1082,8 @@ const (
 
 // boot runs one QEMU launch of the guest.
 func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, slot string, err error) {
+	// The supervisor's connection may have ended since the last boot.
+	r.linksEnded(m)
 	// A stop cuts the boot's preparation short, but not its write to the
 	// disk; a recorded attempt is undone at the next start.
 	// The TPM state may have gone since the last boot.
@@ -1031,6 +1124,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		if started {
+			// Between boots, or before the run's end.
+			r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
+		}
 		// Within the container runtime's grace period, after QEMU's stop.
 		if processes != nil && !processes.Close(500*time.Millisecond) {
 			r.logf("warning: this boot's QEMU log %s may be incomplete: writing it did not finish", processes.path)
@@ -1343,9 +1440,24 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	r.logf("%s%s; serial log %s", booting, note, serialLog.path)
 
 	reason := ""
-	var linksChanged <-chan struct{}
-	if m.links != nil {
-		linksChanged = m.links.Changed()
+	var linksChanged, linksDone <-chan struct{}
+	if m.links != nil && !m.linksLost {
+		linksChanged, linksDone = m.links.Changed(), m.links.Done()
+	}
+	// follow applies the links' latest states, and their carrier. Its
+	// error, but for a stop, is QMP's refusal: QMP closing or stuck is
+	// closed, its end handled below either way.
+	follow := func() error {
+		if !r.updateLinks(m) {
+			return nil
+		}
+		err := r.setCarrier(m, call)
+		var refused *qemu.Error
+		if err != nil && ctx.Err() == nil && !errors.As(err, &refused) {
+			endQMP(ctx, q)
+			return nil
+		}
+		return err
 	}
 	tpmDone := tpm.Done()
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
@@ -1367,6 +1479,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
 	for {
+		var linkErr error
 		select {
 		case err := <-prompted:
 			prompted = nil
@@ -1419,24 +1532,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if e.Event == "SHUTDOWN" {
 				reason, _ = e.Data["reason"].(string)
 			}
-		case <-linksChanged:
-			if r.updateLinks(m) {
-				if err := r.setCarrier(m, call); err != nil {
-					if ctx.Err() != nil {
-						return stop()
-					}
-					var refused *qemu.Error
-					if !errors.As(err, &refused) {
-						// QMP is closing or stuck: its end is handled
-						// below either way.
-						endQMP(ctx, q)
-						continue
-					}
-					// QEMU is stopped by the cleanup: the attempt is undone.
-					stopped = true
-					return 0, "", err
-				}
+		case <-linksDone:
+			// The links are no longer followed, for the rest of the run: as
+			// when the supervisor is gone. Their last states are taken
+			// first.
+			linksChanged, linksDone = nil, nil
+			if ctx.Err() == nil {
+				linkErr = follow()
+				r.lostLinks(m)
 			}
+		case <-linksChanged:
+			linkErr = follow()
 		case res := <-provisioned:
 			provisioned = nil
 			r.finishProvisioning(res, m)
@@ -1537,6 +1643,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// Not the guest's doing: the attempt is undone.
 			stopped = true
 			return 0, "", fmt.Errorf("QEMU exited unexpectedly (reason %q, %v); see %s", reason, vm.Err(), processes.path)
+		}
+		if linkErr != nil {
+			if ctx.Err() != nil {
+				return stop()
+			}
+			// QEMU is stopped by the cleanup: the attempt is undone.
+			stopped = true
+			return 0, "", linkErr
 		}
 	}
 }
@@ -1755,7 +1869,9 @@ type provisioning struct {
 // arrives on the returned channel.
 func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan provisioning {
 	p := m.vm.Provisioning
-	r.publish(func(s *vmdir.Status) { s.Provisioning = "in progress" })
+	r.publish(func(s *vmdir.Status) {
+		s.Provisioning, s.ProvisioningState = "in progress", vmdir.ProvisioningInProgress
+	})
 	var mu sync.Mutex
 	record := func(progress provision.Progress) error {
 		mu.Lock()
@@ -1766,6 +1882,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 			return err
 		}
 		*m.vm = next
+		partial := next.Provisioning.StartupConfigPartial
+		r.publish(func(s *vmdir.Status) { s.StartupConfigPartial = partial })
 		return nil
 	}
 	progress := progressOf(p)
@@ -1831,6 +1949,15 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
 	var refused *provision.ConfigRefusedError
+	// The outcome is published with what it changes: the ports' carrier
+	// hold, which the boot loop then releases.
+	m.provisioned = m.vm.Provisioning.Complete
+	publish := func(text, state string) {
+		ports, wiring, partial := m.portStatus(), m.wiring(), m.vm.Provisioning.StartupConfigPartial
+		r.publish(func(s *vmdir.Status) {
+			s.Provisioning, s.ProvisioningState, s.StartupConfigPartial, s.Ports, s.Wiring = text, state, partial, ports, wiring
+		})
+	}
 	switch {
 	case res.err == nil:
 		p := m.vm.Provisioning
@@ -1853,13 +1980,13 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		case p.StartupConfigPartial:
 			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
 		}
-		r.publish(func(s *vmdir.Status) { s.Provisioning = "complete" })
+		publish("complete", vmdir.ProvisioningComplete)
 	case errors.Is(res.err, console.ErrGuestGone):
 		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
-		r.publish(func(s *vmdir.Status) { s.Provisioning = "interrupted" })
+		publish("interrupted; it resumes at the next boot", vmdir.ProvisioningPending)
 	case errors.As(res.err, &open):
 		r.logf("warning: first-boot provisioning failed: %v; the console stays closed to clients until the guest reboots; provisioning resumes then", res.err)
-		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
+		publish("failed; it resumes when the guest reboots: "+res.err.Error(), vmdir.ProvisioningFailed)
 		// Released by the boot's cleanup, once the guest is gone.
 		m.held = res.session
 		return
@@ -1871,10 +1998,10 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
 			res.err, undone, config.EnvStartupConfig)
-		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
+		publish("failed; fix "+config.EnvStartupConfig+", then start ogvm again: "+res.err.Error(), vmdir.ProvisioningFailed)
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
-		r.publish(func(s *vmdir.Status) { s.Provisioning = "failed: " + res.err.Error() })
+		publish("failed; it resumes at the next boot: "+res.err.Error(), vmdir.ProvisioningFailed)
 	}
 	res.session.Release()
 }

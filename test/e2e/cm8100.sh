@@ -17,7 +17,7 @@
 # VM's identity. (A restarted container loses its containerlab links, so
 # the restart is checked on the console; containerlab deploy recreates a
 # container with its links.) It needs Docker, containerlab, sudo (for containerlab) and
-# the image IMAGE (default ogvm:dev, from make image); no /dev/kvm. The lab
+# the image IMAGE (default ogvm:dev, from make image) and jq; no /dev/kvm. The lab
 # is LAB (default ogvm-e2e-cm); it is destroyed at the end unless KEEP=1.
 # CPUS (default 4) speeds up the emulated boots.
 set -eu
@@ -32,10 +32,13 @@ here=$(cd "$(dirname "$0")" && pwd)
 PEER_IMAGE=ogvm-e2e-peer:$(sha256sum <"$here/peer/Dockerfile" | cut -c1-12)
 firmware=$(realpath "$OGVM_FIRMWARE")
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&2 || true
+	docker logs "clab-$LAB-og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 cleanup() {
@@ -81,6 +84,44 @@ guest() {
 }
 guest_has() { guest "$1" | grep -q -- "$2"; }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
+# field JQ: the value of jq filter JQ in og1's status snapshot.
+field() { status_json | jq -r "$1"; }
+# stale: the jq predicate for a status snapshot three heartbeats old, as a
+# killed runner leaves it.
+stale='((.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds)'
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed, or
+# is stale.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or '"$stale"')' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
+	fi
+}
+# over: fatal for og1's status snapshot, if there is one yet.
+over() {
+	snap=$(status_json) || return 0
+	fatal "$snap"
+}
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
+provisioned() {
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
+	fatal "$(cat "$work/status")"
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
+
 # carrier PORT: whether the guest sees carrier (DCD) on serial port PORT.
 # serial_status PORT prints the guest's status line for serial port PORT;
 # it fails if it cannot read it.
@@ -159,14 +200,30 @@ log "deploying $LAB in $work"
 deploy
 
 log "a provisioning interrupted by a killed container"
-wait_for 2400 "the password change" logged "first boot: changing the factory root password"
+# The change starts as vm.json records the password being set.
+vm_json_has() { sudo grep -q "$1" "$work/clab-$LAB/og1/data/vm.json" 2>/dev/null; }
+log "waiting for the password change"
+end=$(($(date +%s) + 2400))
+until vm_json_has '"pending_root_password"'; do
+	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the password change"
+	# Done already: the password is recorded, or, once provisioning is
+	# complete, cleared again.
+	if vm_json_has '"root_password"' || status '.provisioning_state == "complete"'; then
+		fail "the password change was done before it could be interrupted"
+	fi
+	sleep 0.2
+done
 docker kill "clab-$LAB-og1" >/dev/null
+vm_json_has '"pending_root_password"' || fail "the password change was done before the kill: the interruption was missed"
+# SIGKILL leaves the run's last snapshot.
+killed=$(field .run_id)
 recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')
 log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
 destroy
 deploy
-wait_for 2400 "first-boot provisioning" \
-	logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1"
+wait_for 2400 "first-boot provisioning" provisioned "$killed"
+logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1" ||
+	fail "provisioning did not report the addresses"
 id=$(identity)
 log "og1 is instance $id"
 
@@ -208,8 +265,9 @@ console_shows 'og1 login:' || fail "the console does not show og1's login prompt
 node og1 ogvm show | grep -q '^Serial ports .*; connected: port01$' || fail "ogvm show does not report port01's cable"
 
 log "a guest reboot"
-guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &' 
-wait_for 120 "the reboot" logged "the guest rebooted; starting it again"
+run=$(field .run_id) boots=$(field .boots)
+guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &'
+wait_for 120 "the reboot" status ".run_id == \"$run\" and .boots > $boots and .state == \"running\""
 wait_for 1200 "SSH after the reboot" guest true
 # Emulated, the firmware may still be reapplying its connections minutes
 # after it answers SSH.
@@ -220,6 +278,7 @@ log "a restarted container"
 docker stop "clab-$LAB-og1" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker start "clab-$LAB-og1" >/dev/null
+wait_for 120 "the restarted run" status "(.run_id // \"\") != \"\" and .run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\"" "$run"
 wait_for 1200 "the login prompt after the restart" console_shows 'og1 login:'
 [ "$(identity)" = "$id" ] || fail "the restarted container has another identity"
 if docker logs --since "$since" "clab-$LAB-og1" 2>&1 | grep -q "first boot:"; then fail "the restarted container provisioned again"; fi

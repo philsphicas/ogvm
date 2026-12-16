@@ -27,7 +27,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
@@ -929,6 +931,92 @@ func snapshot(t *testing.T, dir string) map[string]string {
 	return files
 }
 
+func TestProvisioningState(t *testing.T) {
+	for want, p := range map[string]vmdir.Provisioning{
+		vmdir.ProvisioningPending:  {RootPassword: "Opengear2"},
+		vmdir.ProvisioningComplete: {Complete: true, Hostname: "og1"},
+		// As a golden image's.
+		vmdir.ProvisioningOptedOut: {OptedOut: true, Complete: true},
+	} {
+		if got := provisioningState(p); got != want {
+			t.Errorf("%+v: %s, want %s", p, got, want)
+		}
+	}
+}
+
+func TestHeartbeatStopsBeforeTheLastStatus(t *testing.T) {
+	saved := heartbeatEvery
+	heartbeatEvery = 10 * time.Millisecond
+	t.Cleanup(func() { heartbeatEvery = saved })
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	r.publish(func(s *vmdir.Status) { s.State = vmdir.StateRunning })
+	first, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.stopHeartbeat = r.heartbeat()
+	for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if s, err := vmdir.ReadStatus(r.dir); err == nil && s.Updated.After(first.Updated) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no heartbeat")
+		}
+	}
+	r.publishLast(nil)
+	last, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if s, err := vmdir.ReadStatus(r.dir); err != nil || !s.Updated.Equal(last.Updated) || s.State != vmdir.StateStopped {
+		t.Fatalf("a heartbeat after the last status: %+v, %v", s, err)
+	}
+}
+
+func TestProvisioningOutcomesArePublished(t *testing.T) {
+	for _, c := range []struct {
+		name              string
+		err               error
+		complete, partial bool
+		state, text       string
+	}{
+		{"complete", nil, true, false, vmdir.ProvisioningComplete, "complete"},
+		{"complete, part of the startup config", nil, true, true, vmdir.ProvisioningComplete, "complete"},
+		{"interrupted", console.ErrGuestGone, false, false, vmdir.ProvisioningPending, "interrupted; it resumes at the next boot"},
+		{"a shell left open", &provision.ShellOpenError{Err: errors.New("no prompt")}, false, false, vmdir.ProvisioningFailed,
+			"failed; it resumes when the guest reboots: no prompt; the console may still hold a root shell"},
+		{"a refused startup config", &provision.ConfigRefusedError{Reason: "no"}, false, false, vmdir.ProvisioningFailed,
+			"failed; fix " + config.EnvStartupConfig + ", then start ogvm again: the firmware refused the startup config: no"},
+		{"another failure", errors.New("boom"), false, true, vmdir.ProvisioningFailed, "failed; it resumes at the next boot: boom"},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		r.publishing = true
+		vm := testVM()
+		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear2", Complete: c.complete, StartupConfig: strings.Repeat("a", 64),
+			StartupConfigApplied: !c.partial, StartupConfigPartial: c.partial}
+		m := &machine{vm: vm, hold: "net3", ports: []port{{name: "net3", link: "TAP tap0", linked: true}}}
+		guestEnd, _ := net.Pipe()
+		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
+		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
+		guestEnd.Close()
+		s, err := vmdir.ReadStatus(r.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Held until provisioning is complete.
+		if s.ProvisioningState != c.state || s.Provisioning != c.text || s.StartupConfigPartial != c.partial ||
+			len(s.Ports) != 1 || s.Ports[0].Held == c.complete {
+			t.Errorf("%s: %+v", c.name, s)
+		}
+		// The boot's cleanup releases a session that may hold a shell.
+		if _, open := c.err.(*provision.ShellOpenError); (m.held == session) != open {
+			t.Errorf("%s: held %v", c.name, m.held)
+		}
+	}
+}
+
 // savedVM saves an OM2200's vm.json, made by change, and a disk in r.dir.
 func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
 	t.Helper()
@@ -1047,6 +1135,75 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		if !maps.Equal(before, after) {
 			t.Errorf("%s: open changed the directory: %v, now %v", c.name, before, after)
 		}
+	}
+}
+
+func TestLinksEndedTakesTheLastStates(t *testing.T) {
+	r, log := testRunner(t, map[string]string{})
+	r.publishing = true
+	// As last seen: present and wired. The watcher, in this namespace, has
+	// no supervisor to wire it.
+	m := &machine{ports: []port{{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true,
+		state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}}}}
+	m.links = netwire.Watch([]string{"net1"}, "unwired", func(string, ...any) {})
+	r.linksEnded(m)
+	if m.linksLost {
+		t.Fatal("lost while the connection is open")
+	}
+	for deadline := time.Now().Add(5 * time.Second); m.links.States() == nil; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("no states")
+		}
+	}
+	m.links.Close()
+	r.linksEnded(m)
+	r.linksEnded(m)
+	s, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The watcher's final state was applied.
+	final := m.links.States()
+	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || len(final) != 1 ||
+		s.Ports[0].Present != final[0].Present || s.Ports[0].Wired || s.Ports[0].Linked {
+		t.Fatalf("%+v, final %+v", s, final)
+	}
+	if n := strings.Count(log.String(), "no longer followed"); n != 1 {
+		t.Fatalf("warned %d times: %q", n, log.String())
+	}
+}
+
+func TestLostLinksArePublished(t *testing.T) {
+	r, log := testRunner(t, map[string]string{})
+	r.publishing = true
+	m := &machine{ports: []port{{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true,
+		state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}}}}
+	m.links = netwire.Watch([]string{"net1"}, "unwired", func(string, ...any) {})
+	m.links.Close()
+	r.lostLinks(m)
+	s, err := vmdir.ReadStatus(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.linksLost || s.Wiring != vmdir.WiringLost || len(s.Ports) != 1 || !strings.Contains(log.String(), "no longer followed") {
+		t.Fatalf("%+v; log %q", s, log.String())
+	}
+}
+
+func TestPortStatus(t *testing.T) {
+	m := &machine{hold: "net3", ports: []port{
+		{name: "net1", link: "TAP tap0", linked: true, carrier: true},
+		{name: "net2"},
+		{name: "net3", link: "the container's net3, MTU 1500", linked: true, state: netwire.State{Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500}},
+	}}
+	got := m.portStatus()
+	want := []vmdir.PortStatus{
+		{Name: "net1", Link: "TAP tap0", Linked: true, Carrier: true},
+		{Name: "net2"},
+		{Name: "net3", Link: "the container's net3, MTU 1500", Linked: true, Present: true, Wired: true, MTU: 1500, Held: true},
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("%+v\nwant %+v", got, want)
 	}
 }
 

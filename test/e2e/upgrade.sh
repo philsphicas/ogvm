@@ -21,7 +21,7 @@
 # upgrade is then repeated to completion.
 #
 # Without both bundles it skips. It needs Docker, containerlab, sudo (for
-# containerlab), /dev/kvm and the image IMAGE (default ogvm:dev, from make
+# containerlab), jq, /dev/kvm and the image IMAGE (default ogvm:dev, from make
 # image). The lab is LAB (default ogvm-e2e-up); it is destroyed at the end
 # unless KEEP=1.
 set -eu
@@ -40,10 +40,13 @@ to=$(realpath "$OGVM_UPGRADE")
 og1=clab-$LAB-og1
 url=http://10.0.1.1/upgrade.raucb
 
-log() { printf '%s %s\n' "$(date +%T)" "$*" >&2; }
+# Messages go to fd 3, the original stderr, even from a command whose
+# output wait_for discards.
+exec 3>&2
+log() { printf '%s %s\n' "$(date +%T)" "$*" >&3; }
 fail() {
 	log "FAIL: $*"
-	docker logs "$og1" 2>&1 | tail -20 >&2 || true
+	docker logs "$og1" 2>&1 | tail -20 >&3 || true
 	exit 1
 }
 # destroy: destroy the lab, if deployed, and make sure its containers are gone.
@@ -87,9 +90,58 @@ wait_for() {
 	done
 }
 node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
-# boots: how many boots og1's container has logged, across its restarts.
-boots() { docker logs "$og1" 2>&1 | grep -c '^ogvm: booting ' || true; }
-booted_more() { [ "$(boots)" -gt "$1" ]; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
+# status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
+# JQ; one that is fatal (of a run other than RUN) fails the test.
+status() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "${2:-}"
+	printf '%s' "$snap" | jq -e "$1" >/dev/null
+}
+# field JQ: the value of jq filter JQ in og1's status snapshot.
+field() { status_json | jq -r "$1"; }
+# stale: the jq predicate for a status snapshot three heartbeats old, as a
+# killed runner leaves it.
+stale='((.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds)'
+# fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
+# a run other than RUN, shows that run over or its provisioning failed, or
+# is stale.
+fatal() {
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or '"$stale"')' >/dev/null 2>&1; then
+		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
+	fi
+}
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
+provisioned() {
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
+	fatal "$(cat "$work/status")"
+	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
+}
+# boot_mark: og1's run and its boots so far, from one status snapshot of a
+# running guest; anything else fails the test, with its diagnostics.
+boot_mark() {
+	snap=$(status_json) || fail "og1 has no status snapshot"
+	printf '%s' "$snap" | jq -e '(.run_id // "") != "" and .state == "running"' >/dev/null ||
+		fail "og1's guest is not running: $(printf '%s' "$snap" | jq -c '{state, error, provisioning}')"
+	printf '%s' "$snap" | jq -c '{run_id, boots: (.boots // 0)}'
+}
+# rebooted_since MARK: MARK's run, og1's, has booted again since MARK.
+rebooted_since() {
+	snap=$(status_json) || return 1
+	fatal "$snap"
+	printf '%s' "$snap" | jq -e --argjson m "$1" '.state == "running" and .run_id == $m.run_id and (.boots // 0) > $m.boots' >/dev/null
+}
+# restarted_since MARK: a run of og1 after MARK's has booted.
+restarted_since() {
+	snap=$(status_json) || return 1
+	fatal "$snap" "$(printf '%s' "$1" | jq -r .run_id)"
+	printf '%s' "$snap" | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and .run_id != $m.run_id' >/dev/null
+}
 logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
 # after two minutes, so that a guest that stalls cannot hold up wait_for.
@@ -116,16 +168,16 @@ check() {
 # up: wait for the guest to answer SSH on net3, after a boot.
 up() { wait_for 600 "og1 to answer SSH" guest true; }
 reboot_guest() {
-	n=$(boots)
+	mark=$(boot_mark)
 	guest 'reboot' >/dev/null 2>&1 || true
-	wait_for 300 "og1 to boot again" booted_more "$n"
+	wait_for 300 "og1 to boot again" rebooted_since "$mark"
 	up
 }
 # restart stop|kill: stop (or kill) og1's container, start it again with the
 # same /data, and link it to web again (its end of the link went with the
 # container's network namespace).
 restart() {
-	n=$(boots)
+	mark=$(boot_mark)
 	lines=$(docker logs "$og1" 2>&1 | wc -l)
 	docker "$1" "$og1" >/dev/null
 	docker wait "$og1" >/dev/null
@@ -140,7 +192,7 @@ restart() {
 	docker start "$og1" >/dev/null
 	sudo containerlab tools veth create -a "$og1:net3" -b "clab-$LAB-web:eth1" >/dev/null 2>&1
 	node web sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'
-	wait_for 300 "og1 to boot again" booted_more "$n"
+	wait_for 300 "og1 to boot again" restarted_since "$mark"
 	# What ogvm said about the boots since the stop.
 	docker logs "$og1" 2>&1 | tail -n +"$((lines + 1))" | grep -E '^ogvm: (booting|undid|the guest rebooted|the previous run)' >&2 || true
 	up
@@ -192,7 +244,7 @@ YAML
 	mkdir -p "$work/clab-$LAB/og1/data"
 	log "deploying $LAB in $work"
 	(cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
-	wait_for 1200 "first-boot provisioning" logged "provisioning complete"
+	wait_for 1200 "first-boot provisioning" provisioned
 	up
 	check platypus_0 "$v_from"
 }
@@ -251,10 +303,10 @@ interrupt_install() {
 stop_in_first_boot() {
 	install
 	wait_for 600 "the install" installed
-	n=$(boots)
+	mark=$(boot_mark)
 	guest 'reboot' >/dev/null 2>&1 || true
-	wait_for 300 "og1 to boot the new slot" booted_more "$n"
-	logged "booting platypus_1" || fail "og1 did not boot the new slot"
+	wait_for 300 "og1 to boot the new slot" rebooted_since "$mark"
+	status '.slot == "platypus_1"' || fail "og1 did not boot the new slot"
 	sleep "$1"
 	restart stop
 	# As after a power cut on hardware, the trial failed: the firmware falls

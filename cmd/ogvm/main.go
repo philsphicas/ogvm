@@ -42,6 +42,8 @@ Usage:
                        first prepared from OGVM_MODEL and OGVM_FIRMWARE.
   ogvm console [DIR]   Attach to the Opengear's console. Ctrl+] detaches.
   ogvm show [DIR]      Show what the VM is and its last observed state.
+  ogvm show --json [DIR]
+                       Print the runner's status snapshot, status.json.
   ogvm version         Print ogvm's version.
 
 DIR is OGVM_DIR if set, else /data in ogvm's container image, else the
@@ -117,8 +119,16 @@ func run(args []string) int {
 		fmt.Fprintf(os.Stderr, "ogvm: unknown command %q; see ogvm help\n", command)
 		return 2
 	}
+	asJSON := command == "show" && len(rest) > 0 && rest[0] == "--json"
+	if asJSON {
+		rest = rest[1:]
+	}
 	if len(rest) > 1 || len(rest) == 1 && strings.HasPrefix(rest[0], "-") {
-		fmt.Fprintf(os.Stderr, "usage: ogvm %s [DIR]\n", command)
+		if command == "show" {
+			fmt.Fprintln(os.Stderr, "usage: ogvm show [--json] [DIR]")
+		} else {
+			fmt.Fprintf(os.Stderr, "usage: ogvm %s [DIR]\n", command)
+		}
 		return 2
 	}
 	arg := ""
@@ -135,7 +145,11 @@ func run(args []string) int {
 		case "console":
 			err = attach(dir)
 		case "show":
-			err = show(os.Stdout, dir)
+			if asJSON {
+				err = showJSON(os.Stdout, dir)
+			} else {
+				err = show(os.Stdout, dir)
+			}
 		}
 	}
 	if err != nil {
@@ -213,6 +227,18 @@ func attach(dir string) error {
 }
 
 // show describes the VM and its last observed state.
+// showJSON prints dir's status snapshot, status.json, as it is.
+func showJSON(out io.Writer, dir string) error {
+	_, data, err := vmdir.ReadStatusData(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%s has no status: no ogvm has run it", dir)
+	} else if err != nil {
+		return err
+	}
+	_, err = out.Write(data)
+	return err
+}
+
 func show(out io.Writer, dir string) error {
 	vm, err := vmdir.Load(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -283,6 +309,9 @@ func show(out io.Writer, dir string) error {
 				text += fmt.Sprintf("; %s, %s", link, carrier)
 			}
 			row(port.Name, "%s", text)
+		}
+		if status != nil && status.Wiring == vmdir.WiringLost {
+			row("Links", "no longer followed: the ports' links are as last seen")
 		}
 		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
