@@ -429,56 +429,117 @@ func TestRecoverAfterAPartialWrite(t *testing.T) {
 	}
 }
 
+// rawPartition copies the disk's boot partition, as it is, to work/raw.
+func rawPartition(t *testing.T, diskPath, work string, tools Tools) string {
+	t.Helper()
+	raw := filepath.Join(work, "raw")
+	if _, err := tool.Run(context.Background(), nil, 0, tools.QEMUImg, "dd", "-f", "qcow2", "-O", "raw", "bs=1048576",
+		fmt.Sprintf("skip=%d", model.BootStart/2048), fmt.Sprintf("count=%d", (model.BootStart+model.BootSectors)/2048),
+		"if="+diskPath, "of="+raw); err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+// checkRaw runs e2fsck with mode (-n, or -p as bootView does) on a copy of
+// the disk's boot partition as it is.
+func checkRaw(t *testing.T, diskPath, mode string, tools Tools) error {
+	t.Helper()
+	work, done := scratch(t)
+	defer done()
+	_, err := tool.RunIn(context.Background(), work, nil, 0, "e2fsck", "-f", mode, rawPartition(t, diskPath, work, tools))
+	return err
+}
+
 func TestRecoverAfterATornSuperblock(t *testing.T) {
-	// A write torn within a block: of the superblock's two sectors that
-	// Prepare's write changes, only the first reached the disk, so its
-	// checksum no longer matches.
+	// A write torn within a block: of the superblock's two sectors, only
+	// the first, with its timestamps, reached the disk, so the checksum,
+	// in the second, no longer matches.
 	ctx := context.Background()
 	dir := t.TempDir()
 	diskPath, cert, tools := slotDisk(t, dir, booted)
-	work := t.TempDir()
-	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	before, err := os.ReadFile(filepath.Join(work, viewFile))
+	work, done := scratch(t)
+	defer done()
+	raw, err := os.Open(rawPartition(t, diskPath, work, tools))
 	if err != nil {
 		t.Fatal(err)
 	}
-	rundir := filepath.Join(dir, "run")
-	if err := os.Mkdir(rundir, 0o700); err != nil {
+	sector := make([]byte, 512)
+	_, err = raw.ReadAt(sector, 1024)
+	raw.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// s_wtime, at 0x30, as a later write would leave it.
+	sector[0x30]++
+	if err := os.WriteFile(filepath.Join(work, "torn"), sector, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
-		t.Fatal(err)
-	}
-	after, err := os.ReadFile(filepath.Join(work, viewFile))
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Back to the disk before Prepare, then the torn sector.
-	torn := filepath.Join(work, "torn")
-	if err := os.WriteFile(torn, before[1024:2048], 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(torn+"2", after[1024:1536], 0o600); err != nil {
-		t.Fatal(err)
-	}
 	abs, _ := filepath.Abs(diskPath)
-	sb := model.BootStart*512 + 1024
 	if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, "-f", "qcow2",
-		"-c", fmt.Sprintf("write -q -s torn %d 1024", sb), "-c", fmt.Sprintf("write -q -s torn2 %d 512", sb), abs); err != nil {
+		"-c", fmt.Sprintf("write -q -s torn %d 512", model.BootStart*512+1024), abs); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if _, _, err := Recover(ctx, diskPath, rundir, tools); err != nil {
-			t.Fatalf("Recover: %v", err)
+	if err := checkRaw(t, diskPath, "-p", tools); err == nil || !strings.Contains(err.Error(), "while trying to open") {
+		t.Fatalf("the torn superblock is not damage e2fsck refuses: %v", err)
+	}
+	for _, want := range []Recovery{Undone, Untouched} {
+		if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
+			t.Fatalf("Recover = %v, %v; want %v", got, err, want)
 		}
+	}
+	// The repair is on the disk, not just in a copy.
+	if err := checkRaw(t, diskPath, "-n", tools); err != nil {
+		t.Fatalf("the boot partition after recovery: %v", err)
+	}
+	if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
+		t.Fatalf("the environment is %v, want %v", env, booted)
 	}
 	if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
 		t.Fatalf("the next Prepare = %+v, %v", next, err)
+	}
+}
+
+func TestOtherDamageIsNotRepaired(t *testing.T) {
+	// Damage that e2fsck -p refuses but can open, as a corrupted inode
+	// table, is not repaired blindly: the boot partition is reported
+	// damaged.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, _, tools := slotDisk(t, dir, booted)
+	work, done := scratch(t)
+	defer done()
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := debugfs(ctx, work, "set_inode_field /grub links_count 7", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := debugfs(ctx, work, "set_inode_field /grub/grubenv block[0] 1", true, 0); err != nil {
+		t.Fatal(err)
+	}
+	raw := filepath.Join(work, "broken.raw")
+	if err := sparseFile(raw, (model.BootStart+model.BootSectors)*512); err != nil {
+		t.Fatal(err)
+	}
+	if err := writePartition(raw, model.Partition{Start: model.BootStart, Sectors: model.BootSectors}, filepath.Join(work, viewFile)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(diskPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, diskPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootView(ctx, diskPath, t.TempDir(), tools); err == nil || !strings.Contains(err.Error(), "damaged") {
+		t.Fatalf("bootView = %v", err)
 	}
 }
 
@@ -504,7 +565,7 @@ func TestPrepareKilledDuringItsWrite(t *testing.T) {
 test -s %q || { echo "no attempt record" >&2; exit 3; }
 # -f qcow2 -c FIRST ... DISK: only the first command, then die.
 for disk; do :; done
-%q "$1" "$2" "$3" "$4" "$disk"
+%q "$1" "$2" "$3" "$4" "$disk" || exit 4
 kill -9 $$
 `, filepath.Join(rundir, attemptFile), real)
 	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
@@ -512,8 +573,8 @@ kill -9 $$
 	}
 	killed := tools
 	killed.QEMUIO = wrapper
-	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", killed); err == nil || strings.Contains(err.Error(), "status 3") {
-		t.Fatalf("Prepare = %v", err)
+	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", killed); err == nil || !strings.Contains(err.Error(), "signal: killed") {
+		t.Fatalf("Prepare = %v, not the killed write", err)
 	}
 	for _, want := range []Recovery{Undone, Untouched} {
 		if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
