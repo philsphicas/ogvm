@@ -1774,6 +1774,12 @@ func TestTheExceptionIsTheTracebacksLastLine(t *testing.T) {
 			t.Errorf("exception(%q) = %q", output, got)
 		}
 	}
+	// A traceback stopped before its exception: bounded's marker is empty,
+	// and never the reason; its last frame is.
+	if got := exception("running import\r\nTraceback (most recent call last):\r\n  File \"a.py\", line 1, in f\r\n\r\n" +
+		tracebackMarker + ": ]\r\n"); got != `File "a.py", line 1, in f` {
+		t.Errorf("an empty marker: %q", got)
+	}
 	if got := exception("Segmentation fault\r\n"); got != "Segmentation fault" {
 		t.Errorf("got %q", got)
 	}

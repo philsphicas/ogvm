@@ -681,10 +681,12 @@ func crashed(status, output string) bool {
 // unindented line after the last traceback's start (output flushed later
 // may follow it), or else the output's last line.
 func exception(output string) string {
+	marker := func(l string) bool { return strings.HasPrefix(strings.TrimSpace(l), tracebackMarker) }
 	line := ""
 	for _, l := range lines(output) {
-		if after, ok := strings.CutPrefix(l, tracebackMarker+": "); ok {
-			line = strings.TrimSuffix(after, "]")
+		if marker(l) {
+			// Empty if the traceback stopped before its exception.
+			line = strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(l, tracebackMarker), ":"), "]"))
 			break
 		}
 	}
@@ -697,7 +699,7 @@ func exception(output string) string {
 			if r := raw[j]; strings.TrimSpace(r) == "[...]" {
 				// bounded's cut, and the line it may start in.
 				j++
-			} else if r != "" && r[0] != ' ' && r[0] != '\t' && len(lines(r)) == 1 {
+			} else if r != "" && r[0] != ' ' && r[0] != '\t' && !marker(r) && len(lines(r)) == 1 {
 				line = lines(r)[0]
 				break
 			}
@@ -705,7 +707,7 @@ func exception(output string) string {
 		break
 	}
 	if line == "" {
-		all := lines(output)
+		all := slices.DeleteFunc(lines(output), marker)
 		if len(all) == 0 {
 			return "no output"
 		}
