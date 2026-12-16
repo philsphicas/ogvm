@@ -353,8 +353,8 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 func checkTPM(dir string, vm *vmdir.VM) error {
 	// For a VM from an ogvm that did not record its TPM's initialization:
 	// the guest has run if it has booted (or the ogvm did not record that
-	// either), or a boot's console output shows it.
-	if !vm.NeedsTPMState() && vm.NeverBooted && !guestSpoke(filepath.Join(dir, vmdir.LogsDir)) {
+	// either), or a boot's log shows it was launched.
+	if !vm.NeedsTPMState() && vm.NeverBooted && !launched(filepath.Join(dir, vmdir.LogsDir)) {
 		return nil
 	}
 	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
@@ -384,23 +384,17 @@ func tpmState(path string) error {
 	return err
 }
 
-// guestSpoke reports whether a serial log in logs (which preparation
-// makes) may have output: any that is not an empty regular file, and
-// logs that are missing or cannot be read.
-func guestSpoke(logs string) bool {
+// launched reports whether logs (which preparation makes) show that QEMU,
+// and so the software TPM, was launched: it has a boot's serial log, or it
+// is missing or cannot be read.
+func launched(logs string) bool {
 	entries, err := os.ReadDir(logs)
 	if err != nil {
 		return true
 	}
-	for _, e := range entries {
-		if !bootLog.MatchString(e.Name()) || !strings.Contains(e.Name(), "-serial.log") {
-			continue
-		}
-		if info, err := e.Info(); err != nil || !info.Mode().IsRegular() || info.Size() > 0 {
-			return true
-		}
-	}
-	return false
+	return slices.ContainsFunc(entries, func(e os.DirEntry) bool {
+		return bootLog.MatchString(e.Name()) && strings.Contains(e.Name(), "-serial.log")
+	})
 }
 
 // checkIdentity refuses settings that contradict the VM's identity, and
