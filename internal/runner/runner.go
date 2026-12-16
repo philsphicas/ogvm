@@ -684,9 +684,10 @@ type machine struct {
 	// retried is whether the last boot's slot kept its trial: the VM had
 	// never booted, and the boot ended before the firmware marked it.
 	retried bool
-	// links follows the container's links; linksLost: it stopped.
-	links     *netwire.Client
-	linksLost bool
+	// links follows the container's links; linksKnown: their states have
+	// come; linksLost: it stopped.
+	links                 *netwire.Client
+	linksKnown, linksLost bool
 }
 
 func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles string, servePorts bool) error {
@@ -718,11 +719,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.wire(m); err != nil {
 		return err
 	}
-	wiring := vmdir.WiringFixed
-	if r.inContainer {
-		wiring = vmdir.WiringFollowed
-	}
-	r.publish(func(s *vmdir.Status) { s.Wiring = wiring })
 	if m.links != nil {
 		defer m.links.Close()
 	}
@@ -838,16 +834,19 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	} else if r.inContainer {
 		portsNote += " (mount /consoles to serve them)"
 	}
-	ports := m.portStatus()
+	// The container's links as they are now, if they are known yet.
+	r.updateLinks(m)
+	ports, wiring := m.portStatus(), m.wiring()
 	r.publish(func(s *vmdir.Status) {
-		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports
+		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports, s.Wiring = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports, wiring
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
+	// A container's links are reported as they are followed.
 	for _, p := range m.ports {
-		if p.linked {
+		if p.linked && m.links == nil {
 			r.logf("%s: %s", p.name, p.link)
 			if m.carrierHeld(p.name) {
 				r.logf("%s: no carrier until first-boot provisioning has replaced its factory address", p.name)
@@ -950,9 +949,7 @@ func (r *runner) planProvisioning(m *machine) error {
 // the supervisor's connection ended.
 func (r *runner) lostLinks(m *machine) {
 	m.linksLost = true
-	r.updateLinks(m)
-	ports := m.portStatus()
-	r.publish(func(s *vmdir.Status) { s.Wiring, s.Ports = vmdir.WiringLost, ports })
+	r.publishPorts(m)
 	r.logf("warning: the container's links are no longer followed (the supervisor's connection ended): the ports' link states are as last seen")
 }
 
@@ -1399,8 +1396,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 		case <-linksDone:
 			// The links are no longer followed, for the rest of the run: as
-			// when the supervisor is gone.
-			linksChanged, linksDone = nil, nil
+			// when the supervisor is gone. Their last change, if not yet
+			// taken, still is (linksChanged).
+			linksDone = nil
 			if ctx.Err() == nil {
 				r.lostLinks(m)
 			}
@@ -1427,8 +1425,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			r.finishProvisioning(res, m)
 			// The provisioning goroutine is done with vm.
 			m.provisioned = m.vm.Provisioning.Complete
-			ports := m.portStatus()
-			r.publish(func(s *vmdir.Status) { s.Ports = ports })
 			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
 				if err := r.setCarrier(m, call); err != nil {
 					if ctx.Err() != nil {
@@ -1748,6 +1744,15 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
 	var refused *provision.ConfigRefusedError
+	// The outcome is published with what it changes: the ports' carrier
+	// hold, which the boot loop then releases.
+	m.provisioned = m.vm.Provisioning.Complete
+	publish := func(text, state string) {
+		ports, wiring, partial := m.portStatus(), m.wiring(), m.vm.Provisioning.StartupConfigPartial
+		r.publish(func(s *vmdir.Status) {
+			s.Provisioning, s.ProvisioningState, s.StartupConfigPartial, s.Ports, s.Wiring = text, state, partial, ports, wiring
+		})
+	}
 	switch {
 	case res.err == nil:
 		p := m.vm.Provisioning
@@ -1763,17 +1768,13 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		if p.StartupConfigPartial {
 			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
 		}
-		r.publish(func(s *vmdir.Status) {
-			s.Provisioning, s.ProvisioningState, s.StartupConfigPartial = "complete", vmdir.ProvisioningComplete, p.StartupConfigPartial
-		})
+		publish("complete", vmdir.ProvisioningComplete)
 	case errors.Is(res.err, console.ErrGuestGone):
 		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
-		r.publish(func(s *vmdir.Status) { s.Provisioning, s.ProvisioningState = "interrupted", vmdir.ProvisioningPending })
+		publish("interrupted; it resumes at the next boot", vmdir.ProvisioningPending)
 	case errors.As(res.err, &open):
 		r.logf("warning: first-boot provisioning failed: %v; the console stays closed to clients until the guest reboots; provisioning resumes then", res.err)
-		r.publish(func(s *vmdir.Status) {
-			s.Provisioning, s.ProvisioningState = "failed: "+res.err.Error(), vmdir.ProvisioningFailed
-		})
+		publish("failed: "+res.err.Error()+"; it resumes when the guest reboots", vmdir.ProvisioningFailed)
 		// Released by the boot's cleanup, once the guest is gone.
 		m.held = res.session
 		return
@@ -1781,14 +1782,10 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		r.logf("warning: first-boot provisioning failed: %v; the firmware rolled it back; fix %s, then start ogvm again: "+
 			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
 			res.err, config.EnvStartupConfig)
-		r.publish(func(s *vmdir.Status) {
-			s.Provisioning, s.ProvisioningState = "failed: "+res.err.Error(), vmdir.ProvisioningFailed
-		})
+		publish("failed: "+res.err.Error()+"; fix "+config.EnvStartupConfig+", then start ogvm again", vmdir.ProvisioningFailed)
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
-		r.publish(func(s *vmdir.Status) {
-			s.Provisioning, s.ProvisioningState = "failed: "+res.err.Error(), vmdir.ProvisioningFailed
-		})
+		publish("failed: "+res.err.Error()+"; it resumes at the next boot", vmdir.ProvisioningFailed)
 	}
 	res.session.Release()
 }

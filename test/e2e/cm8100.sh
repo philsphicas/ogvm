@@ -84,14 +84,19 @@ guest() {
 }
 guest_has() { guest "$1" | grep -q -- "$2"; }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 # status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
-field() { node og1 ogvm show --json | jq -r "$1"; }
-# provisioned: whether og1's first-boot provisioning is complete; its
-# failure fails the test at once.
+field() { status_json | jq -r "$1"; }
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
 provisioned() {
-	node og1 ogvm show --json >"$work/status" || return 1
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
 	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
 		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
 	fi
@@ -176,13 +181,21 @@ log "deploying $LAB in $work"
 deploy
 
 log "a provisioning interrupted by a killed container"
-wait_for 2400 "the password change" logged "first boot: changing the factory root password"
+# The change starts as vm.json records the password being set.
+vm_json_has() { sudo grep -q "$1" "$work/clab-$LAB/og1/data/vm.json" 2>/dev/null; }
+log "waiting for the password change"
+end=$(($(date +%s) + 2400))
+until vm_json_has '"pending_root_password"'; do
+	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the password change"
+	sleep 0.2
+done
+killed=$(field .run_id)
 docker kill "clab-$LAB-og1" >/dev/null
 recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')
 log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
 destroy
 deploy
-wait_for 2400 "first-boot provisioning" provisioned
+wait_for 2400 "first-boot provisioning" provisioned "$killed"
 logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1" ||
 	fail "provisioning did not report the addresses"
 id=$(identity)
@@ -239,7 +252,7 @@ log "a restarted container"
 docker stop "clab-$LAB-og1" >/dev/null
 since=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 docker start "clab-$LAB-og1" >/dev/null
-wait_for 120 "the restarted run" status ".run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\""
+wait_for 120 "the restarted run" status "(.run_id // \"\") != \"\" and .run_id != \"$run\" and .state == \"running\" and .provisioning_state == \"complete\""
 wait_for 1200 "the login prompt after the restart" console_shows 'og1 login:'
 [ "$(identity)" = "$id" ] || fail "the restarted container has another identity"
 if docker logs --since "$since" "clab-$LAB-og1" 2>&1 | grep -q "first boot:"; then fail "the restarted container provisioned again"; fi

@@ -104,14 +104,19 @@ provisioned_again() {
 	printf '%s\n' "$out" | grep -q "first boot:"
 }
 identity() { node og1 ogvm show | sed -n 's/^Instance *//p'; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 # status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
-field() { node og1 ogvm show --json | jq -r "$1"; }
-# provisioned: whether og1's first-boot provisioning is complete; its
-# failure fails the test at once.
+field() { status_json | jq -r "$1"; }
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
 provisioned() {
-	node og1 ogvm show --json >"$work/status" || return 1
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
 	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
 		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
 	fi
@@ -206,12 +211,13 @@ until vm_json_has '"startup_config"'; do
 	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the import to start"
 	sleep 0.2
 done
+killed=$(field .run_id)
 docker kill "clab-$LAB-og1" >/dev/null
 if vm_json_has '"startup_config_applied"'; then fail "the import was done before the kill: the interruption was missed"; fi
 log "killed as the import started"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning" provisioned
+wait_for "$LIMIT" "first-boot provisioning" provisioned "$killed"
 status '(.startup_config_partial // false) | not' || fail "the startup config is reported partly applied"
 id=$(identity)
 [ -n "$id" ] || fail "ogvm show reports no instance"
@@ -261,11 +267,11 @@ wait_for "$LIMIT" "the refusal" status '.provisioning_state == "failed"'
 logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
 node og1 ogvm show | grep -q "^Provisioning *pending: root password set" || fail "ogvm show does not report provisioning pending"
 console_shows 'og1 login:' || fail "the console is not back at the login prompt"
-id=$(identity)
+id=$(identity) refused=$(field .run_id)
 cp "$work/good.cfg" "$work/startup.cfg"
 destroy
 deploy
-wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" provisioned
+wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" provisioned "$refused"
 logged "applied the startup config sha256 $sum" || fail "provisioning did not report the fixed startup config applied"
 same_vm "after recreating it with the fixed startup config"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true

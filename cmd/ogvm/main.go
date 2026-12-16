@@ -11,7 +11,6 @@ import (
 	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -221,13 +220,10 @@ func attach(dir string) error {
 // show describes the VM and its last observed state.
 // showJSON prints dir's status snapshot, status.json, as it is.
 func showJSON(out io.Writer, dir string) error {
-	if _, err := vmdir.ReadStatus(dir); errors.Is(err, os.ErrNotExist) {
+	_, data, err := vmdir.ReadStatusData(dir)
+	if errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%s has no status: no ogvm has run it", dir)
 	} else if err != nil {
-		return err
-	}
-	data, err := os.ReadFile(filepath.Join(dir, vmdir.StatusFile))
-	if err != nil {
 		return err
 	}
 	_, err = out.Write(data)

@@ -90,24 +90,29 @@ wait_for() {
 	done
 }
 node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 # status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
+status() { status_json | jq -e "$1" >/dev/null; }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
-field() { node og1 ogvm show --json | jq -r "$1"; }
-# provisioned: whether og1's first-boot provisioning is complete; its
-# failure fails the test at once.
+field() { status_json | jq -r "$1"; }
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
 provisioned() {
-	node og1 ogvm show --json >"$work/status" || return 1
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
 	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
 		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
 	fi
 	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
 }
 # boot_mark: og1's run and its boots so far, from its status snapshot.
-boot_mark() { node og1 ogvm show --json | jq -c '{run_id, boots: (.boots // 0)}'; }
+boot_mark() { status_json | jq -ce '(.run_id // "") != "" and .state == "running"' >/dev/null && status_json | jq -c '{run_id, boots: (.boots // 0)}'; }
 # booted_since MARK: og1 has booted since MARK, in that run or a later one.
 booted_since() {
-	node og1 ogvm show --json | jq -e --argjson m "$1" '.state == "running" and (.run_id != $m.run_id or (.boots // 0) > $m.boots)' >/dev/null
+	status_json | jq -e --argjson m "$1" '.state == "running" and (.run_id // "") != "" and (.run_id != $m.run_id or (.boots // 0) > $m.boots)' >/dev/null
 }
 logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up

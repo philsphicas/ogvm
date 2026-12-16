@@ -184,7 +184,31 @@ func (r *runner) updateLinks(m *machine) bool {
 	if m.links == nil {
 		return false
 	}
-	return r.applyLinks(m, m.links.States(), m.links.TAPs != nil, m.links.Unwired)
+	states := m.links.States()
+	if states != nil {
+		m.linksKnown = true
+	}
+	return r.applyLinks(m, states, m.links.TAPs != nil, m.links.Unwired)
+}
+
+// wiring is how the ports' links are kept, for the status snapshot: none
+// yet, in a container, until their states are known.
+func (m *machine) wiring() string {
+	switch {
+	case m.links == nil:
+		return vmdir.WiringFixed
+	case m.linksLost:
+		return vmdir.WiringLost
+	case m.linksKnown:
+		return vmdir.WiringFollowed
+	}
+	return ""
+}
+
+// publishPorts publishes the ports' wiring.
+func (r *runner) publishPorts(m *machine) {
+	ports, wiring := m.portStatus(), m.wiring()
+	r.publish(func(s *vmdir.Status) { s.Ports, s.Wiring = ports, wiring })
 }
 
 // applyLinks takes states; wired says whether the ports have TAPs, and
@@ -314,8 +338,7 @@ func (r *runner) setCarrier(m *machine, call func(string, any) (json.RawMessage,
 		}
 		m.ports[i].carrier = up
 	}
-	ports := m.portStatus()
-	r.publish(func(s *vmdir.Status) { s.Ports = ports })
+	r.publishPorts(m)
 	return nil
 }
 
@@ -324,8 +347,7 @@ func (r *runner) clearCarrier(m *machine) {
 	for i := range m.ports {
 		m.ports[i].carrier = false
 	}
-	ports := m.portStatus()
-	r.publish(func(s *vmdir.Status) { s.Ports = ports })
+	r.publishPorts(m)
 }
 
 // checkTAP checks that name is a TAP that this user can attach QEMU to. It

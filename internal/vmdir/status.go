@@ -186,12 +186,18 @@ const maxStatusFile = 64 * 1024
 
 // ReadStatus reads dir's status.json.
 func ReadStatus(dir string) (*Status, error) {
+	s, _, err := ReadStatusData(dir)
+	return s, err
+}
+
+// ReadStatusData reads dir's status.json, returning it as read too.
+func ReadStatusData(dir string) (*Status, []byte, error) {
 	data, err := fsutil.ReadRegular(filepath.Join(dir, StatusFile), maxStatusFile)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var s Status
-	return &s, json.Unmarshal(data, &s)
+	return &s, data, json.Unmarshal(data, &s)
 }
 
 // Alive reports whether the runner that published s is still running.

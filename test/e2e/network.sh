@@ -7,7 +7,7 @@
 # It checks static addressing (net1, and net3 with a gateway, replacing the
 # factory 192.168.0.1, whose carrier waits for it), ping and LLDP both ways through the links, a link
 # added after boot, a peer going down and up, and a link removed and added
-# again. It waits on og1's status snapshot (ogvm show --json). It needs
+# again. It waits on og1's status snapshot (status.json). It needs
 # Docker, containerlab, sudo (for containerlab), jq, /dev/kvm and the image
 # IMAGE (default ogvm:dev, from make image). The lab is LAB
 # (default ogvm-e2e-net); it is destroyed at the end unless KEEP=1.
@@ -72,19 +72,24 @@ guest() {
 }
 guest_has() { guest "$1" "$2" "$3" | grep -q -- "$4"; }
 carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" = "$4" ]; }
+# status_json: og1's status snapshot, read from its VM directory, which
+# outlives its container.
+status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
 # status JQ: whether og1's status snapshot satisfies the jq predicate JQ.
-status() { node og1 ogvm show --json | jq -e "$1" >/dev/null; }
-# port NAME: the jq filter for network port NAME in the snapshot.
-port() { printf '(.ports[] | select(.name == "%s"))' "$1"; }
-# provisioned: whether og1's first-boot provisioning is complete; its
-# failure fails the test at once.
+status() { status_json | jq -e "$1" >/dev/null; }
+# provisioned [RUN]: whether og1's first-boot provisioning is complete, in
+# a run other than RUN (if given); a failure, or a run that is over, fails
+# the test at once.
 provisioned() {
-	node og1 ogvm show --json >"$work/status" || return 1
+	status_json >"$work/status" || return 1
+	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
 	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
 		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
 	fi
 	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
 }
+# port NAME: the jq filter for network port NAME in the snapshot.
+port() { printf '(.ports[] | select(.name == "%s"))' "$1"; }
 sees_og1() { node peer3 lldpcli show neighbors | grep -q 'SysName: *og1'; }
 og1_sees_peers() { [ "$(guest peer3 10.0.1.2 lldpcli show neighbors | grep -c 'SysName: *peer[13]')" = 2 ]; }
 
@@ -129,7 +134,7 @@ log "deploying $LAB in $work"
 # address; net1 has carrier as the guest starts. The first status snapshot
 # with net1's carrier, and provisioning under way or done, settles it.
 snapshot() {
-	node og1 ogvm show --json >"$work/status" &&
+	status_json >"$work/status" &&
 		jq -e "$(port net1).carrier and (.provisioning_state == \"in_progress\" or .provisioning_state == \"complete\")" "$work/status" >/dev/null
 }
 wait_for 300 "net1's carrier" snapshot
@@ -183,5 +188,7 @@ node peer3 sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'
 wait_for 60 "ping to net3 again" node peer3 ping -c1 -W2 10.0.1.2
 node og1 ogvm show | grep -q "^net3 .*the container's net3, MTU 9500, carrier$" || fail "ogvm show does not report net3's link"
 node og1 ogvm show | grep -q "net3 10.0.1.2/30 via 10.0.1.1" || fail "ogvm show does not report the addresses"
+
+node og1 ogvm show --json | jq -e '.state == "running" and .wiring == "followed"' >/dev/null || fail "ogvm show --json does not print the status"
 
 log "PASS"
