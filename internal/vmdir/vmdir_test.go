@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 )
 
@@ -348,6 +349,26 @@ func TestCloneSerial(t *testing.T) {
 	cm.Model, cm.Platform, cm.Clone = "CM8148-10G", "cm8100", testClone()
 	if cm.Serial() != "VM-LAB-"+cm.ID {
 		t.Fatalf("CM8100 clone serial %s", cm.Serial())
+	}
+}
+
+func TestLegacyBIOS(t *testing.T) {
+	if b, ok := assets.Pinned().BIOSBySHA256(legacyBIOS); !ok || b.Name != "seabios-vpd-v0.1.0" {
+		t.Fatalf("the legacy BIOS is not pinned: %+v, %v", b, ok)
+	}
+	for _, tc := range []struct {
+		platform, bios string
+		want           bool
+	}{
+		{"om2200", legacyBIOS, true},
+		{"om2200", assets.Pinned().CurrentBIOS().SHA256, false},
+		{"cm8100", "", false},
+	} {
+		vm := testVM(t)
+		vm.Platform, vm.Assets.BIOSSHA256 = tc.platform, tc.bios
+		if got := vm.LegacyBIOS(); got != tc.want {
+			t.Errorf("%s with BIOS %q: got %v", tc.platform, tc.bios, got)
+		}
 	}
 }
 

@@ -60,7 +60,8 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	// The VM's CPUs and memory are fixed now.
+	// The VM's CPUs and memory at creation: those of later runs, unless
+	// their settings say otherwise.
 	cpus, mem, err := r.resources(m.Spec(), nil)
 	if err != nil {
 		return nil, err

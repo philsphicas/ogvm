@@ -4,6 +4,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -35,6 +36,33 @@ func TestBIOSPin(t *testing.T) {
 	} {
 		if got := biosPin(sum); got != want {
 			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestResources(t *testing.T) {
+	spec, _ := model.SpecFor(model.OM2200)
+	vm := func(bios string, cpus, mem int) *vmdir.VM {
+		return &vmdir.VM{Platform: "om2200", Assets: vmdir.Assets{BIOSSHA256: bios}, Resources: &vmdir.Resources{CPUs: cpus, MemoryMiB: mem}}
+	}
+	legacy := vm("c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f", 2, 8192)
+	normalized := vm("99bdb7e21fbfbc18a1cec1b82def298fcb581874a9fa660671586565f39bc843", 4, 8192)
+	ran := &vmdir.Status{CPUs: 2, MemoryMiB: 4096}
+	for _, tc := range []struct {
+		vm     *vmdir.VM
+		status *vmdir.Status
+		alive  bool
+		want   string
+	}{
+		{legacy, ran, true, "2 CPUs, 8192 MiB (the model has 4), fixed at creation (legacy BIOS)"},
+		{normalized, nil, false, "4 CPUs, 8192 MiB at creation, set per run"},
+		// A run that failed before it set them.
+		{normalized, &vmdir.Status{State: vmdir.StateFailed}, false, "4 CPUs, 8192 MiB at creation, set per run"},
+		{normalized, ran, false, "4 CPUs, 8192 MiB at creation, set per run; the last run had 2 CPUs, 4096 MiB"},
+		{normalized, ran, true, "4 CPUs, 8192 MiB at creation, set per run; this run has 2 CPUs, 4096 MiB"},
+	} {
+		if got := resources(tc.vm, spec, tc.status, tc.alive); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
 		}
 	}
 }

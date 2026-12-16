@@ -55,8 +55,10 @@ Environment:
                       Set it empty to keep the factory state and provision
                       nothing.
   OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
-  OGVM_CPUS           vCPUs, instead of the model's.
-  OGVM_MEMORY         Memory in MiB, instead of the model's.
+  OGVM_CPUS           vCPUs for this run, instead of those the VM was
+                      created with (at creation, the model's); ogvm show
+                      says if they are fixed.
+  OGVM_MEMORY         Memory in MiB, likewise.
   OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
                       tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_NETn_ADDR      A static IPv4 address first boot gives port netn,
@@ -328,20 +330,7 @@ func show(out io.Writer, dir string) error {
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
 	if modelErr == nil {
-		cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
-		spec := m.Spec()
-		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
-		var overrides []string
-		if cpus != spec.DefaultCPUs {
-			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
-		}
-		if mem != spec.DefaultMemory {
-			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
-		}
-		if len(overrides) > 0 {
-			text += " (" + strings.Join(overrides, "; ") + ")"
-		}
-		row("Resources", "%s, fixed at creation", text)
+		row("Resources", "%s", resources(vm, m.Spec(), status, status != nil && status.Alive()))
 	}
 	if status == nil {
 		row("State", "never run")
@@ -427,6 +416,35 @@ func biosPin(sum string) string {
 		return "BIOS " + short(sum) + " (" + b.Name + ")"
 	}
 	return "BIOS " + short(sum)
+}
+
+// resources describes the VM's CPUs and memory: those it was created with,
+// and, if they can change, those of its last run, if it got that far.
+func resources(vm *vmdir.VM, spec model.Spec, status *vmdir.Status, alive bool) string {
+	cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
+	text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
+	var overrides []string
+	if cpus != spec.DefaultCPUs {
+		overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
+	}
+	if mem != spec.DefaultMemory {
+		overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
+	}
+	if len(overrides) > 0 {
+		text += " (" + strings.Join(overrides, "; ") + ")"
+	}
+	if vm.LegacyBIOS() { // Legacy BIOS
+		return text + ", fixed at creation (legacy BIOS)"
+	}
+	text += " at creation, set per run"
+	if status != nil && status.CPUs > 0 && status.MemoryMiB > 0 {
+		run := "the last run had"
+		if alive {
+			run = "this run has"
+		}
+		text += fmt.Sprintf("; %s %d CPUs, %d MiB", run, status.CPUs, status.MemoryMiB)
+	}
+	return text
 }
 
 func short(sum string) string {

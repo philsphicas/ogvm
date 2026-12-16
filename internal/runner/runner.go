@@ -583,7 +583,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if string(m.model.Platform) != vm.Platform {
 		return fmt.Errorf("vm.json says %s is %s, but this ogvm has it as %s", vm.Model, vm.Platform, m.model.Platform)
 	}
-	if m.cpus, m.mem, err = r.resources(m.spec, vm.Resources); err != nil {
+	if m.cpus, m.mem, err = r.resources(m.spec, vm); err != nil {
 		return err
 	}
 	// The settings are checked before wiring, which changes the
@@ -763,7 +763,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		if !good && m.output != nil && !m.output.spoke() {
 			if unsealFailure(m.wrote) {
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried)
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried, m.vm.LegacyBIOS())
 			}
 			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
@@ -892,27 +892,17 @@ func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provis
 	return plan, nil
 }
 
-// resources returns the effective CPUs and memory: those recorded, which
-// the settings may only repeat, else (as the VM is prepared) the settings'
-// or the model's.
-func (r *runner) resources(spec model.Spec, recorded *vmdir.Resources) (int, int, error) {
-	if recorded != nil {
-		for _, c := range []struct {
-			name      string
-			set, have int
-			unit      string
-		}{
-			{config.EnvCPUs, r.settings.CPUs, recorded.CPUs, " CPUs"},
-			{config.EnvMemory, r.settings.MemoryMiB, recorded.MemoryMiB, " MiB"},
-		} {
-			if c.set != 0 && c.set != c.have {
-				return 0, 0, fmt.Errorf("%s=%d, but this VM has %d%s, set when it was created: its disk keys are sealed to its virtual hardware, so it cannot change. Unset %s",
-					c.name, c.set, c.have, c.unit, c.name)
-			}
-		}
-		return recorded.CPUs, recorded.MemoryMiB, nil
+// resources returns the CPUs and memory of a run: the settings', each
+// unset one defaulting to what base, the VM, records, or as the VM is
+// prepared (base nil), to the model's.
+func (r *runner) resources(spec model.Spec, base *vmdir.VM) (int, int, error) {
+	if base != nil && base.LegacyBIOS() { // Legacy BIOS
+		return r.legacyResources(base.Resources)
 	}
 	cpus, mem := spec.DefaultCPUs, spec.DefaultMemory
+	if base != nil {
+		cpus, mem = base.Resources.CPUs, base.Resources.MemoryMiB
+	}
 	if n := r.settings.CPUs; n != 0 {
 		if n < spec.MinCPUs || n > spec.MaxCPUs {
 			return 0, 0, fmt.Errorf("%s=%d is out of range: use %d-%d", config.EnvCPUs, n, spec.MinCPUs, spec.MaxCPUs)
@@ -1608,8 +1598,9 @@ func (r *runner) booted(m *machine) error {
 
 // quietRestartError explains a stop after a quiet restart, in which the
 // guest, as wrote says, did not write to its disk. retried: the slot kept
-// its trial, as the VM had never booted.
-func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error {
+// its trial, as the VM had never booted. legacy: the VM is on the legacy
+// BIOS, so its disk keys are sealed against its CPUs and memory too.
+func quietRestartError(slot, logs string, wrote diskWrites, retried, legacy bool) error {
 	stopped := "Stopped so as not to use up the other slot's trial too"
 	next := "the next start boots the other slot if it is still good"
 	if retried {
@@ -1620,11 +1611,15 @@ func quietRestartError(slot, logs string, wrote diskWrites, retried bool) error 
 	if wrote == diskUnknown {
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
 	}
+	changed := "the VM's TPM state is"
+	if legacy { // Legacy BIOS
+		changed = "the VM's virtual hardware (such as its CPUs or memory) or its TPM state is"
+	}
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
-		"Likely causes: the firmware could not unseal its disk keys from the TPM, because the VM's virtual hardware (such as its CPUs or memory) "+
-		"or its TPM state is not what it was when it sealed them; or the firmware restarted itself early in its boot. "+
+		"Likely causes: the firmware could not unseal its disk keys from the TPM, because %s not what it was when it sealed them; "+
+		"or the firmware restarted itself early in its boot. "+
 		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
-		slot, what, logs, stopped, next)
+		slot, what, logs, changed, stopped, next)
 }
 
 // stampDisk returns the disk image's stamp.

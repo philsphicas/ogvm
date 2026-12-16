@@ -51,23 +51,48 @@ func TestResources(t *testing.T) {
 	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 2 || mem != 4096 {
 		t.Fatal(cpus, mem, err)
 	}
+	vm := testVM()
+	vm.Platform, vm.Assets.BIOSSHA256 = "om2200", assets.Pinned().CurrentBIOS().SHA256
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
 	for _, env := range []map[string]string{{config.EnvCPUs: "17"}, {config.EnvMemory: "1024"}} {
 		r, _ = testRunner(t, env)
-		if _, _, err := r.resources(spec, nil); err == nil {
-			t.Errorf("%v accepted", env)
+		for _, base := range []*vmdir.VM{nil, vm} {
+			if _, _, err := r.resources(spec, base); err == nil {
+				t.Errorf("%v accepted", env)
+			}
 		}
 	}
-	// A VM's recorded resources win; the settings may only repeat them.
-	recorded := &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
+	// The settings change a VM's for the run, each unset one keeping the
+	// recorded value, which stays as it was.
+	for _, tc := range []struct {
+		env       map[string]string
+		cpus, mem int
+	}{
+		{map[string]string{}, 4, 3072},
+		{map[string]string{config.EnvCPUs: "2"}, 2, 3072},
+		{map[string]string{config.EnvMemory: "2048"}, 4, 2048},
+		{map[string]string{config.EnvCPUs: "8", config.EnvMemory: "16384"}, 8, 16384},
+	} {
+		r, _ = testRunner(t, tc.env)
+		if cpus, mem, err := r.resources(spec, vm); err != nil || cpus != tc.cpus || mem != tc.mem {
+			t.Errorf("%v: got %d, %d, %v", tc.env, cpus, mem, err)
+		}
+	}
+	if *vm.Resources != (vmdir.Resources{CPUs: 4, MemoryMiB: 3072}) {
+		t.Fatalf("the recorded resources changed: %+v", vm.Resources)
+	}
+	// Legacy BIOS: the recorded resources win; the settings may only
+	// repeat them.
+	vm.Assets.BIOSSHA256 = "c4c2a7a27d9186449d268d3d5e4189f5b8890d8d57007096a2a2bff953d07e4f"
 	for _, env := range []map[string]string{{}, {config.EnvCPUs: "4", config.EnvMemory: "3072"}} {
 		r, _ = testRunner(t, env)
-		if cpus, mem, err := r.resources(spec, recorded); err != nil || cpus != 4 || mem != 3072 {
+		if cpus, mem, err := r.resources(spec, vm); err != nil || cpus != 4 || mem != 3072 {
 			t.Errorf("%v: got %d, %d, %v", env, cpus, mem, err)
 		}
 	}
 	for env, want := range map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"} {
 		r, _ = testRunner(t, map[string]string{env: want})
-		if _, _, err := r.resources(spec, recorded); err == nil || !strings.Contains(err.Error(), "set when it was created") {
+		if _, _, err := r.resources(spec, vm); err == nil || !strings.Contains(err.Error(), "set when it was created") {
 			t.Errorf("%s=%s: got %v", env, want, err)
 		}
 	}
@@ -804,15 +829,24 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote, false)
+		err := quietRestartError("platypus_0", "/data/logs", wrote, false, true)
 		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
 			t.Errorf("%v: %v", wrote, err)
 		}
 	}
+	// CPUs and memory are a likely cause only where the disk keys are
+	// sealed against them.
+	if err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, false, true); !strings.Contains(err.Error(), "CPUs or memory") {
+		t.Error(err)
+	}
+	if err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, false, false); strings.Contains(err.Error(), "CPUs or memory") ||
+		!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
+		t.Error(err)
+	}
 }
 
 func TestQuietRestartErrorAfterARetry(t *testing.T) {
-	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true)
+	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true, true)
 	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
 		t.Fatal(err)
 	}

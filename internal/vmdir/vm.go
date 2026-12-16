@@ -131,10 +131,8 @@ type Assets struct {
 	Kernels map[string]string `json:"kernels,omitempty"`
 }
 
-// Resources are the VM's CPUs and memory, fixed at creation. On the legacy
-// OM2200 BIOS, seabios-vpd v0.1.0's, the guest seals its disk keys to the
-// TPM against firmware measurements that include them (the SMBIOS tables),
-// so with others it cannot boot.
+// Resources are the VM's CPUs and memory at creation, which later runs
+// keep unless their settings change them (but see LegacyBIOS).
 type Resources struct {
 	CPUs      int `json:"cpus"`
 	MemoryMiB int `json:"memory_mib"`
