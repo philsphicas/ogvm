@@ -586,3 +586,26 @@ func TestSchemaUpgradesOnSave(t *testing.T) {
 		t.Fatal("String")
 	}
 }
+
+func TestRemoveRuntimeTemps(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{".initrd.cpio.123", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := RemoveRuntimeTemps(dir); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var left []string
+	for _, e := range entries {
+		left = append(left, e.Name())
+	}
+	if strings.Join(left, " ") != ".initrd.cpio.x .other.6 initrd.cpio" {
+		t.Fatal(left)
+	}
+}

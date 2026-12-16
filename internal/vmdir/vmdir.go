@@ -129,13 +129,26 @@ func isTemp(e os.DirEntry) bool { return e.Type().IsRegular() && tempPattern.Mat
 
 // RemoveTemps removes the temporary files that interrupted atomic writes
 // left in dir.
-func RemoveTemps(dir string) error {
+func RemoveTemps(dir string) error { return removeTemps(dir, isTemp) }
+
+// runtimeTemp matches the temporary files of the atomic writes to the
+// runtime directory (fsutil.WriteAtomic).
+var runtimeTemp = regexp.MustCompile(`^\.(attempt\.json|vpd\.bin|initrd\.cpio|machine\.dtb)\.[0-9]+$`)
+
+// RemoveRuntimeTemps removes the temporary files that interrupted atomic
+// writes left in the runtime directory rundir: an initramfs is tens of MiB.
+func RemoveRuntimeTemps(rundir string) error {
+	return removeTemps(rundir, func(e os.DirEntry) bool { return e.Type().IsRegular() && runtimeTemp.MatchString(e.Name()) })
+}
+
+// removeTemps removes the entries of dir that temp matches.
+func removeTemps(dir string, temp func(os.DirEntry) bool) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, e := range entries {
-		if isTemp(e) {
+		if temp(e) {
 			if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
 				return err
 			}

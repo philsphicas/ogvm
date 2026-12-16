@@ -664,29 +664,6 @@ func TestStageKernelPinsANewRelease(t *testing.T) {
 	}
 }
 
-func TestRemoveRuntimeTemps(t *testing.T) {
-	dir := t.TempDir()
-	for _, name := range []string{".initrd.cpio.123", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {
-		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := removeRuntimeTemps(dir); err != nil {
-		t.Fatal(err)
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var left []string
-	for _, e := range entries {
-		left = append(left, e.Name())
-	}
-	if strings.Join(left, " ") != ".initrd.cpio.x .other.6 initrd.cpio" {
-		t.Fatal(left)
-	}
-}
-
 func TestFirmware(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, data string) string {
