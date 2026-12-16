@@ -96,12 +96,14 @@ status() {
 }
 # field JQ: the value of jq filter JQ in og1's status snapshot.
 field() { status_json | jq -r "$1"; }
+# stale: the jq predicate for a status snapshot three heartbeats old, as a
+# killed runner leaves it.
+stale='((.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds)'
 # fatal SNAPSHOT [RUN]: fail the test at once if og1's status SNAPSHOT, of
 # a run other than RUN, shows that run over or its provisioning failed, or
-# is stale: three heartbeats old, as a killed runner leaves it.
+# is stale.
 fatal() {
-	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or
-		(.state == "running" and (.heartbeat_seconds // 0) > 0 and now - (.updated | sub("\\.[0-9]+"; "") | fromdateiso8601) > 3 * .heartbeat_seconds))' >/dev/null 2>&1; then
+	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or '"$stale"')' >/dev/null 2>&1; then
 		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
 }
@@ -116,9 +118,7 @@ over() {
 provisioned() {
 	status_json >"$work/status" || return 1
 	jq -e --arg old "${1:-}" '(.run_id // "") != "" and .run_id != $old' "$work/status" >/dev/null || return 1
-	if jq -e '.provisioning_state == "failed" or .state == "failed" or .state == "stopped"' "$work/status" >/dev/null; then
-		fail "first-boot provisioning cannot complete: $(jq -c '{state, error, provisioning}' "$work/status")"
-	fi
+	fatal "$(cat "$work/status")"
 	jq -e '.provisioning_state == "complete"' "$work/status" >/dev/null
 }
 

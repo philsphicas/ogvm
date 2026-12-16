@@ -1052,6 +1052,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
+		if started {
+			// Between boots, or before the run's end.
+			r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
+		}
 		// Within the container runtime's grace period, after QEMU's stop.
 		if processes != nil && !processes.Close(500*time.Millisecond) {
 			r.logf("warning: this boot's QEMU log %s may be incomplete: writing it did not finish", processes.path)
