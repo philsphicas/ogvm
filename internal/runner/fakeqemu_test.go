@@ -46,12 +46,13 @@ func TestMain(m *testing.M) {
 // on the console, writes to its disk (Write), marks the slot it boots good
 // as the firmware does (MarkGood), removes its TPM's state (RemoveTPM), and
 // then resets, or with Poweroff powers off. Instead, QEMU
-// may refuse to start the guest (RefuseCont), exit without a shutdown once
-// it has (Crash), or keep it running until it is stopped (Hang).
+// may refuse to start the guest (RefuseCont), start it but close QMP before
+// replying (ContNoReply), exit without a shutdown once it has (Crash), or
+// keep it running until it is stopped (Hang).
 type fakeBoot struct {
 	Say                                  string
 	Write, MarkGood, RemoveTPM, Poweroff bool
-	RefuseCont, Crash, Hang              bool
+	RefuseCont, ContNoReply, Crash, Hang bool
 }
 
 func fakeQEMU(args []string) int {
@@ -142,6 +143,17 @@ func fakeQEMU(args []string) int {
 			send(map[string]any{"error": map[string]string{"class": "GenericError", "desc": "the guest cannot start"}, "id": request.ID})
 			logf("refused cont")
 			continue
+		}
+		if request.Execute == "cont" && boot.ContNoReply {
+			// The guest runs, but QEMU's reply is lost with it.
+			logf("cont without a reply")
+			select {
+			case c := <-consoles:
+				_, _ = io.WriteString(c, strings.ReplaceAll(boot.Say, "\n", "\r\n"))
+			case <-time.After(5 * time.Second):
+			}
+			conn.Close()
+			os.Exit(1)
 		}
 		var result any = map[string]any{}
 		switch request.Execute {
@@ -547,6 +559,19 @@ func TestACrashUnwindsTheAttempt(t *testing.T) {
 		if recorded, _ := attempted(t, dir); !maps.Equal(got, c.want) || recorded {
 			t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, c.want, recorded)
 		}
+	}
+}
+
+func TestAStartWithoutAReplyUnwindsTheAttempt(t *testing.T) {
+	// The guest may have run: a new slot's trial stays used.
+	dir, log, qemu, err := fakeRun(t, installed, nil, fakeBoot{Say: "Welcome\n", ContNoReply: true})
+	if err == nil || strings.Count(qemu, "launch") != 1 || !strings.Contains(qemu, "cont without a reply") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	want := with(installed, "platypus_0_TRY", "1")
+	got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
+	if recorded, _ := attempted(t, dir); !maps.Equal(got, want) || recorded {
+		t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, want, recorded)
 	}
 }
 
