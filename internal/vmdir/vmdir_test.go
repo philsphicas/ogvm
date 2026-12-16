@@ -382,12 +382,13 @@ func TestCloneSerial(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(got.Clone, vm.Clone) {
 		t.Fatalf("got %+v, %v", got, err)
 	}
-	// An OM2200 clone keeps its golden image's serial number, which its
-	// disk keys are sealed against; its MACs are its own.
-	if got.Serial() != "VM-LAB-fedcba9876543210fedcba98" || got.MAC(0) != "52:01:23:45:67:00" {
+	// Its serial number and MACs are its own: the normalized BIOS does not
+	// measure the serial number.
+	got.Assets.BIOSSHA256 = "99bdb7e21fbfbc18a1cec1b82def298fcb581874a9fa660671586565f39bc843"
+	if got.Serial() != "VM-LAB-"+got.ID || got.MAC(0) != "52:01:23:45:67:00" {
 		t.Fatalf("serial %s, MAC %s", got.Serial(), got.MAC(0))
 	}
-	// A CM8100's disk keys are not sealed against it.
+	// Nor does a CM8100 measure it.
 	cm := testVM(t)
 	cm.Model, cm.Platform, cm.Clone = "CM8148-10G", "cm8100", testClone()
 	if cm.Serial() != "VM-LAB-"+cm.ID {

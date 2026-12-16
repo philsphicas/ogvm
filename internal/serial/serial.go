@@ -14,6 +14,10 @@
 //     message: anything written would reach the device at the other end of
 //     a cable as input.
 //   - While no QEMU is running, a client's input is discarded.
+//   - If a port with a client cannot reach QEMU's side (its connection
+//     fails, or QEMU closes it while it runs), the port tries again, backing
+//     off, while that client stays and that QEMU runs; never once QEMU is
+//     detached, so never to a retired guest.
 //   - Neither side stalls the other: each side's reader never waits for the
 //     other side's writes. Up to 1 MiB waits for a side that is not taking
 //     data; beyond that it is dropped, as on a serial line without flow
@@ -150,10 +154,12 @@ const drainTimeout = time.Second
 // call Listen, Attach, Detach or Close, which may wait for them.
 type Ports struct {
 	// Event, if set, is called with a message whenever a client connects
-	// or disconnects, or a port cannot reach QEMU, in order.
+	// or disconnects, or a port cannot reach QEMU or reaches it again
+	// after retrying, in order.
 	Event func(msg string)
-	// Change, if set, is called after clients connect or disconnect, so
-	// that the caller can look at Connected. One call may stand for
+	// Change, if set, is called after clients connect or disconnect, or a
+	// port reaches QEMU's side or loses it, so that the caller can look at
+	// Connected. One call may stand for
 	// several changes, and its order relative to Event's is unspecified,
 	// but none is lost.
 	Change func()
@@ -194,8 +200,15 @@ type port struct {
 	// a client and a QEMU.
 	guest *end
 	// qemu is the running QEMU's socket for the port, or empty.
-	qemu   string
-	closed bool
+	qemu string
+	// gen counts attachments and detachments of QEMU: a retry to reach
+	// QEMU's side is for the gen it was planned in only.
+	gen uint64
+	// retry is the planned retry, if any, and backoff the wait before the
+	// next one.
+	retry   *time.Timer
+	backoff time.Duration
+	closed  bool
 	// discarded counts the input discarded for want of a QEMU.
 	discarded atomic.Int64
 }
@@ -275,6 +288,7 @@ func (p *Ports) Close() {
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.closed = true
+		port.stopRetry()
 		port.l.Close()
 		port.mu.Unlock()
 	}
@@ -309,13 +323,17 @@ func (p *Ports) Attach(rundir string) {
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = filepath.Join(rundir, Socket(port.n))
+		port.gen++
+		port.stopRetry()
 		if port.client != nil && port.guest == nil {
 			if err := port.connect(); err != nil {
 				p.event(err.Error())
+				port.retryLater(port.client)
 			}
 		}
 		port.mu.Unlock()
 	}
+	p.changed()
 }
 
 // Detach disconnects the ports from QEMU, which has exited: input is no
@@ -326,6 +344,7 @@ func (p *Ports) Detach() {
 	p.lifecycle.Lock()
 	defer p.lifecycle.Unlock()
 	p.detach()
+	p.changed()
 }
 
 func (p *Ports) detach() {
@@ -333,6 +352,8 @@ func (p *Ports) detach() {
 	for _, port := range p.ports {
 		port.mu.Lock()
 		port.qemu = ""
+		port.gen++
+		port.stopRetry()
 		if port.guest != nil {
 			port.guest.stop()
 			guests = append(guests, port.guest)
@@ -357,19 +378,24 @@ func (p *Ports) detach() {
 	}
 }
 
-// Connected lists the ports that have a client; none once closed.
-func (p *Ports) Connected() []int {
+// Connected lists the ports that have a client, and of those, as
+// unreachable, the ones that while a QEMU is attached have no connection to
+// its side: the guest sees no carrier on them, and they are retrying. None
+// once closed.
+func (p *Ports) Connected() (connected, unreachable []int) {
 	p.portsMu.RLock()
 	defer p.portsMu.RUnlock()
-	var connected []int
 	for _, port := range p.ports {
 		port.mu.Lock()
 		if port.client != nil && !port.closed {
 			connected = append(connected, port.n)
+			if port.qemu != "" && port.guest == nil {
+				unreachable = append(unreachable, port.n)
+			}
 		}
 		port.mu.Unlock()
 	}
-	return connected
+	return connected, unreachable
 }
 
 func (p *Ports) event(msgs ...string) {
@@ -410,6 +436,7 @@ func (port *port) admit(conn net.Conn) {
 	port.ports.event(Name(port.n) + ": connected")
 	if failed != nil {
 		port.ports.event(failed.Error())
+		port.retryLater(client)
 	}
 	port.ports.changed()
 	port.mu.Unlock()
@@ -462,6 +489,7 @@ func (port *port) fromClient(client *end) {
 	port.mu.Lock()
 	if port.client == client {
 		port.client = nil
+		port.stopRetry()
 		if port.guest != nil {
 			port.guest.close()
 			port.guest = nil
@@ -490,8 +518,56 @@ func (port *port) fromGuest(guest, client *end) {
 	}
 	port.mu.Lock()
 	if port.guest == guest {
+		// QEMU closed it, or exited: try again while this client stays
+		// and this QEMU is attached.
 		port.guest = nil
+		port.retryLater(client)
+		port.ports.changed()
 	}
 	port.mu.Unlock()
 	guest.close()
+}
+
+// Retries to reach QEMU's side wait retryFirst, then twice as long each
+// time, up to retryMax.
+var retryFirst, retryMax = 100 * time.Millisecond, 5 * time.Second
+
+// retryLater plans a retry to reach QEMU's side for client, in this gen,
+// unless one is planned. port.mu is held.
+func (port *port) retryLater(client *end) {
+	if port.retry != nil || port.closed || port.qemu == "" {
+		return
+	}
+	wait := max(port.backoff, retryFirst)
+	port.backoff = min(2*wait, retryMax)
+	gen := port.gen
+	port.retry = time.AfterFunc(wait, func() { port.reconnect(client, gen) })
+}
+
+// reconnect tries to reach QEMU's side for client, if it is still the
+// port's client and QEMU is still the one of gen.
+func (port *port) reconnect(client *end, gen uint64) {
+	port.mu.Lock()
+	defer port.mu.Unlock()
+	if port.gen != gen || port.closed || port.client != client || port.qemu == "" || port.guest != nil {
+		return
+	}
+	port.retry = nil
+	if port.connect() != nil {
+		port.retryLater(client)
+		return
+	}
+	// The backoff stays, in case QEMU closes this connection too; it
+	// starts again with the next QEMU or client.
+	port.ports.event(Name(port.n) + ": reached QEMU, so the guest sees carrier")
+	port.ports.changed()
+}
+
+// stopRetry cancels a planned retry. port.mu is held.
+func (port *port) stopRetry() {
+	if port.retry != nil {
+		port.retry.Stop()
+		port.retry = nil
+	}
+	port.backoff = 0
 }

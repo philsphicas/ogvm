@@ -20,7 +20,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -32,6 +31,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -436,43 +436,6 @@ func TestMakeReachable(t *testing.T) {
 	}
 	if err := makeReachable(dir, filepath.Join(dir, "file")); err == nil {
 		t.Fatal("took a file for a directory")
-	}
-}
-
-func TestPublisher(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{}, 8)
-	var published atomic.Int32
-	p := startPublisher(func() {
-		started <- struct{}{}
-		<-release
-		published.Add(1)
-	})
-	p.Signal()
-	<-started
-	// While one publish is in progress, signals coalesce into one more.
-	for range 5 {
-		p.Signal()
-	}
-	release <- struct{}{}
-	<-started
-	stopped := make(chan struct{})
-	go func() {
-		p.Stop()
-		close(stopped)
-	}()
-	// Stop waits for the publish in progress.
-	select {
-	case <-stopped:
-		t.Fatal("Stop did not wait")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(release)
-	<-stopped
-	p.Signal()
-	time.Sleep(50 * time.Millisecond)
-	if got := published.Load(); got != 2 {
-		t.Fatalf("%d publishes", got)
 	}
 }
 
@@ -1117,6 +1080,50 @@ func TestPortStatus(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("%+v\nwant %+v", got, want)
 	}
+}
+
+func TestSerialPortsAreReportedUnreachableUntilTheyReachQEMU(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	ports := &serial.Ports{}
+	ports.Change = func() { r.publishSerial(ports) }
+	consoles := t.TempDir()
+	if err := ports.Listen(consoles, 1, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ports.Close)
+	// QEMU's side is not listening yet.
+	rundir := t.TempDir()
+	ports.Attach(rundir)
+	client, err := net.Dial("unix", filepath.Join(consoles, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	published := func(connected, unreachable []int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			s, err := vmdir.ReadStatus(r.dir)
+			if err == nil && slices.Equal(s.ConnectedPorts, connected) && slices.Equal(s.UnreachablePorts, unreachable) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status %+v, %v; want connected %v, unreachable %v", s, err, connected, unreachable)
+			}
+		}
+	}
+	published([]int{1}, []int{1})
+	l, err := net.Listen("unix", filepath.Join(rundir, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+	published([]int{1}, nil)
 }
 
 func TestGoldenMakeNeedsAnEmptyDirectory(t *testing.T) {

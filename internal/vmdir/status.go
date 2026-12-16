@@ -91,6 +91,10 @@ type Status struct {
 	SerialPorts string `json:"serial_ports,omitempty"`
 	// ConnectedPorts lists the serial ports that have a client.
 	ConnectedPorts []int `json:"connected_ports,omitempty"`
+	// UnreachablePorts lists the connected serial ports that, while QEMU
+	// runs, have no connection to its side: the guest sees no carrier on
+	// them until the runner, which retries, reaches it.
+	UnreachablePorts []int `json:"unreachable_ports,omitempty"`
 	// CPUs and MemoryMiB are the effective resources.
 	CPUs      int `json:"cpus,omitempty"`
 	MemoryMiB int `json:"memory_mib,omitempty"`
