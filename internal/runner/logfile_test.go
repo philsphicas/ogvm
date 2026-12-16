@@ -25,6 +25,7 @@ func TestProcessLogKeepsTheLatestWithinItsBound(t *testing.T) {
 		t.Fatal(err)
 	}
 	p.Close(time.Second)
+	<-p.copied
 	latest, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -69,7 +70,29 @@ func TestProcessLogNeverHoldsUpItsWriters(t *testing.T) {
 	if time.Since(start) > time.Second {
 		t.Fatalf("Close took %v", time.Since(start))
 	}
+	<-p.copied
+	for deadline := time.Now().Add(3 * time.Second); failures.Load() == 0 && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+	}
 	if failures.Load() != 1 {
 		t.Fatalf("%d failures reported", failures.Load())
+	}
+}
+
+func TestProcessLogCloseDoesNotWaitForAStuckLog(t *testing.T) {
+	p, err := startProcessLog(t.TempDir()+"/x-qemu.log", maxProcessLog, func(error) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The reader is stuck writing the log, as on a stalled disk.
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if _, err := p.w.Write([]byte("output\n")); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	p.Close(100 * time.Millisecond)
+	if time.Since(start) > time.Second {
+		t.Fatalf("Close took %v", time.Since(start))
 	}
 }

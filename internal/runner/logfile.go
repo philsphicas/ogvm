@@ -76,7 +76,7 @@ func (l *logFile) rotate() error {
 	f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		l.file = nil
-		return err
+		return fmt.Errorf("starting %s again after moving it to %s.1: %w", l.path, l.path, err)
 	}
 	l.file, l.size = f, 0
 	if l.notice != "" {
@@ -101,7 +101,8 @@ func (l *logFile) Close() error {
 
 // processLog is the log of a boot's child processes, QEMU and the software
 // TPM, which write to a pipe that it reads. It keeps reading whatever
-// happens to the log, so that a child never waits for it.
+// happens to the log, so that a child never waits for it. Its reader owns
+// the log file, which it closes as it ends.
 type processLog struct {
 	*logFile
 	// w is the pipe the children write to.
@@ -128,6 +129,7 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 	p := &processLog{logFile: log, w: w, r: r, copied: make(chan struct{})}
 	go func() {
 		defer close(p.copied)
+		defer func() { _ = log.Close() }()
 		buf := make([]byte, 32*1024)
 		broken := false
 		for {
@@ -135,7 +137,8 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 			if n > 0 && !broken {
 				if _, werr := log.Write(buf[:n]); werr != nil {
 					broken = true
-					failed(werr)
+					// Not to hold up the reading.
+					go failed(werr)
 				}
 			}
 			if err != nil {
@@ -147,16 +150,14 @@ func startProcessLog(path string, max int64, failed func(error)) (*processLog, e
 }
 
 // Close ends the log once its writers, which have exited, are done: it
-// waits at most wait for the rest of their output.
+// waits at most wait for the rest of their output, and then not for the
+// reader, which may be stuck writing the log.
 func (p *processLog) Close(wait time.Duration) {
-	p.w.Close()
+	_ = p.w.Close()
 	select {
 	case <-p.copied:
 	case <-time.After(wait):
-		// Something else holds the pipe open: stop reading it.
-		p.r.Close()
-		<-p.copied
+		// Something holds the pipe open, or the log is stuck.
 	}
-	p.r.Close()
-	_ = p.logFile.Close()
+	_ = p.r.Close()
 }
