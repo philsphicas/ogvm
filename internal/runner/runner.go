@@ -782,7 +782,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 	}
-	if err := removeRuntimeTemps(m.rundir); err != nil {
+	if err := vmdir.RemoveRuntimeTemps(m.rundir); err != nil {
 		return err
 	}
 	if m.model.Platform == model.CM8100 {
@@ -1872,10 +1872,8 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 	r.publish(func(s *vmdir.Status) {
 		s.Provisioning, s.ProvisioningState = "in progress", vmdir.ProvisioningInProgress
 	})
-	var mu sync.Mutex
+	// Called by the provisioning goroutine alone, in turn.
 	record := func(progress provision.Progress) error {
-		mu.Lock()
-		defer mu.Unlock()
 		next := *m.vm
 		next.Provisioning = recorded(next.Provisioning, progress)
 		if err := next.Save(r.dir); err != nil {
@@ -2070,27 +2068,6 @@ func makeReachable(dir, path string) error {
 		}
 		if err := os.Chmod(dir, 0o755); err != nil {
 			return err
-		}
-	}
-	return nil
-}
-
-// runtimeTemp matches the temporary files of the atomic writes to the
-// runtime directory (fsutil.WriteAtomic).
-var runtimeTemp = regexp.MustCompile(`^\.(attempt\.json|vpd\.bin|initrd\.cpio|machine\.dtb)\.[0-9]+$`)
-
-// removeRuntimeTemps removes the temporary files that interrupted atomic
-// writes left in the runtime directory rundir: an initramfs is tens of MiB.
-func removeRuntimeTemps(rundir string) error {
-	entries, err := os.ReadDir(rundir)
-	if err != nil {
-		return err
-	}
-	for _, e := range entries {
-		if e.Type().IsRegular() && runtimeTemp.MatchString(e.Name()) {
-			if err := os.Remove(filepath.Join(rundir, e.Name())); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
