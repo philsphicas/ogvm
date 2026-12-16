@@ -1028,13 +1028,19 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 			}
 		}
 		before := snapshot(t, r.dir)
-		_, err := r.open(context.Background())
+		vm, err := r.open(context.Background())
 		if c.ok != (err == nil) || err != nil && !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
 			t.Errorf("%s: %v", c.name, err)
 		}
 		if c.ok {
 			// The state is recorded once it is there, whatever it was
-			// inferred from.
+			// inferred from, by run, not open.
+			if saved, err := vmdir.Load(r.dir); err != nil || saved.TPMInitialized != vm.TPMInitialized {
+				t.Fatalf("%s: open saved vm.json: %v", c.name, err)
+			}
+			if err := recordTPM(r.dir, vm); err != nil {
+				t.Fatal(err)
+			}
 			_, state := c.files[filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile)]
 			vm, err := vmdir.Load(r.dir)
 			if err != nil {
@@ -1083,6 +1089,26 @@ func TestTPMStateIsRecordedOnlyForARunnableVM(t *testing.T) {
 	}
 }
 
+func TestTPMStateIsNotRecordedByAFailedStart(t *testing.T) {
+	// From an ogvm that did not record it; this ogvm lacks its QEMU. Saving
+	// vm.json would take it to this ogvm's schema, which an older ogvm,
+	// as the error suggests, cannot read.
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(*vmdir.VM) {})
+	writeFile(t, filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600)
+	before, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	options := Options{Dir: r.dir, Env: map[string]string{config.EnvAssets: t.TempDir()}, Log: io.Discard}
+	if err := Run(context.Background(), options); err == nil || !strings.Contains(err.Error(), "asset store") {
+		t.Fatalf("Run: %v", err)
+	}
+	if after, err := os.ReadFile(filepath.Join(r.dir, vmdir.VMFile)); err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("vm.json changed: %v", err)
+	}
+}
+
 func TestTPMStateMustBeWritable(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("root can open any file")
@@ -1093,6 +1119,17 @@ func TestTPMStateMustBeWritable(t *testing.T) {
 	}
 	if err := tpmState(path); err == nil || !strings.Contains(err.Error(), "cannot be opened for reading and writing") {
 		t.Fatalf("tpmState: %v", err)
+	}
+	// Writable, in a directory that is not.
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Dir(path), 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(filepath.Dir(path), 0o700) })
+	if err := tpmState(path); err == nil || !strings.Contains(err.Error(), "its directory is not writable") {
+		t.Fatalf("tpmState, a read-only directory: %v", err)
 	}
 }
 

@@ -329,14 +329,6 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 			return nil, err
 		}
 	}
-	// A VM from an ogvm that did not record it: recorded now, once the VM
-	// is known to be runnable, as the evidence it may have been inferred
-	// from, such as a boot's log, can go.
-	if !vm.TPMInitialized && tpmState(filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)) == nil {
-		if err := tpmInitialized(r.dir, vm); err != nil {
-			return nil, err
-		}
-	}
 	return vm, nil
 }
 
@@ -354,14 +346,24 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 	if err == nil {
 		return nil
 	}
-	return fmt.Errorf("this VM's guest has run with its software TPM, but the TPM's state %s cannot be used: %v. "+
-		"The guest's disk keys are sealed to that TPM state, so the VM cannot boot without it; its disk and boot slots are untouched. "+
+	return fmt.Errorf("this VM's software TPM has made its state (or, for a VM from an earlier ogvm, its guest may have run), but the TPM's state %s cannot be used: %v. "+
+		"The guest's disk keys may be sealed to that TPM state, so the VM may not boot without it; ogvm has not touched its disk or boot slots for this. "+
 		"Restore the TPM state that matches the disk (stop the VM and back up or restore its whole directory together), or recreate the VM",
 		path, err)
 }
 
+// recordTPM records in dir's vm.json that the TPM of vm has made its
+// state, if it has and that is not recorded yet.
+func recordTPM(dir string, vm *vmdir.VM) error {
+	if vm.TPMInitialized || tpmState(filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)) != nil {
+		return nil
+	}
+	return tpmInitialized(dir, vm)
+}
+
 // tpmState checks the TPM state at path: a non-empty regular file, which
-// swtpm, running as ogvm does, can read and write.
+// swtpm, running as ogvm does, can read and write, in a directory where it
+// can make its files, such as its lock.
 func tpmState(path string) error {
 	info, err := os.Lstat(path)
 	switch {
@@ -370,7 +372,17 @@ func tpmState(path string) error {
 		if err != nil {
 			return fmt.Errorf("it cannot be opened for reading and writing: %w", err)
 		}
-		return f.Close()
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := syscall.Access(filepath.Dir(path), 3); err != nil {
+			return fmt.Errorf("its directory is not writable: %w", err)
+		}
+		lock := filepath.Join(filepath.Dir(path), ".lock")
+		if err := syscall.Access(lock, 6); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("swtpm's lock %s cannot be opened for reading and writing: %w", lock, err)
+		}
+		return nil
 	case err == nil && info.Mode().IsRegular():
 		return errors.New("it is empty")
 	case err == nil:
@@ -690,6 +702,12 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			}
 			return fmt.Errorf("%s needs read/write access to /dev/kvm%s: %w", m.model.Name, hint, err)
 		}
+	}
+	// A VM from an ogvm that did not record its TPM's state: recorded now,
+	// once this ogvm can run it (saving vm.json takes it to this ogvm's
+	// schema), and before the boot logs it may be inferred from are pruned.
+	if err := recordTPM(r.dir, vm); err != nil {
+		return err
 	}
 	m.rundir = filepath.Join(r.dir, vmdir.TmpDir)
 	m.disk = filepath.Join(r.dir, vmdir.DiskFile)
@@ -1055,11 +1073,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			m.held = nil
 		}
 		var undo error
+		// The TPM state went while the guest ran: the disk is left as it
+		// is, with the attempt record, to recover once the state is back;
+		// the next boot, or start, refuses to run without it.
+		tpmGone := ctx.Err() == nil && checkTPM(r.dir, m.vm) != nil
 		switch {
 		case ctx.Err() != nil:
 			// A host stop must finish within the container runtime's
 			// grace period: the attempt record stays, and the next start
 			// undoes the attempt (disk.Recover).
+		case tpmGone:
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
 		case stopped || retry:
@@ -1069,7 +1092,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			m.retried = retry && recovery == disk.Undone && sel.Again()
 		}
-		if undo == nil && ctx.Err() == nil {
+		if undo == nil && ctx.Err() == nil && !tpmGone {
 			undo = disk.Settled(m.rundir)
 		}
 		if undo != nil {
