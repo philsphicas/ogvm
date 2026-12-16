@@ -7,7 +7,7 @@
 //     to each QEMU it starts while the guest is still paused, so it sees
 //     every byte of every boot.
 //   - It writes everything it reads to the current boot's serial log.
-//   - First-boot provisioning takes the console exclusively (Acquire). While
+//   - First-boot provisioning takes the console exclusively (AttachHeld). While
 //     it holds it, a client sees the output but its input is discarded.
 //   - It serves one external client at a time on the console socket. Another
 //     client is told the console is busy and is disconnected at once.
@@ -24,7 +24,6 @@ package console
 
 import (
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"os"
@@ -37,9 +36,6 @@ import (
 
 // Broker is the console broker.
 type Broker struct {
-	// LogError, if set, is called once per attachment when writing the
-	// serial log fails.
-	LogError func(error)
 	// HeldNotice and ReleasedNotice, if set before the broker is used,
 	// tell clients that a session holds the console, and that it released
 	// it, in place of the notices about first-boot provisioning.
@@ -299,8 +295,9 @@ func (b *Broker) Attach(conn net.Conn, log io.Writer) <-chan struct{} {
 	return done
 }
 
-// AttachHeld is Attach and Acquire at once: no client input reaches the new
-// guest before the session does.
+// AttachHeld is Attach with the console held for a session, which it
+// returns, from the start: no client input reaches the new guest before the
+// session does.
 func (b *Broker) AttachHeld(conn net.Conn, log io.Writer) (<-chan struct{}, *Session) {
 	return b.attach(conn, log, true)
 }
@@ -324,23 +321,14 @@ func (b *Broker) attach(conn net.Conn, log io.Writer, hold bool) (<-chan struct{
 	go func() {
 		defer close(done)
 		buf := make([]byte, 4096)
-		logFailed := false
 		for {
 			n, err := conn.Read(buf)
 			if n > 0 {
 				data := append([]byte(nil), buf[:n]...)
 				// This guest's output goes to its own log, even after a
 				// replacement, and is logged outside the broker's lock.
-				if log != nil && !logFailed {
-					if written, err := log.Write(data); err != nil || written < len(data) {
-						if err == nil {
-							err = io.ErrShortWrite
-						}
-						logFailed = true
-						if b.LogError != nil {
-							b.LogError(fmt.Errorf("writing the serial log: %w", err))
-						}
-					}
+				if log != nil {
+					_, _ = log.Write(data)
 				}
 				b.mu.Lock()
 				if b.guest == conn {
@@ -373,27 +361,10 @@ func (b *Broker) attach(conn net.Conn, log io.Writer, hold bool) (<-chan struct{
 	return done, held
 }
 
-// Acquire gives the caller exclusive use of the console until it releases
-// it. Only one session can exist at a time. Once Acquire returns, no client
-// input reaches the guest.
-func (b *Broker) Acquire() (*Session, error) {
-	b.writeMu.Lock()
-	defer b.writeMu.Unlock()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.session != nil {
-		return nil, errors.New("the console is already held")
-	}
-	return b.newSession(), nil
-}
-
 // newSession makes a new session the console's owner. b.writeMu and b.mu
 // are held.
 func (b *Broker) newSession() *Session {
 	s := &Session{b: b, gone: make(chan struct{}), signal: make(chan struct{}, 1)}
-	if b.guest == nil {
-		s.detach()
-	}
 	b.session = s
 	b.epoch++
 	if b.client != nil {

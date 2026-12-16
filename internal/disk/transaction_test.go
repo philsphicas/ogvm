@@ -334,6 +334,48 @@ func with(env map[string]string, changes ...string) map[string]string {
 	return env
 }
 
+func TestRestoreReplacesAGarbledEnvironment(t *testing.T) {
+	// A runner killed in Prepare's write can leave the GRUB environment
+	// unreadable; the attempt is undone all the same.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, done := scratch(t)
+	defer done()
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(work, "garbled"), []byte("not an environment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, request := range []string{"rm /grub/grubenv", "write garbled /grub/grubenv"} {
+		if _, err := debugfs(ctx, work, request, true, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := v.write(ctx, diskPath, tools); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := MarkedGood(ctx, diskPath, rundir, s.Slot, tools); err == nil {
+		t.Fatal("the environment is not garbled")
+	}
+	if err := s.Restore(ctx, diskPath, rundir, tools); err != nil {
+		t.Fatalf("Restore: %v", err)
+	}
+	if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
+		t.Fatalf("the environment is %v, want %v", env, booted)
+	}
+}
+
 func TestRecoverInterruptedDuringARecovery(t *testing.T) {
 	// A runner that died while it recovered: it restored the environment
 	// but did not get to remove the record.

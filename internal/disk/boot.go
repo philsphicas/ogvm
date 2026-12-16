@@ -239,9 +239,13 @@ func dumpFile(ctx context.Context, work, source, name string, limit int64) error
 	return nil
 }
 
-// view is a copy of the disk's boot partition, work/boot.ext4.
+// view is a copy of the disk's boot partition, work/boot.ext4, and once
+// read with environment, its GRUB environment as read (raw) and parsed
+// (env).
 type view struct {
 	work string
+	raw  []byte
+	env  map[string]string
 	// sums are the SHA-256s of the partition's blocks as read from the
 	// disk: only blocks that changed since are written back. next are the
 	// copy's, as changes last saw it: the disk's once that is written.
@@ -250,6 +254,37 @@ type view struct {
 
 // viewBlock is the unit in which a view is compared and written back.
 const viewBlock = 4096
+
+// openView makes a view of the disk's boot partition in a new directory in
+// dir, which close removes.
+func openView(ctx context.Context, diskPath, dir string, tools Tools) (*view, error) {
+	work, err := os.MkdirTemp(dir, "boot-")
+	if err != nil {
+		return nil, err
+	}
+	v, err := bootView(ctx, diskPath, work, tools)
+	if err != nil {
+		_ = os.RemoveAll(work)
+		return nil, err
+	}
+	return v, nil
+}
+
+// environment reads the view's GRUB environment.
+func (v *view) environment(ctx context.Context) error {
+	raw, err := debugfs(ctx, v.work, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return err
+	}
+	if v.env, err = parseEnvironment(raw); err != nil {
+		return err
+	}
+	v.raw = raw
+	return nil
+}
+
+// close removes the view's work directory.
+func (v *view) close() { _ = os.RemoveAll(v.work) }
 
 // bootView copies the disk's boot partition to work/boot.ext4 and recovers
 // its journal: after a guest crash or a forced stop, committed changes to
@@ -570,7 +605,7 @@ func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (Recover
 	s := &Selection{Slot: a.Slot, previous: a.Previous}
 	result := Undone
 	if a.Started {
-		result, err = s.unwind(ctx, diskPath, rundir, tools)
+		result, err = s.Unwind(ctx, diskPath, rundir, tools)
 	} else {
 		err = s.Restore(ctx, diskPath, rundir, tools)
 	}
@@ -587,23 +622,15 @@ func Recover(ctx context.Context, diskPath, rundir string, tools Tools) (Recover
 // has booted. console is the kernel's console= argument. Cancelling ctx
 // cuts the work short, except the write to the disk.
 func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificate, console string, tools Tools) (*Selection, error) {
-	work, err := os.MkdirTemp(rundir, "boot-")
+	v, err := openView(ctx, diskPath, rundir, tools)
 	if err != nil {
 		return nil, err
 	}
-	defer os.RemoveAll(work)
-	v, err := bootView(ctx, diskPath, work, tools)
-	if err != nil {
+	defer v.close()
+	if err := v.environment(ctx); err != nil {
 		return nil, err
 	}
-	current, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
-	if err != nil {
-		return nil, err
-	}
-	env, err := parseEnvironment(current)
-	if err != nil {
-		return nil, err
-	}
+	work, current, env := v.work, v.raw, v.env
 	slot, err := selectSlot(env)
 	if err != nil {
 		return nil, err
@@ -774,15 +801,11 @@ func (v *view) write(ctx context.Context, diskPath string, tools Tools) error {
 // Restore undoes the boot attempt that Prepare recorded, for a guest that
 // never ran.
 func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools Tools) error {
-	work, err := os.MkdirTemp(rundir, "boot-")
+	v, err := openView(ctx, diskPath, rundir, tools)
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(work)
-	v, err := bootView(ctx, diskPath, work, tools)
-	if err != nil {
-		return err
-	}
+	defer v.close()
 	return writeEnvironment(ctx, diskPath, v, s.previous, tools)
 }
 
@@ -800,44 +823,19 @@ func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools 
 // firmware does not expect: it has lost settings such as the firewall's
 // services that way.
 func (s *Selection) Unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
-	return s.unwind(ctx, diskPath, rundir, tools)
-}
-
-// trial reports whether booting slot, with the GRUB environment previous
-// before the attempt, was a newly installed slot's trial that the firmware
-// falls back from: whether, with the environment env the attempt left
-// (slot on trial and not booted), the boot order picks another slot, one
-// that has booted and is not marked bad.
-func trial(previous, env map[string]string, slot string) bool {
-	if previous[slot+"_BOOTED"] == "1" {
-		return false
-	}
-	next, err := selectSlot(env)
-	return err == nil && next != slot && slotState(env, next) == SlotBooted
-}
-
-func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools Tools) (Recovery, error) {
 	previous, err := parseEnvironment(s.previous)
 	if err != nil {
 		return 0, err
 	}
-	work, err := os.MkdirTemp(rundir, "boot-")
+	v, err := openView(ctx, diskPath, rundir, tools)
 	if err != nil {
 		return 0, err
 	}
-	defer os.RemoveAll(work)
-	v, err := bootView(ctx, diskPath, work, tools)
-	if err != nil {
+	defer v.close()
+	if err := v.environment(ctx); err != nil {
 		return 0, err
 	}
-	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
-	if err != nil {
-		return 0, err
-	}
-	env, err := parseEnvironment(data)
-	if err != nil {
-		return 0, err
-	}
+	env := v.env
 	try, booted := s.Slot+"_TRY", s.Slot+"_BOOTED"
 	if env[try] != "1" || env[booted] != "0" {
 		return Untouched, nil
@@ -858,25 +856,30 @@ func (s *Selection) unwind(ctx context.Context, diskPath, rundir string, tools T
 	return Undone, nil
 }
 
+// trial reports whether booting slot, with the GRUB environment previous
+// before the attempt, was a newly installed slot's trial that the firmware
+// falls back from: whether, with the environment env the attempt left
+// (slot on trial and not booted), the boot order picks another slot, one
+// that has booted and is not marked bad.
+func trial(previous, env map[string]string, slot string) bool {
+	if previous[slot+"_BOOTED"] == "1" {
+		return false
+	}
+	next, err := selectSlot(env)
+	return err == nil && next != slot && slotState(env, next) == SlotBooted
+}
+
 // MarkedGood reports whether the firmware marked the slot as booted.
 func MarkedGood(ctx context.Context, diskPath, rundir, slot string, tools Tools) (bool, error) {
-	work, err := os.MkdirTemp(rundir, "boot-")
+	v, err := openView(ctx, diskPath, rundir, tools)
 	if err != nil {
 		return false, err
 	}
-	defer os.RemoveAll(work)
-	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+	defer v.close()
+	if err := v.environment(ctx); err != nil {
 		return false, err
 	}
-	data, err := debugfs(ctx, work, "cat /grub/grubenv", false, envSize)
-	if err != nil {
-		return false, err
-	}
-	env, err := parseEnvironment(data)
-	if err != nil {
-		return false, err
-	}
-	return env[slot+"_BOOTED"] == "1" && env[slot+"_TRY"] == "0", nil
+	return v.env[slot+"_BOOTED"] == "1" && v.env[slot+"_TRY"] == "0", nil
 }
 
 // Check makes sure the disk is the VM's qcow2 image of spec's size: a
@@ -922,22 +925,15 @@ func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools, b
 // picks, which the firmware must have marked booted. It only reads the
 // disk, working in a new directory in work.
 func BootedSlot(ctx context.Context, diskPath, work string, tools Tools) (string, error) {
-	dir, err := os.MkdirTemp(work, "boot-")
+	v, err := openView(ctx, diskPath, work, tools)
 	if err != nil {
 		return "", err
 	}
-	defer os.RemoveAll(dir)
-	if _, err := bootView(ctx, diskPath, dir, tools); err != nil {
+	defer v.close()
+	if err := v.environment(ctx); err != nil {
 		return "", err
 	}
-	data, err := debugfs(ctx, dir, "cat /grub/grubenv", false, envSize)
-	if err != nil {
-		return "", err
-	}
-	env, err := parseEnvironment(data)
-	if err != nil {
-		return "", err
-	}
+	env := v.env
 	slot, err := selectSlot(env)
 	if err != nil {
 		return "", err
