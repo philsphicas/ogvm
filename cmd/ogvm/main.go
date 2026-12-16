@@ -250,11 +250,7 @@ func show(out io.Writer, dir string) error {
 	}
 	pins := []string{"QEMU " + vm.Assets.QEMU}
 	if sum := vm.Assets.BIOSSHA256; sum != "" {
-		bios := "BIOS " + short(sum)
-		if b, ok := assets.Pinned().BIOSBySHA256(sum); ok {
-			bios += " (" + b.Name + ")"
-		}
-		pins = append(pins, bios)
+		pins = append(pins, biosPin(sum))
 	}
 	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
 		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
@@ -423,6 +419,14 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 		label = "connected when last observed"
 	}
 	return ports + "; " + label + ": " + strings.Join(names, ", ")
+}
+
+// biosPin describes the BIOS with SHA256 sum, by name if this ogvm pins it.
+func biosPin(sum string) string {
+	if b, ok := assets.Pinned().BIOSBySHA256(sum); ok {
+		return "BIOS " + short(sum) + " (" + b.Name + ")"
+	}
+	return "BIOS " + short(sum)
 }
 
 func short(sum string) string {
