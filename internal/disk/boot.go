@@ -274,18 +274,27 @@ func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, e
 	}); err != nil {
 		return nil, err
 	}
-	// e2fsck -p replays the journal and fixes what is safe to fix. Exit
-	// status 1 means it corrected the file system, 2 that it did and a
-	// mounted system would need a reboot; both leave a usable copy.
+	// e2fsck -p replays the journal and fixes what is safe to fix. Some
+	// damage it leaves alone, such as a superblock whose checksum a torn
+	// write broke, which would stop every start: the copy is then repaired
+	// as e2fsck repairs when asked, from a backup superblock if need be.
+	// Only a write of the environment writes the repairs back.
 	_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-p", viewFile)
-	var exit *exec.ExitError
-	if errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2) {
-		return v, nil
+	if err != nil && !repaired(err) {
+		_, err = tool.RunIn(ctx, work, nil, 0, "e2fsck", "-f", "-y", viewFile)
 	}
-	if err != nil {
+	if err != nil && !repaired(err) {
 		return nil, fmt.Errorf("the boot partition is damaged: %w", err)
 	}
 	return v, nil
+}
+
+// repaired reports whether e2fsck's err is its exit status 1, it corrected
+// the file system, or 2, it did and a mounted system would need a reboot:
+// both leave a usable copy.
+func repaired(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && (exit.ExitCode() == 1 || exit.ExitCode() == 2)
 }
 
 // eachBlock calls f with each viewBlock-sized block of the file at path,

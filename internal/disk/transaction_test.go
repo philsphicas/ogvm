@@ -13,6 +13,7 @@ import (
 	"maps"
 	"math/big"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -97,7 +98,22 @@ func slotDisk(t *testing.T, dir string, env map[string]string) (string, *x509.Ce
 	if _, err := tool.Run(ctx, nil, 0, "qemu-img", "convert", "-f", "raw", "-O", "qcow2", raw, qcow); err != nil {
 		t.Fatal(err)
 	}
+	for _, path := range []string{boot, raw, tree} {
+		if err := os.RemoveAll(path); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return qcow, cert, tools
+}
+
+// scratch is a work directory for one look at a disk, removed when done.
+func scratch(t *testing.T) (string, func()) {
+	t.Helper()
+	work, err := os.MkdirTemp("", "ogvm-disk-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return work, func() { _ = os.RemoveAll(work) }
 }
 
 // guestWrites changes the disk's boot partition as the guest would: it
@@ -105,12 +121,13 @@ func slotDisk(t *testing.T, dir string, env map[string]string) (string, *x509.Ce
 func guestWrites(t *testing.T, diskPath string, tools Tools, env map[string]string, name string) {
 	t.Helper()
 	ctx := context.Background()
-	work := t.TempDir()
+	current := diskEnvironment(t, diskPath, tools)
+	work, done := scratch(t)
+	defer done()
 	v, err := bootView(ctx, diskPath, work, tools)
 	if err != nil {
 		t.Fatal(err)
 	}
-	current := diskEnvironment(t, diskPath, tools)
 	maps.Copy(current, env)
 	block, err := encodeEnvironment(current)
 	if err != nil {
@@ -129,16 +146,18 @@ func guestWrites(t *testing.T, diskPath string, tools Tools, env map[string]stri
 	}
 }
 
-// hasFile reports whether the disk's boot partition has the file name.
+// hasFile reports whether the disk's boot partition has the file name,
+// with the guest's contents.
 func hasFile(t *testing.T, diskPath string, tools Tools, name string) bool {
 	t.Helper()
-	work := t.TempDir()
+	work, done := scratch(t)
+	defer done()
 	ctx := context.Background()
 	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
 		t.Fatal(err)
 	}
-	out, err := debugfs(ctx, work, "stat "+name, false, 0)
-	return err == nil && strings.Contains(string(out), "Type: regular")
+	out, err := debugfs(ctx, work, "cat "+name, false, 0)
+	return err == nil && string(out) == "the guest's"
 }
 
 // attemptOn reads rundir's attempt record; nil if there is none.
@@ -207,15 +226,23 @@ func TestBootTransaction(t *testing.T) {
 			}
 			return Untouched
 		}, booted, "/guest.txt"},
-		{"started, then taken back as not started", booted, "platypus_0", "platypus_0", func(t *testing.T, s *Selection, diskPath, rundir string, tools Tools) Recovery {
+		// A new slot's, so that a record still taken as started would end
+		// its trial.
+		{"started, then taken back as not started", installed, "platypus_1", "platypus_1", func(t *testing.T, s *Selection, diskPath, rundir string, tools Tools) Recovery {
 			if err := s.Started(rundir); err != nil {
 				t.Fatal(err)
+			}
+			if a := attemptOn(t, rundir); a == nil || !a.Started {
+				t.Fatalf("attempt %+v", a)
 			}
 			if err := s.NotStarted(rundir); err != nil {
 				t.Fatal(err)
 			}
+			if a := attemptOn(t, rundir); a == nil || a.Started {
+				t.Fatalf("attempt %+v", a)
+			}
 			return Undone
-		}, booted, ""},
+		}, installed, ""},
 		// An upgrade's first boot, stopped: as after a power cut, the
 		// firmware falls back.
 		{"a new slot's trial interrupted while the guest ran", installed, "platypus_1", "platypus_0", func(t *testing.T, s *Selection, diskPath, rundir string, tools Tools) Recovery {
@@ -311,12 +338,18 @@ func TestRecoverInterruptedDuringARecovery(t *testing.T) {
 	if err := s.Restore(ctx, diskPath, rundir, tools); err != nil {
 		t.Fatal(err)
 	}
-	for range 2 {
-		if _, _, err := Recover(ctx, diskPath, rundir, tools); err != nil {
-			t.Fatal(err)
+	if a := attemptOn(t, rundir); a == nil {
+		t.Fatal("no attempt record left")
+	}
+	for _, want := range []Recovery{Undone, Untouched} {
+		if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
+			t.Fatalf("Recover = %v, %v; want %v", got, err, want)
 		}
 		if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
 			t.Fatalf("the environment is %v, want %v", env, booted)
+		}
+		if a := attemptOn(t, rundir); a != nil {
+			t.Fatalf("the attempt record remains: %+v", a)
 		}
 	}
 }
@@ -393,5 +426,104 @@ func TestRecoverAfterAPartialWrite(t *testing.T) {
 				t.Fatalf("the environment is %v, want %v", env, booted)
 			}
 		})
+	}
+}
+
+func TestRecoverAfterATornSuperblock(t *testing.T) {
+	// A write torn within a block: of the superblock's two sectors that
+	// Prepare's write changes, only the first reached the disk, so its
+	// checksum no longer matches.
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	work := t.TempDir()
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		t.Fatal(err)
+	}
+	before, err := os.ReadFile(filepath.Join(work, viewFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
+		t.Fatal(err)
+	}
+	after, err := os.ReadFile(filepath.Join(work, viewFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Back to the disk before Prepare, then the torn sector.
+	torn := filepath.Join(work, "torn")
+	if err := os.WriteFile(torn, before[1024:2048], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(torn+"2", after[1024:1536], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	abs, _ := filepath.Abs(diskPath)
+	sb := model.BootStart*512 + 1024
+	if _, err := tool.RunIn(ctx, work, nil, 0, tools.QEMUIO, "-f", "qcow2",
+		"-c", fmt.Sprintf("write -q -s torn %d 1024", sb), "-c", fmt.Sprintf("write -q -s torn2 %d 512", sb), abs); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if _, _, err := Recover(ctx, diskPath, rundir, tools); err != nil {
+			t.Fatalf("Recover: %v", err)
+		}
+	}
+	if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
+		t.Fatalf("the next Prepare = %+v, %v", next, err)
+	}
+}
+
+func TestPrepareKilledDuringItsWrite(t *testing.T) {
+	// Prepare's own write, through a qemu-io that checks the attempt is
+	// recorded first, writes only its first run of blocks, and dies.
+	if err := tool.Require("qemu-io"); err != nil {
+		t.Skip(err)
+	}
+	ctx := context.Background()
+	dir := t.TempDir()
+	diskPath, cert, tools := slotDisk(t, dir, booted)
+	rundir := filepath.Join(dir, "run")
+	if err := os.Mkdir(rundir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	real, err := exec.LookPath("qemu-io")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "qemu-io")
+	script := fmt.Sprintf(`#!/bin/sh
+test -s %q || { echo "no attempt record" >&2; exit 3; }
+# -f qcow2 -c FIRST ... DISK: only the first command, then die.
+for disk; do :; done
+%q "$1" "$2" "$3" "$4" "$disk"
+kill -9 $$
+`, filepath.Join(rundir, attemptFile), real)
+	if err := os.WriteFile(wrapper, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	killed := tools
+	killed.QEMUIO = wrapper
+	if _, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", killed); err == nil || strings.Contains(err.Error(), "status 3") {
+		t.Fatalf("Prepare = %v", err)
+	}
+	for _, want := range []Recovery{Undone, Untouched} {
+		if got, _, err := Recover(ctx, diskPath, rundir, tools); err != nil || got != want {
+			t.Fatalf("Recover = %v, %v; want %v", got, err, want)
+		}
+		if env := diskEnvironment(t, diskPath, tools); !maps.Equal(env, booted) {
+			t.Fatalf("the environment is %v, want %v", env, booted)
+		}
+	}
+	if next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools); err != nil || next.Slot != "platypus_0" {
+		t.Fatalf("the next Prepare = %+v, %v", next, err)
 	}
 }

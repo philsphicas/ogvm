@@ -211,7 +211,8 @@ func bootDisk(t *testing.T, dir string, env map[string]string) (string, Tools) {
 // diskEnvironment reads the GRUB environment of a disk from bootDisk.
 func diskEnvironment(t *testing.T, diskPath string, tools Tools) map[string]string {
 	t.Helper()
-	work := t.TempDir()
+	work, done := scratch(t)
+	defer done()
 	ctx := context.Background()
 	if _, err := bootView(ctx, diskPath, work, tools); err != nil {
 		t.Fatal(err)
