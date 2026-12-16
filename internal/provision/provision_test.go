@@ -470,7 +470,7 @@ func (g *fakeGuest) handle(line string) {
 			} else {
 				g.hostname = strings.TrimSuffix(strings.TrimPrefix(m[1], `ogcli update system/hostname hostname=\"`), `\"`)
 			}
-		case m[1] == regenerateIdentity:
+		case m[1] == regenerateIdentityCommand:
 			if g.identityFails {
 				output, rc = "Generating SSH CA key: failed\r\n", "1"
 			} else {

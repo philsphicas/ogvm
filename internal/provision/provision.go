@@ -573,16 +573,16 @@ func (s *session) configure(plan Plan) error {
 // them anew.
 func (s *session) regenerateIdentity() error {
 	s.logf("first boot: making the clone's own SSH keys, HTTPS certificate and machine ID")
-	if _, err := s.commandWithin(s.t.Import, regenerateIdentity); err != nil {
+	if _, err := s.commandWithin(s.t.Import, regenerateIdentityCommand); err != nil {
 		return fmt.Errorf("making the clone's own SSH keys, HTTPS certificate and machine ID: %w", err)
 	}
 	s.progress.IdentityRegenerated = true
 	return s.save()
 }
 
-// regenerateIdentity is the command regenerateIdentity runs: the
+// regenerateIdentityCommand is the command regenerateIdentity runs: the
 // firmware's own first-boot scripts, after removing what they would keep.
-const regenerateIdentity = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /etc/ssh/ssh_host_*" +
+const regenerateIdentityCommand = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /etc/ssh/ssh_host_*" +
 	" && /etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files" +
 	" && /usr/libexec/openssh/sshd_check_keys" +
 	" && rm -f /etc/config/cert/default.*" +
