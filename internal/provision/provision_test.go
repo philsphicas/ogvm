@@ -91,6 +91,11 @@ type fakeGuest struct {
 	// outputFails: ogcli restore cannot run, for want of a file for its
 	// output.
 	outputFails bool
+	// identities counts the clone identities made, the last with the
+	// hostname identityHostname; identityFails: making one fails.
+	identities       int
+	identityHostname string
+	identityFails    bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -465,6 +470,13 @@ func (g *fakeGuest) handle(line string) {
 			} else {
 				g.hostname = strings.TrimSuffix(strings.TrimPrefix(m[1], `ogcli update system/hostname hostname=\"`), `\"`)
 			}
+		case m[1] == regenerateIdentityCommand:
+			if g.identityFails {
+				output, rc = "Generating SSH CA key: failed\r\n", "1"
+			} else {
+				g.identities++
+				g.identityHostname = g.hostname
+			}
 		case m[1] == "ogcli get system/hostname":
 			switch {
 			case g.readbackFails:
@@ -581,6 +593,35 @@ func TestFailedStepLogsOut(t *testing.T) {
 	}
 	if g.state != "login" || got.Complete || got.RootPassword != "Opengear1" {
 		t.Fatalf("guest state %s, progress %+v", g.state, got)
+	}
+}
+
+func TestRegeneratesACloneIdentity(t *testing.T) {
+	clone := Plan{RootPassword: "Opengear1", Hostname: "og1", RegenerateIdentity: true}
+	g := newGuest(FactoryPassword, true)
+	got, records, err := runGuest(t, g, clone, Progress{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// First, right after the password change: the firmware's own first
+	// boot makes them with the factory hostname too.
+	if !got.Complete || !got.IdentityRegenerated || g.identities != 1 || g.identityHostname != "om2248-10g" {
+		t.Fatalf("progress %+v after %d identities, the last with hostname %q", got, g.identities, g.identityHostname)
+	}
+	if !reflect.DeepEqual(records[2], Progress{RootPassword: "Opengear1", IdentityRegenerated: true}) {
+		t.Fatalf("records %+v", records)
+	}
+	// Done once.
+	g = newGuest("Opengear1", false)
+	if got, _, err := runGuest(t, g, clone, Progress{RootPassword: "Opengear1", IdentityRegenerated: true}); err != nil || !got.Complete || g.identities != 0 {
+		t.Fatalf("progress %+v, %v, after %d identities", got, err, g.identities)
+	}
+	// A failure is not recorded as done, and logs out.
+	g = newGuest(FactoryPassword, true)
+	g.identityFails = true
+	got, _, err = runGuest(t, g, clone, Progress{})
+	if err == nil || !strings.Contains(err.Error(), "SSH CA key: failed") || got.IdentityRegenerated || g.state != "login" {
+		t.Fatalf("progress %+v, %v, guest state %s", got, err, g.state)
 	}
 }
 

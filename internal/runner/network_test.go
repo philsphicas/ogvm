@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -211,20 +212,29 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 }
 
 func TestHelloOnlyForAValidStart(t *testing.T) {
-	// A golden image, being made: it never runs again.
-	golden := t.TempDir()
-	vm := testVM()
-	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
-	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
-	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
-	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
-	vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, &vmdir.Golden{State: vmdir.GoldenMaking}
-	if err := vm.Save(golden); err != nil {
+	// Golden images, being made and made: hello reads only their records.
+	golden := func(g *vmdir.Golden) string {
+		dir := t.TempDir()
+		vm := testVM()
+		vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
+		vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 2048}
+		vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+		vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
+		vm.Provisioning, vm.Golden = vmdir.Provisioning{OptedOut: true, Complete: true}, g
+		if err := vm.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	making := golden(&vmdir.Golden{State: vmdir.GoldenMaking})
+	made := golden(&vmdir.Golden{State: vmdir.GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: strings.Repeat("1", 64), TPMSHA256: strings.Repeat("2", 64)})
+	// A VM whose TPM state is missing.
+	noTPM := golden(nil)
+	vm, err := vmdir.Load(noTPM)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// A VM whose TPM state is missing.
-	noTPM := t.TempDir()
-	vm.Golden, vm.TPMInitialized = nil, true
+	vm.TPMInitialized = true
 	if err := vm.Save(noTPM); err != nil {
 		t.Fatal(err)
 	}
@@ -233,7 +243,7 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		env   map[string]string
 		hello bool
 	}{
-		{golden, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
+		{making, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
 		{noTPM, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
@@ -241,6 +251,12 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
+		{"", map[string]string{config.EnvGolden: made}, true},
+		{"", map[string]string{config.EnvGolden: made, "OGVM_MODEL": "OM2216"}, false},
+		{"", map[string]string{config.EnvGolden: made, "OGVM_MEMORY": "4096"}, false},
+		{"", map[string]string{config.EnvGolden: "/missing", "OGVM_MODEL": "OM2248-10G"}, false},
+		{"", map[string]string{config.EnvGolden: made, config.EnvStartupConfig: "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\n"}, true},
+		{"", map[string]string{config.EnvGolden: made, config.EnvStartupConfig: "VERSION=\"22.11.0\"\nSKU=\"OM2248-10G\"\n"}, false},
 	} {
 		supervisor, theirs, err := netwire.Pair()
 		if err != nil {
@@ -371,6 +387,14 @@ func TestProgressRecords(t *testing.T) {
 	progress.Addresses[1].Applied, progress.AddressesDone = true, true
 	if got := recorded(p, progress); !got.AddressesDone || !got.Addresses[1].Applied || got.Addresses[1].Gateway != "" ||
 		got.Addresses[0] != p.Addresses[0] || got.RootPassword != "Opengear1" {
+		t.Fatalf("%+v", got)
+	}
+	// A clone's identity step.
+	if progressOf(p).IdentityRegenerated {
+		t.Fatal("an identity regenerated")
+	}
+	progress.IdentityRegenerated = true
+	if got := recorded(p, progress); !got.IdentityRegenerated || !progressOf(got).IdentityRegenerated {
 		t.Fatalf("%+v", got)
 	}
 	// Once complete, only the password goes.

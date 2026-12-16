@@ -101,7 +101,8 @@ type Clone struct {
 	// the clone disk's backing file, by that path.
 	Golden string `json:"golden"`
 	// InstanceID is the golden image's instance ID. An OM2200 clone keeps
-	// its serial number, which its disk keys are sealed against.
+	// its serial number, which on the legacy BIOS its disk keys are sealed
+	// against.
 	InstanceID string `json:"golden_instance_id"`
 	// DiskSHA256, DiskSize and DiskModTime are the golden image's disk's
 	// when the clone was made; later runs check its size and time.
@@ -134,9 +135,8 @@ type Assets struct {
 	Kernels map[string]string `json:"kernels,omitempty"`
 }
 
-// Resources are the VM's CPUs and memory, fixed at creation: the guest
-// seals its disk keys to the TPM against firmware measurements that
-// include them (the SMBIOS tables), so with others it cannot boot.
+// Resources are the VM's CPUs and memory at creation, which later runs
+// keep unless their settings change them (but see LegacyBIOS).
 type Resources struct {
 	CPUs      int `json:"cpus"`
 	MemoryMiB int `json:"memory_mib"`
@@ -168,6 +168,9 @@ type Provisioning struct {
 	// StartupConfigPartial: its import was interrupted and could not be
 	// applied again, so the guest may hold only part of it.
 	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
+	// IdentityRegenerated: a clone made its own SSH keys, HTTPS
+	// certificate and machine ID, in place of its golden image's.
+	IdentityRegenerated bool `json:"identity_regenerated,omitempty"`
 	// Complete: every step is done and the console was logged out.
 	Complete bool `json:"complete,omitempty"`
 }
@@ -269,8 +272,9 @@ func (vm *VM) NeedsTPMState() bool {
 	return vm.TPMInitialized || p.PendingRootPassword != "" || p.RootPassword != "" || p.Complete && !p.OptedOut
 }
 
-// Serial is the serial number. An OM2200 clone has its golden image's: its
-// disk keys are sealed against firmware measurements that include it.
+// Serial is the serial number. An OM2200 clone has its golden image's: on
+// the legacy BIOS, seabios-vpd v0.1.0's, its disk keys are sealed against
+// firmware measurements that include it.
 func (vm *VM) Serial() string {
 	if vm.Clone != nil && vm.Platform == string(model.OM2200) {
 		return "VM-LAB-" + vm.Clone.InstanceID
@@ -374,7 +378,7 @@ func (vm *VM) validate() error {
 func (vm *VM) validateGolden() error {
 	g, c := vm.Golden, vm.Clone
 	switch {
-	case g == nil && c == nil:
+	case g == nil && c == nil && !vm.Provisioning.IdentityRegenerated:
 		return nil
 	case vm.Schema <= StartupConfigSchema:
 		return fmt.Errorf("schema %d with a golden image or clone record", vm.Schema)
@@ -388,6 +392,8 @@ func (vm *VM) validateGolden() error {
 		return errors.New("a made golden image without a valid made time, disk_sha256 or tpm_sha256")
 	case g != nil && g.State != GoldenMaking && g.State != GoldenMade:
 		return fmt.Errorf("unknown golden image state %q", g.State)
+	case c == nil && vm.Provisioning.IdentityRegenerated:
+		return errors.New("an identity regenerated, but not a clone")
 	case c != nil && (!filepath.IsAbs(c.Golden) || filepath.Clean(c.Golden) != c.Golden || !idPattern.MatchString(c.InstanceID) ||
 		!sha256Pattern.MatchString(c.DiskSHA256) || c.DiskSize <= 0 || c.DiskModTime.IsZero()):
 		return errors.New("invalid clone record")
