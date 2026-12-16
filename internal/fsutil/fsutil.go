@@ -1,4 +1,4 @@
-// Package fsutil has bounded, symlink-safe file helpers.
+// Package fsutil has bounded file helpers, which never follow a symlink.
 package fsutil
 
 import (
@@ -8,42 +8,28 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
 )
 
-// oPath is Linux's O_PATH, which syscall lacks.
-const oPath = 0x200000
-
 // Open opens path, which must be a regular file (not a symlink, FIFO or
 // device) of at most max bytes.
 func Open(path string, max int64) (*os.File, error) {
-	// Never open a device or FIFO, which opening alone can affect: pin the
-	// inode without opening it, check it, then open that same inode.
-	fd, err := syscall.Open(path, oPath|syscall.O_NOFOLLOW|syscall.O_CLOEXEC, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	defer func() { _ = syscall.Close(fd) }()
-	var pinned syscall.Stat_t
-	if err := syscall.Fstat(fd, &pinned); err != nil {
-		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
-	}
-	if pinned.Mode&syscall.S_IFMT != syscall.S_IFREG {
-		return nil, fmt.Errorf("%s is not a regular file", path)
-	}
-	file, err := os.OpenFile(fmt.Sprintf("/proc/self/fd/%d", fd), os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", path, err)
+	// Opened without blocking, as for a FIFO with no writer.
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if errors.Is(err, syscall.ELOOP) {
+		return nil, fmt.Errorf("%s is a symlink, not a regular file", path)
+	} else if err != nil {
+		return nil, err
 	}
 	info, err := file.Stat()
 	if err != nil {
 		file.Close()
 		return nil, err
 	}
-	if st, ok := info.Sys().(*syscall.Stat_t); !ok || st.Dev != pinned.Dev || st.Ino != pinned.Ino ||
-		!info.Mode().IsRegular() || info.Size() > max {
+	if !info.Mode().IsRegular() || info.Size() > max {
 		file.Close()
 		return nil, fmt.Errorf("%s: expected a regular file of at most %d bytes", path, max)
 	}
@@ -160,6 +146,15 @@ func WriteJSON(path string, value any, mode os.FileMode) error {
 		return err
 	}
 	return WriteAtomic(path, append(data, '\n'), mode)
+}
+
+// SyncFile makes the regular file at path durable.
+func SyncFile(path string) error {
+	f, err := OpenRegular(path, math.MaxInt64)
+	if err != nil {
+		return err
+	}
+	return errors.Join(f.Sync(), f.Close())
 }
 
 // SyncDir makes the directory's entries durable.

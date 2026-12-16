@@ -1511,3 +1511,39 @@ func TestBoundedOutputKeepsItsEnds(t *testing.T) {
 		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
 	}
 }
+
+// scriptedConsole gives scripted output, then none.
+type scriptedConsole struct {
+	out   []string
+	wrote []string
+}
+
+func (c *scriptedConsole) Read(timeout time.Duration) ([]byte, error) {
+	if len(c.out) == 0 {
+		time.Sleep(min(timeout, 10*time.Millisecond))
+		return nil, os.ErrDeadlineExceeded
+	}
+	data := c.out[0]
+	c.out = c.out[1:]
+	return []byte(data), nil
+}
+
+func (c *scriptedConsole) Write(data []byte) (int, error) {
+	c.wrote = append(c.wrote, string(data))
+	return len(data), nil
+}
+
+func TestAwaitLoginPrompt(t *testing.T) {
+	c := &scriptedConsole{out: []string{"[    1.000000] Linux\r\n", "\r\nom2248-10g ", "login: "}}
+	if err := AwaitLoginPrompt(c, time.Second); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing is typed: the guest stays in its factory state.
+	if len(c.wrote) != 0 {
+		t.Fatalf("wrote %q", c.wrote)
+	}
+	c = &scriptedConsole{out: []string{"Starting...\r\n"}}
+	if err := AwaitLoginPrompt(c, 50*time.Millisecond); err == nil {
+		t.Fatal("no prompt was accepted")
+	}
+}

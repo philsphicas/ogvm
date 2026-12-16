@@ -155,6 +155,9 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 			r.logf("note: %s", ignoredWithOptOut)
 		}
 	}
+	if s.GoldenMake {
+		vm.Golden = &vmdir.Golden{State: vmdir.GoldenMaking}
+	}
 	if ctx.Err() != nil {
 		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())
 	}
@@ -271,6 +274,12 @@ var bakedFirmware = BakedFirmware
 // bundle.
 func (r *runner) firmware() (string, error) {
 	set := r.settings.Firmware
+	if set != "" {
+		var err error
+		if set, err = r.settings.FirmwareFile(); err != nil {
+			return "", err
+		}
+	}
 	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
 		if set == "" {
 			return "", fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)

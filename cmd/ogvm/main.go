@@ -27,8 +27,11 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
-// version is set at build time.
-var version = "dev"
+// version and commit, the commit built, are set at build time.
+var (
+	version = "dev"
+	commit  = ""
+)
 
 const usage = `ogvm runs an Opengear console server as a VM from its unmodified, signed
 firmware. A VM is a directory.
@@ -102,6 +105,9 @@ func run(args []string) int {
 		return 0
 	case "version", "--version":
 		fmt.Println("ogvm", version)
+		if commit != "" {
+			fmt.Println("commit", commit)
+		}
 		return 0
 	case "run", "console", "show":
 	default:
@@ -320,10 +326,8 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
-	resources := func(cpus, mem int, fixed bool) {
-		if cpus == 0 || modelErr != nil {
-			return
-		}
+	if modelErr == nil {
+		cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
 		spec := m.Spec()
 		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
 		var overrides []string
@@ -336,13 +340,7 @@ func show(out io.Writer, dir string) error {
 		if len(overrides) > 0 {
 			text += " (" + strings.Join(overrides, "; ") + ")"
 		}
-		if fixed {
-			text += ", fixed at creation"
-		}
-		row("Resources", "%s", text)
-	}
-	if vm.Resources != nil {
-		resources(vm.Resources.CPUs, vm.Resources.MemoryMiB, true)
+		row("Resources", "%s, fixed at creation", text)
 	}
 	if status == nil {
 		row("State", "never run")
@@ -363,11 +361,6 @@ func show(out io.Writer, dir string) error {
 	row("State", "%s%s at %s", label, state, status.Updated.Local().Format(time.RFC3339))
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
-	}
-	// A VM not run since an ogvm that did not record its resources: those
-	// of its last run.
-	if vm.Resources == nil {
-		resources(status.CPUs, status.MemoryMiB, false)
 	}
 	if status.Slot != "" {
 		note := ""

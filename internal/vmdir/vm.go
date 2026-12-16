@@ -21,24 +21,21 @@ import (
 )
 
 // Schema is the version of vm.json this ogvm writes. It also reads
-// LegacySchema, which has no resources: an ogvm that predates them must
-// not run a VM whose hardware it would not keep; ResourcesSchema, which
-// has no static addresses: an ogvm that predates them must not take over a
-// first boot that is giving them; AddressesSchema, which has no startup
-// config: likewise; and StartupConfigSchema, which has no golden images:
-// an ogvm that predates them must not run a golden image, which would
-// change it under its clones, or a clone.
+// AddressesSchema, which v0.1.0 writes and which has no startup config: an
+// ogvm that predates them must not take over a first boot that is
+// applying one; and StartupConfigSchema, which has no golden images: an
+// ogvm that predates them must not run a golden image, which would change
+// it under its clones, or a clone. Older schemas, from builds before
+// v0.1.0, are refused: such a VM is to be recreated.
 const (
 	Schema              = 5
 	StartupConfigSchema = 4
 	AddressesSchema     = 3
-	ResourcesSchema     = 2
-	LegacySchema        = 1
 )
 
 // readable reports whether this ogvm reads vm.json's schema.
 func readable(schema int) bool {
-	return schema >= LegacySchema && schema <= Schema
+	return schema >= AddressesSchema && schema <= Schema
 }
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
@@ -48,16 +45,14 @@ type VM struct {
 	Schema int `json:"schema"`
 	// ID is the instance ID, random at creation. It determines the SMBIOS
 	// serial number and the MAC addresses.
-	ID        string    `json:"instance_id"`
-	Created   time.Time `json:"created"`
-	CreatedBy string    `json:"created_by"`
-	Model     string    `json:"model"`
-	Platform  string    `json:"platform"`
-	Firmware  Firmware  `json:"firmware"`
-	Assets    Assets    `json:"assets"`
-	// Resources is nil only in a LegacySchema vm.json, from an ogvm that
-	// did not record them; the next run records them.
-	Resources *Resources `json:"resources,omitempty"`
+	ID        string     `json:"instance_id"`
+	Created   time.Time  `json:"created"`
+	CreatedBy string     `json:"created_by"`
+	Model     string     `json:"model"`
+	Platform  string     `json:"platform"`
+	Firmware  Firmware   `json:"firmware"`
+	Assets    Assets     `json:"assets"`
+	Resources *Resources `json:"resources"`
 	// NeverBooted: no slot has finished a boot since the VM was created.
 	// Until one has, a failed boot is not evidence against its firmware,
 	// whose signature was checked: the slot keeps its trial. A vm.json
@@ -301,8 +296,11 @@ func Load(dir string) (*VM, error) {
 	if err := json.Unmarshal(data, &vm); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if !readable(vm.Schema) {
-		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d to %d)", path, vm.Schema, LegacySchema, Schema)
+	switch {
+	case vm.Schema > 0 && vm.Schema < AddressesSchema:
+		return nil, fmt.Errorf("%s has schema %d, from a build of ogvm before v0.1.0, which this ogvm does not read: recreate this VM", path, vm.Schema)
+	case !readable(vm.Schema):
+		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d to %d)", path, vm.Schema, AddressesSchema, Schema)
 	}
 	if err := vm.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -313,9 +311,9 @@ func Load(dir string) (*VM, error) {
 func (vm *VM) validate() error {
 	switch {
 	case !readable(vm.Schema):
-		return fmt.Errorf("schema %d is not %d to %d", vm.Schema, LegacySchema, Schema)
-	case (vm.Schema != LegacySchema) != (vm.Resources != nil):
-		return fmt.Errorf("schema %d with resources %v", vm.Schema, vm.Resources != nil)
+		return fmt.Errorf("schema %d is not %d to %d", vm.Schema, AddressesSchema, Schema)
+	case vm.Resources == nil:
+		return errors.New("no resources")
 	case !idPattern.MatchString(vm.ID):
 		return errors.New("invalid instance ID")
 	case vm.Model == "" || vm.Platform == "":
@@ -323,7 +321,7 @@ func (vm *VM) validate() error {
 	case vm.Firmware.Version == "" || !sha256Pattern.MatchString(vm.Firmware.BundleSHA256) ||
 		!sha256Pattern.MatchString(vm.Firmware.SignerSHA256) || vm.Firmware.SignerCertificate == "":
 		return errors.New("invalid firmware identity")
-	case vm.Resources != nil && (vm.Resources.CPUs <= 0 || vm.Resources.MemoryMiB <= 0):
+	case vm.Resources.CPUs <= 0 || vm.Resources.MemoryMiB <= 0:
 		return errors.New("invalid resources")
 	case !buildPattern.MatchString(vm.Assets.QEMU) || !sha256Pattern.MatchString(vm.Assets.QEMUManifestSHA256) ||
 		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
@@ -399,9 +397,8 @@ func (vm *VM) validateGolden() error {
 
 // Save atomically replaces dir's vm.json.
 func (vm *VM) Save(dir string) error {
-	// What this ogvm writes is its own schema, once it has resources to
-	// record.
-	if vm.Resources != nil && readable(vm.Schema) {
+	// What this ogvm writes is its own schema.
+	if readable(vm.Schema) {
 		vm.Schema = Schema
 	}
 	if err := vm.validate(); err != nil {

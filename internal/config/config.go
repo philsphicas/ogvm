@@ -30,9 +30,11 @@ const (
 	EnvCPUs          = "OGVM_CPUS"
 	EnvMemory        = "OGVM_MEMORY"
 	EnvStartupConfig = "OGVM_STARTUP_CONFIG"
+	EnvGoldenMake    = "OGVM_GOLDEN_MAKE"
 )
 
-var known = []string{EnvDir, EnvConsoles, EnvAssets, EnvModel, EnvFirmware, EnvRootPassword, EnvHostname, EnvCPUs, EnvMemory, EnvStartupConfig}
+var known = []string{EnvDir, EnvConsoles, EnvAssets, EnvModel, EnvFirmware, EnvRootPassword, EnvHostname, EnvCPUs, EnvMemory, EnvStartupConfig,
+	EnvGoldenMake}
 
 // renamed are variables of ogvm's prototypes, with what to use instead.
 var renamed = map[string]string{
@@ -74,6 +76,9 @@ type Settings struct {
 	// StartupConfig is OGVM_STARTUP_CONFIG: a startup config, if it has a
 	// line break, else the path of one; empty for none.
 	StartupConfig string
+	// GoldenMake is OGVM_GOLDEN_MAKE=1: make a golden image, a VM in its
+	// factory state, provisioned with nothing. It implies OptOut.
+	GoldenMake bool
 	// Ports are the per-port settings, OGVM_NETn_*, by port number n.
 	Ports map[int]Port
 	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
@@ -113,6 +118,22 @@ func Parse(env map[string]string, inContainer bool) (Settings, []string, error) 
 	}
 	s.Hostname = env[EnvHostname]
 	s.StartupConfig = env[EnvStartupConfig]
+	if value, ok := env[EnvGoldenMake]; ok {
+		if value != "1" {
+			return s, warnings, fmt.Errorf("%s=%q: set it to 1 to make a golden image, or unset it", EnvGoldenMake, value)
+		}
+		// A golden image holds nothing lab-specific: its clones provision
+		// themselves.
+		for _, name := range []string{EnvHostname, EnvStartupConfig} {
+			if _, set := env[name]; set {
+				return s, warnings, fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset %s (its clones use it)", EnvGoldenMake, name)
+			}
+		}
+		if password, set := env[EnvRootPassword]; set && password != "" {
+			return s, warnings, fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset %s (its clones use it)", EnvGoldenMake, EnvRootPassword)
+		}
+		s.GoldenMake, s.OptOut, s.RootPassword = true, true, ""
+	}
 	var err error
 	if s.CPUs, err = positive(env, EnvCPUs); err != nil {
 		return s, warnings, err
@@ -121,6 +142,9 @@ func Parse(env map[string]string, inContainer bool) (Settings, []string, error) 
 		return s, warnings, err
 	}
 	netWarnings, err := s.parseNetwork(env, inContainer)
+	if err == nil && s.GoldenMake && s.addressingSet {
+		err = fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset OGVM_NETn_ADDR and _GATEWAY (its clones use them)", EnvGoldenMake)
+	}
 	return s, append(warnings, netWarnings...), err
 }
 
@@ -161,6 +185,20 @@ func validPassword(password string) error {
 		return fmt.Errorf("%s contains a control character, which cannot be typed at a password prompt", EnvRootPassword)
 	}
 	return nil
+}
+
+// FirmwareFile is the bundle that OGVM_FIRMWARE names, with symlinks
+// resolved. One that is not there is left for opening it to report.
+func (s Settings) FirmwareFile() (string, error) {
+	path, err := filepath.EvalSymlinks(s.Firmware)
+	if err == nil {
+		return path, nil
+	}
+	if _, lerr := os.Lstat(s.Firmware); lerr != nil {
+		return s.Firmware, nil
+	}
+	// A dangling or looping symlink.
+	return "", fmt.Errorf("%s: %w", EnvFirmware, err)
 }
 
 // LoadStartupConfig returns the startup config that OGVM_STARTUP_CONFIG

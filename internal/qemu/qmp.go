@@ -37,6 +37,8 @@ type QMP struct {
 	Events chan Message
 	done   chan struct{}
 	err    error
+	// ended is when the connection ended, set before done closes.
+	ended time.Time
 }
 
 // OpenQMP connects to the QMP socket at path and checks that QEMU's -name
@@ -96,6 +98,8 @@ func OpenQMP(ctx context.Context, path, name string) (q *QMP, err error) {
 
 func (q *QMP) readLoop() {
 	defer close(q.done)
+	// Before done closes, after the connection does.
+	defer func() { q.ended = time.Now() }()
 	defer q.conn.Close()
 	for q.reader.Scan() {
 		var m Message
@@ -131,6 +135,9 @@ func (q *QMP) Done() <-chan struct{} { return q.done }
 // Err is why the connection ended, after Done.
 func (q *QMP) Err() error { return q.err }
 
+// Ended is when the connection ended, after Done.
+func (q *QMP) Ended() time.Time { return q.ended }
+
 // Call runs a QMP command and returns its result.
 func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {
 	q.mu.Lock()
@@ -154,8 +161,13 @@ func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {
 	q.writeMu.Unlock()
 	if err != nil {
 		// Part of the request may be on the socket: the stream is no
-		// longer usable.
-		q.conn.Close()
+		// longer usable. What QEMU sent before, such as the SHUTDOWN
+		// event of a QEMU that has just exited, is still read: only the
+		// writing side closes, and QEMU, if it is still there, closes
+		// its own.
+		if c, ok := q.conn.(interface{ CloseWrite() error }); !ok || c.CloseWrite() != nil {
+			q.conn.Close()
+		}
 		return nil, fmt.Errorf("QMP %s: %w", command, err)
 	}
 	result := func(m Message) (json.RawMessage, error) {
