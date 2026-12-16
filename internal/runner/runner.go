@@ -1428,13 +1428,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				case <-tpm.Done():
 					if err := tpm.Err(); err != nil {
 						stopped = true
-						return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", err, processLog.Name())
+						return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop cleanly with the guest (%v); see %s", err, processes.path)
 					}
 				case <-ctx.Done():
 					return stop()
 				case <-time.After(10 * time.Second):
 					stopped = true
-					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop with the guest; see %s", processLog.Name())
+					return 0, "", fmt.Errorf("making the golden image: the software TPM did not stop with the guest; see %s", processes.path)
 				}
 				return actionPoweroff, sel.Slot, nil
 			case reason == "guest-shutdown" && vm.Err() == nil:
