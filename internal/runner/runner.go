@@ -1237,12 +1237,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return 0, "", err
 	}
 	defer processLog.Close()
-	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
-		return 0, "", err
-	}
 	m.output, m.wrote = &bootOutput{}, diskUnknown
-	consoleLog := &watchedLog{watch: m.output, log: serialLog,
-		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 
 	launch := func(graceful bool, name string, args ...string) (*qemu.Child, error) {
 		cmd := exec.Command(name, args...)
@@ -1299,6 +1294,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", err
 		}
 	}
+	// A serial log is evidence that the TPM made its state (launched), so
+	// it starts only now, before the guest runs.
+	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log")); err != nil {
+		return 0, "", err
+	}
+	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 	// QMP calls give way to a stop.
 	call := func(command string, arguments any) (json.RawMessage, error) {
 		type reply struct {
