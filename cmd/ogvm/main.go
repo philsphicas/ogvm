@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -248,8 +249,12 @@ func show(out io.Writer, dir string) error {
 		row("Clone", "of the golden image %s (instance %s, disk SHA256 %s)", c.Golden, c.InstanceID, c.DiskSHA256)
 	}
 	pins := []string{"QEMU " + vm.Assets.QEMU}
-	if vm.Assets.BIOSSHA256 != "" {
-		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))
+	if sum := vm.Assets.BIOSSHA256; sum != "" {
+		bios := "BIOS " + short(sum)
+		if b, ok := assets.Pinned().BIOSBySHA256(sum); ok {
+			bios += " (" + b.Name + ")"
+		}
+		pins = append(pins, bios)
 	}
 	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
 		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))

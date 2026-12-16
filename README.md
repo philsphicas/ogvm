@@ -573,12 +573,26 @@ digest, and the `GO_IMAGE` and `BASE_IMAGE` build arguments of
 [`container/Dockerfile`](container/Dockerfile) replace them.
 
 The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu)),
-the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) and the
+the OM2200 BIOSes (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) and the
 CM8100 ogvm kernels (from [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)), one
 for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only asset store
 that ogvm checks against the SHA256s pinned in
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
 using the assets it was created with.
+
+### The OM2200 BIOS
+
+The firmware seals its disk keys to the TPM against PCRs that include SeaBIOS's measurement
+of the SMBIOS tables (PCR1). New OM2200 VMs use seabios-vpd v0.2.0's normalized SMBIOS
+build, `bios-vpd-normalized-smbios.bin`, which measures the tables without the system
+UUID and serial number and without the CPU and memory structures; the SKU and the BIOS's
+own version are still measured. Any other BIOS, even another build of the same release,
+changes PCR1, so a VM keeps the BIOS it was created with; `ogvm show` names it.
+
+**Legacy BIOS.** OM2200 VMs created before ogvm adopted the normalized build (by ogvm
+v0.1.0, or a later build until then) use v0.1.0's `bios-vpd.bin`, which measures the
+tables whole, and keep it: the image holds it for them. It is a compatibility asset, to
+be removed once no such VMs are left.
 
 ## In containerlab
 
