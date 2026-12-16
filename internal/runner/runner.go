@@ -759,7 +759,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		m.broker.HeldNotice = "\r\n[ogvm] Making a golden image: ogvm holds the console until it powers the guest off at its first login prompt; your input is discarded.\r\n"
 		m.broker.ReleasedNotice = "\r\n[ogvm] The golden image's first boot is over; the guest has stopped.\r\n"
 	}
-	m.broker.LogError = func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }
 	if err := m.broker.Listen(consoleSocket, 0o660); err != nil {
 		return fmt.Errorf("console: %w", err)
 	}
