@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
@@ -54,8 +55,10 @@ Environment:
                       Set it empty to keep the factory state and provision
                       nothing.
   OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
-  OGVM_CPUS           vCPUs, instead of the model's.
-  OGVM_MEMORY         Memory in MiB, instead of the model's.
+  OGVM_CPUS           vCPUs for this run, instead of those the VM was
+                      created with (at creation, the model's); ogvm show
+                      says if they are fixed.
+  OGVM_MEMORY         Memory in MiB, likewise.
   OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
                       tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_NETn_ADDR      A static IPv4 address first boot gives port netn,
@@ -248,8 +251,8 @@ func show(out io.Writer, dir string) error {
 		row("Clone", "of the golden image %s (instance %s, disk SHA256 %s)", c.Golden, c.InstanceID, c.DiskSHA256)
 	}
 	pins := []string{"QEMU " + vm.Assets.QEMU}
-	if vm.Assets.BIOSSHA256 != "" {
-		pins = append(pins, "BIOS "+short(vm.Assets.BIOSSHA256))
+	if sum := vm.Assets.BIOSSHA256; sum != "" {
+		pins = append(pins, biosPin(sum))
 	}
 	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
 		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
@@ -285,6 +288,8 @@ func show(out io.Writer, dir string) error {
 	}
 	p := vm.Provisioning
 	switch {
+	case p.OptedOut && vm.Clone != nil:
+		row("Provisioning", "opted out (factory root password; the golden image's SSH keys, HTTPS certificate and machine ID)")
 	case p.OptedOut:
 		row("Provisioning", "opted out (factory root password)")
 	case p.Complete:
@@ -299,11 +304,18 @@ func show(out io.Writer, dir string) error {
 		case p.StartupConfigPartial:
 			startup = ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
 		}
-		row("Provisioning", "complete: root password set%s, hostname %s%s", given, p.Hostname, startup)
+		identity := ""
+		if p.IdentityRegenerated {
+			identity = ", SSH keys, HTTPS certificate and machine ID made anew"
+		}
+		row("Provisioning", "complete: root password set%s%s, hostname %s%s", identity, given, p.Hostname, startup)
 	default:
 		var done []string
 		if p.RootPassword != "" {
 			done = append(done, "root password set")
+		}
+		if p.IdentityRegenerated {
+			done = append(done, "SSH keys, HTTPS certificate and machine ID made anew")
 		}
 		for _, a := range p.Addresses {
 			if a.Applied {
@@ -327,20 +339,7 @@ func show(out io.Writer, dir string) error {
 		row("Provisioning", "pending: %s", strings.Join(done, ", "))
 	}
 	if modelErr == nil {
-		cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
-		spec := m.Spec()
-		text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
-		var overrides []string
-		if cpus != spec.DefaultCPUs {
-			overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
-		}
-		if mem != spec.DefaultMemory {
-			overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
-		}
-		if len(overrides) > 0 {
-			text += " (" + strings.Join(overrides, "; ") + ")"
-		}
-		row("Resources", "%s, fixed at creation", text)
+		row("Resources", "%s", resources(vm, m.Spec(), status, status != nil && status.Alive()))
 	}
 	if status == nil {
 		row("State", "never run")
@@ -411,6 +410,14 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 	names := make([]string, len(status.ConnectedPorts))
 	for i, n := range status.ConnectedPorts {
 		names[i] = serial.Name(n)
+		switch {
+		case !slices.Contains(status.UnreachablePorts, n):
+		case alive:
+			names[i] += " (client attached, but not connected to the guest: retrying)"
+		default:
+			// As last observed, as is the list.
+			names[i] += " (client attached, but not connected to the guest)"
+		}
 	}
 	label := "connected"
 	if !alive {
@@ -418,6 +425,46 @@ func serialPorts(count int, status *vmdir.Status, alive bool) string {
 		label = "connected when last observed"
 	}
 	return ports + "; " + label + ": " + strings.Join(names, ", ")
+}
+
+// biosPin describes the BIOS with SHA256 sum, by name if this ogvm pins it.
+func biosPin(sum string) string {
+	if b, ok := assets.Pinned().BIOSBySHA256(sum); ok {
+		return "BIOS " + short(sum) + " (" + b.Name + ")"
+	}
+	return "BIOS " + short(sum)
+}
+
+// resources describes the VM's CPUs and memory: those it was created with,
+// and, if they can change, those of the run status describes, if it got
+// that far. alive: that run is this one, its runner checked alive; without
+// that, it is only the run last observed, as when its runner is in another
+// PID namespace.
+func resources(vm *vmdir.VM, spec model.Spec, status *vmdir.Status, alive bool) string {
+	cpus, mem := vm.Resources.CPUs, vm.Resources.MemoryMiB
+	text := fmt.Sprintf("%d CPUs, %d MiB", cpus, mem)
+	var overrides []string
+	if cpus != spec.DefaultCPUs {
+		overrides = append(overrides, fmt.Sprintf("the model has %d", spec.DefaultCPUs))
+	}
+	if mem != spec.DefaultMemory {
+		overrides = append(overrides, fmt.Sprintf("the model has %d MiB", spec.DefaultMemory))
+	}
+	if len(overrides) > 0 {
+		text += " (" + strings.Join(overrides, "; ") + ")"
+	}
+	if vm.LegacyBIOS() { // Legacy BIOS
+		return text + ", fixed at creation (legacy BIOS)"
+	}
+	text += " at creation, set per run"
+	if status != nil && status.CPUs > 0 && status.MemoryMiB > 0 {
+		run := "the run last observed had"
+		if alive {
+			run = "this run has"
+		}
+		text += fmt.Sprintf("; %s %d CPUs, %d MiB", run, status.CPUs, status.MemoryMiB)
+	}
+	return text
 }
 
 func short(sum string) string {

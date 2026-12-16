@@ -15,10 +15,11 @@ import (
 	"io/fs"
 	"maps"
 	"math/big"
+	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -28,6 +29,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -51,25 +53,35 @@ func TestResources(t *testing.T) {
 	if cpus, mem, err := r.resources(spec, nil); err != nil || cpus != 2 || mem != 4096 {
 		t.Fatal(cpus, mem, err)
 	}
+	vm := testVM()
+	vm.Platform, vm.Assets.BIOSSHA256 = "om2200", assets.Pinned().CurrentBIOS().SHA256
+	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
 	for _, env := range []map[string]string{{config.EnvCPUs: "17"}, {config.EnvMemory: "1024"}} {
 		r, _ = testRunner(t, env)
-		if _, _, err := r.resources(spec, nil); err == nil {
-			t.Errorf("%v accepted", env)
+		for _, base := range []*vmdir.VM{nil, vm} {
+			if _, _, err := r.resources(spec, base); err == nil {
+				t.Errorf("%v accepted", env)
+			}
 		}
 	}
-	// A VM's recorded resources win; the settings may only repeat them.
-	recorded := &vmdir.Resources{CPUs: 4, MemoryMiB: 3072}
-	for _, env := range []map[string]string{{}, {config.EnvCPUs: "4", config.EnvMemory: "3072"}} {
-		r, _ = testRunner(t, env)
-		if cpus, mem, err := r.resources(spec, recorded); err != nil || cpus != 4 || mem != 3072 {
-			t.Errorf("%v: got %d, %d, %v", env, cpus, mem, err)
+	// The settings change a VM's for the run, each unset one keeping the
+	// recorded value, which stays as it was.
+	for _, tc := range []struct {
+		env       map[string]string
+		cpus, mem int
+	}{
+		{map[string]string{}, 4, 3072},
+		{map[string]string{config.EnvCPUs: "2"}, 2, 3072},
+		{map[string]string{config.EnvMemory: "2048"}, 4, 2048},
+		{map[string]string{config.EnvCPUs: "8", config.EnvMemory: "16384"}, 8, 16384},
+	} {
+		r, _ = testRunner(t, tc.env)
+		if cpus, mem, err := r.resources(spec, vm); err != nil || cpus != tc.cpus || mem != tc.mem {
+			t.Errorf("%v: got %d, %d, %v", tc.env, cpus, mem, err)
 		}
 	}
-	for env, want := range map[string]string{config.EnvCPUs: "2", config.EnvMemory: "4096"} {
-		r, _ = testRunner(t, map[string]string{env: want})
-		if _, _, err := r.resources(spec, recorded); err == nil || !strings.Contains(err.Error(), "set when it was created") {
-			t.Errorf("%s=%s: got %v", env, want, err)
-		}
+	if *vm.Resources != (vmdir.Resources{CPUs: 4, MemoryMiB: 3072}) {
+		t.Fatalf("the recorded resources changed: %+v", vm.Resources)
 	}
 }
 
@@ -276,6 +288,16 @@ func TestProvisioningChecksOnlyPendingSteps(t *testing.T) {
 	}
 }
 
+func TestOnlyClonesRegenerateTheirIdentity(t *testing.T) {
+	for _, clone := range []*vmdir.Clone{nil, {Golden: "/golden"}} {
+		r, _ := testRunner(t, map[string]string{})
+		m := &machine{vm: &vmdir.VM{Clone: clone, Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Hostname: "og1"}}}
+		if err := r.planProvisioning(m); err != nil || m.plan.RegenerateIdentity != (clone != nil) {
+			t.Fatalf("clone %v: %v, %+v", clone, err, m.plan)
+		}
+	}
+}
+
 func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{config.EnvRootPassword: ""})
 	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}
@@ -412,43 +434,6 @@ func TestMakeReachable(t *testing.T) {
 	}
 	if err := makeReachable(dir, filepath.Join(dir, "file")); err == nil {
 		t.Fatal("took a file for a directory")
-	}
-}
-
-func TestPublisher(t *testing.T) {
-	release := make(chan struct{})
-	started := make(chan struct{}, 8)
-	var published atomic.Int32
-	p := startPublisher(func() {
-		started <- struct{}{}
-		<-release
-		published.Add(1)
-	})
-	p.Signal()
-	<-started
-	// While one publish is in progress, signals coalesce into one more.
-	for range 5 {
-		p.Signal()
-	}
-	release <- struct{}{}
-	<-started
-	stopped := make(chan struct{})
-	go func() {
-		p.Stop()
-		close(stopped)
-	}()
-	// Stop waits for the publish in progress.
-	select {
-	case <-stopped:
-		t.Fatal("Stop did not wait")
-	case <-time.After(50 * time.Millisecond):
-	}
-	close(release)
-	<-stopped
-	p.Signal()
-	time.Sleep(50 * time.Millisecond)
-	if got := published.Load(); got != 2 {
-		t.Fatalf("%d publishes", got)
 	}
 }
 
@@ -804,15 +789,35 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote, false)
-		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") {
+		err := quietRestartError("platypus_0", "/data/logs", wrote, false, "the VM's TPM state is")
+		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") ||
+			!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
 			t.Errorf("%v: %v", wrote, err)
 		}
 	}
 }
 
+// The likely causes are what the disk keys are sealed against: on OM2200,
+// the model and BIOS, but not the CPUs and memory.
+func TestUnsealCause(t *testing.T) {
+	vm := testVM()
+	vm.Platform = "om2200"
+	for bios, want := range map[string]string{
+		assets.Pinned().CurrentBIOS().SHA256: "its model or BIOS",
+	} {
+		vm.Assets.BIOSSHA256 = bios
+		if got := unsealCause(vm); !strings.Contains(got, want) || strings.Contains(got, "CPUs") {
+			t.Errorf("BIOS %s: %q", bios, got)
+		}
+	}
+	vm.Platform, vm.Model, vm.Assets.BIOSSHA256 = "cm8100", "CM8148-10G", ""
+	if got := unsealCause(vm); got != "the VM's TPM state is" {
+		t.Errorf("CM8100: %q", got)
+	}
+}
+
 func TestQuietRestartErrorAfterARetry(t *testing.T) {
-	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true)
+	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true, "the VM's TPM state is")
 	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
 		t.Fatal(err)
 	}
@@ -922,6 +927,50 @@ func snapshot(t *testing.T, dir string) map[string]string {
 		t.Fatal(err)
 	}
 	return files
+}
+
+func TestSerialPortsAreReportedUnreachableUntilTheyReachQEMU(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	r.publishing = true
+	ports := &serial.Ports{}
+	ports.Change = func() { r.publishSerial(ports) }
+	consoles := t.TempDir()
+	if err := ports.Listen(consoles, 1, 0o660); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(ports.Close)
+	// QEMU's side is not listening yet.
+	rundir := t.TempDir()
+	ports.Attach(rundir)
+	client, err := net.Dial("unix", filepath.Join(consoles, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	published := func(connected, unreachable []int) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			s, err := vmdir.ReadStatus(r.dir)
+			if err == nil && slices.Equal(s.ConnectedPorts, connected) && slices.Equal(s.UnreachablePorts, unreachable) {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("status %+v, %v; want connected %v, unreachable %v", s, err, connected, unreachable)
+			}
+		}
+	}
+	published([]int{1}, []int{1})
+	l, err := net.Listen("unix", filepath.Join(rundir, serial.Socket(1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	go func() {
+		if conn, err := l.Accept(); err == nil {
+			t.Cleanup(func() { conn.Close() })
+		}
+	}()
+	published([]int{1}, nil)
 }
 
 func TestGoldenMakeNeedsAnEmptyDirectory(t *testing.T) {

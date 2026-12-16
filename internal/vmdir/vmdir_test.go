@@ -148,6 +148,49 @@ func TestLockIsExclusive(t *testing.T) {
 	second.Close()
 }
 
+func TestLockShared(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := LockShared(dir); err == nil {
+		t.Fatal("created a lock")
+	}
+	exclusive, err := Lock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LockShared(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("shared while held: %v", err)
+	}
+	exclusive.Close()
+	// Read-only, as a golden image typically is.
+	if err := os.Chmod(filepath.Join(dir, LockFile), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	first, err := LockShared(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	second, err := LockShared(dir)
+	if err != nil {
+		t.Fatalf("second shared: %v", err)
+	}
+	defer second.Close()
+	if err := os.Chmod(filepath.Join(dir, LockFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Lock(dir); !errors.Is(err, ErrLocked) {
+		t.Fatalf("exclusive while shared: %v", err)
+	}
+	fifo := t.TempDir()
+	if err := syscall.Mkfifo(filepath.Join(fifo, LockFile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if f, err := LockShared(fifo); err == nil {
+		f.Close()
+		t.Fatal("took a FIFO")
+	}
+}
+
 // testCert is a self-signed certificate and its pin.
 func testCert(t *testing.T) (string, string) {
 	t.Helper()
@@ -287,9 +330,10 @@ func TestLoadRejects(t *testing.T) {
 		"golden image state": func(vm *VM) {
 			vm.Golden, vm.Provisioning = &Golden{State: "ready"}, Provisioning{OptedOut: true, Complete: true}
 		},
-		"clone of a relative path": func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "golden" },
-		"clone of an unclean path": func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "/golden/" },
-		"clone without a disk sum": func(vm *VM) { vm.Clone = testClone(); vm.Clone.DiskSHA256 = "" },
+		"identity regenerated, not a clone": func(vm *VM) { vm.Provisioning.IdentityRegenerated = true },
+		"clone of a relative path":          func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "golden" },
+		"clone of an unclean path":          func(vm *VM) { vm.Clone = testClone(); vm.Clone.Golden = "/golden/" },
+		"clone without a disk sum":          func(vm *VM) { vm.Clone = testClone(); vm.Clone.DiskSHA256 = "" },
 	} {
 		dir := t.TempDir()
 		vm := testVM(t)

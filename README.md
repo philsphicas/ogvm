@@ -152,10 +152,11 @@ with a suggestion when one is a likely typo.
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
 | `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
 | `OGVM_STARTUP_CONFIG` | A startup config, in the format of `ogcli export`, that first boot applies last: the path of a file, or, if the value has a line break, the config itself; see [Startup config](#startup-config). |
-| `OGVM_CPUS` | vCPUs, set when the VM is created; default the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). |
-| `OGVM_MEMORY` | Memory in MiB, set when the VM is created; default the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
+| `OGVM_CPUS` | vCPUs for this run; default those the VM was created with, and at creation the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). See below for VMs where they are fixed. |
+| `OGVM_MEMORY` | Memory in MiB for this run; default that the VM was created with, and at creation the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
+| `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model, firmware, CPUs and memory (`OGVM_MODEL`, `OGVM_FIRMWARE`, `OGVM_CPUS` and `OGVM_MEMORY` may only repeat them; in a firmware image, it must be of the image's bundle) and its own instance ID, so its own MAC addresses; an OM2200 clone keeps the golden image's serial number, which its disk encryption keys are sealed to. First-boot provisioning is as for any VM, and also gives the clone its own SSH keys, HTTPS certificate and machine ID; with provisioning opted out, it keeps the golden image's. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
@@ -164,11 +165,18 @@ First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PA
 `OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY`, `OGVM_HOSTNAME` and `OGVM_STARTUP_CONFIG` values are
 ignored, with a note; the guest owns its configuration.
 
-`OGVM_CPUS` and `OGVM_MEMORY` apply only when the VM is created; `vm.json` records the
-values. The firmware seals its disk keys to the TPM against measurements that include
-the CPU count and memory size, so the VM cannot boot with others: on later runs, leave
-them unset (or set them to the recorded values); a different value is an error. A VM
-directory made by a build of ogvm before v0.1.0 is refused: recreate it. An ogvm that
+`OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
+was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
+normalized OM2200 BIOS (see [The OM2200 BIOS](#the-om2200-bios)), every VM's were fixed at
+creation, a CM8100's only for consistency, since nothing it boots measures them.
+
+Legacy BIOS: an OM2200 VM on the legacy BIOS cannot change them. Its firmware sealed its
+disk keys to the TPM against measurements that include the CPU count and memory size, so
+it cannot boot with others: on later runs, leave them unset (or set them to the recorded
+values); a different value is an error, and `ogvm show` says "fixed at creation (legacy
+BIOS)". This goes when the legacy BIOS does.
+
+A VM directory made by a build of ogvm before v0.1.0 is refused: recreate it. An ogvm that
 predates startup configs or golden images refuses a VM directory whose `vm.json` this
 version has written.
 
@@ -398,7 +406,7 @@ provisioning.
 
 | Entry | |
 |---|---|
-| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
+| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory at creation, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state. |
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
@@ -440,7 +448,11 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   ports listen. In a container without either, nothing outside could reach them, so they
   are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
   mounting only another node's leaves this node's sockets inside the container.
-- `ogvm show` lists the ports that have a client. The console can be cabled too, for
+- If a port with a client can't reach the guest's side, for example if the connection to
+  QEMU fails, it keeps trying, backing off up to five seconds, for as long as that
+  client stays and that QEMU runs.
+- `ogvm show` lists the ports that have a client, and, while a QEMU is attached, marks
+  any that has a client but no connection to the guest. The console can be cabled too, for
   example to another Opengear's port; `ogvm console` then reports it as in use.
 
 Every container that mounts a lab's consoles directory is trusted: each can already
@@ -573,12 +585,29 @@ digest, and the `GO_IMAGE` and `BASE_IMAGE` build arguments of
 [`container/Dockerfile`](container/Dockerfile) replace them.
 
 The image holds ogvm's QEMU (from [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu)),
-the OM2200 BIOS (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) and the
+the OM2200 BIOSes (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd)) and the
 CM8100 ogvm kernels (from [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)), one
 for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only asset store
 that ogvm checks against the SHA256s pinned in
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
 using the assets it was created with.
+
+### The OM2200 BIOS
+
+The firmware seals its disk keys to the TPM against PCRs that include SeaBIOS's measurement
+of the SMBIOS tables (PCR1). New OM2200 VMs use seabios-vpd v0.2.0's normalized SMBIOS
+build, `bios-vpd-normalized-smbios.bin`, which measures the tables without the system
+UUID and serial number and without the CPU and memory structures; the SKU and the BIOS's
+own version are still measured. Another BIOS version or build variant can change PCR1, by
+what it puts in the tables or measures of them, so a VM keeps the BIOS it was created with;
+`ogvm show` names it. Its CPUs and memory can change on each run (see
+[Configuration](#configuration)).
+
+**Legacy BIOS.** OM2200 VMs created before ogvm adopted the normalized build (by ogvm
+v0.1.0, or a later build until then) use v0.1.0's `bios-vpd.bin`, which measures the
+tables whole, and keep it: the image holds it for them. Their firmware sealed their disk
+keys against their serial number, CPUs and memory, so those are fixed at creation. This is
+compatibility, to be removed once no such VMs are left.
 
 ## In containerlab
 

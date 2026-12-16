@@ -863,18 +863,22 @@ func MarkedGood(ctx context.Context, diskPath, rundir, slot string, tools Tools)
 	return env[slot+"_BOOTED"] == "1" && env[slot+"_TRY"] == "0", nil
 }
 
-// Check makes sure the disk is the standalone qcow2 image of spec's size.
-func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools) error {
+// Check makes sure the disk is the VM's qcow2 image of spec's size: a
+// standalone one, or, for a clone (backing is the absolute path of its
+// golden image's disk), an overlay on exactly that image, itself
+// standalone.
+func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools, backing string) error {
 	out, err := tool.Run(ctx, nil, 0, tools.QEMUImg, "info", "--output=json", diskPath)
 	if err != nil {
 		return err
 	}
 	var info struct {
-		Format    string `json:"format"`
-		Size      int64  `json:"virtual-size"`
-		Backing   string `json:"backing-filename"`
-		Encrypted bool   `json:"encrypted"`
-		Specific  struct {
+		Format        string `json:"format"`
+		Size          int64  `json:"virtual-size"`
+		Backing       string `json:"backing-filename"`
+		BackingFormat string `json:"backing-filename-format"`
+		Encrypted     bool   `json:"encrypted"`
+		Specific      struct {
 			Data struct {
 				DataFile string `json:"data-file"`
 			} `json:"data"`
@@ -883,8 +887,47 @@ func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools) e
 	if err := json.Unmarshal(out, &info); err != nil {
 		return err
 	}
-	if info.Format != "qcow2" || info.Size != spec.DiskBytes || info.Backing != "" || info.Encrypted || info.Specific.Data.DataFile != "" {
-		return fmt.Errorf("%s is not the VM's standalone %d GiB qcow2 disk", diskPath, spec.DiskBytes>>30)
+	if info.Format != "qcow2" || info.Size != spec.DiskBytes || info.Encrypted || info.Specific.Data.DataFile != "" {
+		return fmt.Errorf("%s is not the VM's %d GiB qcow2 disk", diskPath, spec.DiskBytes>>30)
 	}
-	return nil
+	if backing == "" {
+		if info.Backing != "" {
+			return fmt.Errorf("%s is not the VM's standalone %d GiB qcow2 disk: it has the backing file %s", diskPath, spec.DiskBytes>>30, info.Backing)
+		}
+		return nil
+	}
+	if info.Backing != backing || info.BackingFormat != "qcow2" {
+		return fmt.Errorf("%s is not an overlay on the golden image's disk %s (its backing file is %q, format %q)", diskPath, backing, info.Backing, info.BackingFormat)
+	}
+	return Check(ctx, backing, spec, tools, "")
+}
+
+// BootedSlot returns the slot that the boot order of the disk at diskPath
+// picks, which the firmware must have marked booted. It only reads the
+// disk, working in a new directory in work.
+func BootedSlot(ctx context.Context, diskPath, work string, tools Tools) (string, error) {
+	dir, err := os.MkdirTemp(work, "boot-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(dir)
+	if _, err := bootView(ctx, diskPath, dir, tools); err != nil {
+		return "", err
+	}
+	data, err := debugfs(ctx, dir, "cat /grub/grubenv", false, envSize)
+	if err != nil {
+		return "", err
+	}
+	env, err := parseEnvironment(data)
+	if err != nil {
+		return "", err
+	}
+	slot, err := selectSlot(env)
+	if err != nil {
+		return "", err
+	}
+	if slotState(env, slot) != SlotBooted || env[slot+"_TRY"] != "0" {
+		return "", fmt.Errorf("the firmware has not marked %s, which its boot order picks, booted", slot)
+	}
+	return slot, nil
 }
