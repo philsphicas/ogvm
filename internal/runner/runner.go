@@ -1076,13 +1076,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		// The TPM state went while the guest ran: the disk is left as it
 		// is, with the attempt record, to recover once the state is back;
 		// the next boot, or start, refuses to run without it.
-		tpmGone := ctx.Err() == nil && checkTPM(r.dir, m.vm) != nil
+		var tpmGone error
+		if ctx.Err() == nil {
+			tpmGone = checkTPM(r.dir, m.vm)
+		}
 		switch {
 		case ctx.Err() != nil:
 			// A host stop must finish within the container runtime's
 			// grace period: the attempt record stays, and the next start
 			// undoes the attempt (disk.Recover).
-		case tpmGone:
+		case tpmGone != nil:
+			err = errors.Join(err, tpmGone)
 		case !started:
 			undo = sel.Restore(ctx, m.disk, m.rundir, m.tools)
 		case stopped || retry:
@@ -1092,7 +1096,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			m.retried = retry && recovery == disk.Undone && sel.Again()
 		}
-		if undo == nil && ctx.Err() == nil && !tpmGone {
+		if undo == nil && ctx.Err() == nil && tpmGone == nil {
 			undo = disk.Settled(m.rundir)
 		}
 		if undo != nil {
