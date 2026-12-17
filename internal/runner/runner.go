@@ -72,6 +72,8 @@ type runner struct {
 	// prepared is the startup config that prepare checked against the
 	// bundle, if it prepared the VM: the one first boot applies.
 	prepared []byte
+	// fresh is true only when this run prepared the VM or clone.
+	fresh bool
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -349,6 +351,7 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		}
 		fallthrough
 	case vmdir.Empty:
+		r.fresh = true
 		if r.settings.Golden != "" {
 			return r.prepareClone(ctx)
 		}
@@ -941,6 +944,7 @@ func (r *runner) planProvisioning(m *machine) error {
 		return err
 	}
 	plan.RegenerateIdentity = m.vm.Clone != nil
+	plan.Fresh = r.fresh
 	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
 		// Saved in this ogvm's schema, so that an ogvm without startup
 		// configs does not take over its first boot.

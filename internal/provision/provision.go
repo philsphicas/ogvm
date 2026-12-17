@@ -80,6 +80,10 @@ type Progress struct {
 
 // Plan is what to provision.
 type Plan struct {
+	// Fresh means the runner just prepared the VM or clone. Empty progress
+	// alone doesn't rule out an unrecorded password change on an older VM.
+	Fresh bool
+
 	RootPassword string
 	// Addresses are the static addresses to give ports.
 	Addresses []Address
@@ -321,10 +325,14 @@ func AwaitLoginPrompt(c Console, timeout time.Duration) error {
 // login logs in as root, doing the forced password change if it is still
 // pending, and leaves a root shell.
 func (s *session) login(plan Plan) error {
-	// The pending password, if a change was interrupted, then the requested
-	// one, then the factory one.
+	// Avoid a refused login on a new VM. On resume, prefer the pending
+	// password, then the requested one, as the change may have taken effect.
+	first, second := plan.RootPassword, FactoryPassword
+	if plan.Fresh && s.progress.PendingRootPassword == "" {
+		first, second = FactoryPassword, plan.RootPassword
+	}
 	var candidates []string
-	for _, p := range []string{s.progress.PendingRootPassword, plan.RootPassword, FactoryPassword} {
+	for _, p := range []string{s.progress.PendingRootPassword, first, second} {
 		if p != "" && !slices.Contains(candidates, p) {
 			candidates = append(candidates, p)
 		}

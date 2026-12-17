@@ -548,9 +548,14 @@ var plan = Plan{RootPassword: "Opengear1", Hostname: "og1"}
 
 func TestFirstBoot(t *testing.T) {
 	g := newGuest(FactoryPassword, true)
-	got, records, err := runGuest(t, g, plan, Progress{})
+	p := plan
+	p.Fresh = true
+	got, records, err := runGuest(t, g, p, Progress{})
 	if err != nil {
 		t.Fatal(err)
+	}
+	if g.logins != 1 {
+		t.Fatalf("fresh VM took %d logins, want 1", g.logins)
 	}
 	want := Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", Complete: true}
 	if !reflect.DeepEqual(got, want) {
@@ -564,6 +569,16 @@ func TestFirstBoot(t *testing.T) {
 	}
 	if g.password != "Opengear1" || g.hostname != "og1" || g.state != "login" {
 		t.Fatalf("guest left with password %q, hostname %q, state %s", g.password, g.hostname, g.state)
+	}
+}
+
+func TestFreshLoginFallsBackToRequestedPassword(t *testing.T) {
+	g := newGuest(plan.RootPassword, false)
+	p := plan
+	p.Fresh = true
+	got, _, err := runGuest(t, g, p, Progress{})
+	if err != nil || !got.Complete || got.RootPassword != p.RootPassword || g.logins != 2 {
+		t.Fatalf("got %v, progress %+v after %d logins", err, got, g.logins)
 	}
 }
 
@@ -745,9 +760,12 @@ func TestKernelMessageAfterAPrompt(t *testing.T) {
 func TestResumesWithThePendingPassword(t *testing.T) {
 	// An interrupted change took effect; the request has changed since.
 	g := newGuest("Opengear1", false)
-	got, _, err := runGuest(t, g, Plan{RootPassword: "Changed99", Hostname: "og1"}, Progress{PendingRootPassword: "Opengear1"})
+	got, _, err := runGuest(t, g, Plan{Fresh: true, RootPassword: "Changed99", Hostname: "og1"}, Progress{PendingRootPassword: "Opengear1"})
 	if err != nil || !got.Complete || got.RootPassword != "Opengear1" || got.PendingRootPassword != "" {
 		t.Fatalf("got %v, progress %+v", err, got)
+	}
+	if g.logins != 1 {
+		t.Fatalf("resuming a pending change took %d logins, want 1", g.logins)
 	}
 }
 
