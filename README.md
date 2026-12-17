@@ -188,9 +188,9 @@ BIOS)". This goes when the legacy BIOS does.
 
 A VM directory made by a build of ogvm before v0.1.0 is refused: recreate it. An ogvm that
 predates startup configs or golden images refuses a VM directory whose `vm.json` this
-version has written. v0.2.0 and earlier required the exact QEMU build and CM8100 kernels
-recorded in `vm.json`; once this version has booted a VM on others, such an ogvm refuses it
-unless its asset store has them ("this VM needs an ogvm whose asset store has it").
+version has written. v0.2.0, which reads it, required the exact QEMU build and CM8100
+kernels recorded in `vm.json`: once this version has booted a VM on others, v0.2.0 refuses
+it unless its asset store has them ("this VM needs an ogvm whose asset store has it").
 
 ## Network ports
 
