@@ -569,7 +569,9 @@ func TestStageKernel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	vm := &vmdir.VM{Assets: vmdir.Assets{Kernels: map[string]string{"6.18.33-og": sums["this"]}}}
+	// The VM last booted another kernel for the release, which the store
+	// does not have.
+	vm := &vmdir.VM{Assets: vmdir.Assets{Kernels: map[string]string{"6.18.33-og": strings.Repeat("0", 64)}}}
 	m := &machine{vm: vm, model: cm, rundir: t.TempDir()}
 	firmware := filepath.Join(t.TempDir(), "kernel.bin")
 	if err := os.WriteFile(firmware, fakeZImage(t, "6.18.33-og", newc()), 0o600); err != nil {
