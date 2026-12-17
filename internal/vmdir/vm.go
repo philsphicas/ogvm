@@ -39,7 +39,7 @@ func readable(schema int) bool {
 }
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
-// VM's permanent identity, hardware and pins, and its first-boot
+// VM's permanent identity, hardware and assets, and its first-boot
 // provisioning progress; nothing about a single run.
 type VM struct {
 	Schema int `json:"schema"`
@@ -122,16 +122,22 @@ type Firmware struct {
 	SignerCertificate string `json:"signer_certificate"`
 }
 
-// Assets pins the read-only assets the VM runs with.
+// Assets records the read-only assets the VM runs with. Only what the
+// firmware's disk keys are sealed against is pinned: the OM2200 BIOS. The
+// rest records what the VM last used, for people: each run uses this ogvm's
+// own. (Through v0.2.0, ogvm pinned them all; it reads them as records.)
+// A boot records them before the guest starts.
 type Assets struct {
+	// QEMU and QEMUManifestSHA256 are the QEMU build the VM last used: that
+	// of its last boot or, before its first, of its creation (a clone's, its
+	// golden image's).
 	QEMU               string `json:"qemu"`
 	QEMUManifestSHA256 string `json:"qemu_manifest_sha256"`
-	// BIOSSHA256 is the OM2200 BIOS.
+	// BIOSSHA256 is the OM2200 BIOS, which the VM keeps.
 	BIOSSHA256 string `json:"bios_sha256,omitempty"`
-	// Kernels are the SHA256s of the CM8100 ogvm kernels the VM boots, by
-	// the release of the firmware kernel each stands in for. A release is
-	// pinned when the VM first boots it, as after an upgrade; the map is
-	// replaced, never changed, when one is added.
+	// Kernels are the SHA256s of the CM8100 ogvm kernels the VM last
+	// booted (a new clone, its golden image's), by the release of the firmware kernel each stands in for. The
+	// map is replaced, never changed, when one is recorded.
 	Kernels map[string]string `json:"kernels,omitempty"`
 }
 
@@ -339,7 +345,7 @@ func (vm *VM) validate() error {
 		return errors.New("invalid resources")
 	case !buildPattern.MatchString(vm.Assets.QEMU) || !sha256Pattern.MatchString(vm.Assets.QEMUManifestSHA256) ||
 		vm.Assets.BIOSSHA256 != "" && !sha256Pattern.MatchString(vm.Assets.BIOSSHA256):
-		return errors.New("invalid asset pins")
+		return errors.New("invalid assets")
 	}
 	m, err := model.Lookup(vm.Model)
 	if err != nil {
@@ -364,17 +370,17 @@ func (vm *VM) validate() error {
 	}
 	for release, sum := range vm.Assets.Kernels {
 		if !assets.ReleasePattern.MatchString(release) || !sha256Pattern.MatchString(sum) {
-			return errors.New("invalid kernel pin")
+			return errors.New("invalid kernel record")
 		}
 	}
 	switch m.Platform {
 	case model.OM2200:
 		if vm.Assets.BIOSSHA256 == "" || len(vm.Assets.Kernels) != 0 {
-			return errors.New("an OM2200 pins a BIOS and no kernels")
+			return errors.New("an OM2200 has a BIOS and no kernels")
 		}
 	case model.CM8100:
 		if vm.Assets.BIOSSHA256 != "" || len(vm.Assets.Kernels) == 0 {
-			return errors.New("a CM8100 pins kernels and no BIOS")
+			return errors.New("a CM8100 has kernels and no BIOS")
 		}
 	}
 	cert, err := bundle.ParseCertificate([]byte(vm.Firmware.SignerCertificate))

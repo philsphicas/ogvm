@@ -4,7 +4,8 @@
 #
 # qemu BUILD URL ARCHIVE_SHA256 BUILD_MANIFEST_SHA256
 #   A build of ogvm's QEMU (github.com/philsphicas/ogvm-qemu), installed as
-#   qemu/BUILD. Its build manifest lists the SHA256 of every file.
+#   qemu/BUILD. Its build manifest lists the SHA256 of every file. Every
+#   run uses the last.
 qemu 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
 #
 # bios NAME URL SHA256
@@ -20,8 +21,8 @@ bios seabios-vpd-v0.2.0-normalized-smbios https://github.com/philsphicas/seabios
 # kernel RELEASE URL SHA256
 #   A CM8100 ogvm kernel (github.com/philsphicas/ogvm-kernels): upstream
 #   Linux at the firmware kernel's release RELEASE, installed as
-#   kernels/SHA256.zImage. A VM pins the kernel it first boots for each
-#   release; new pins take the last line for the release.
+#   kernels/SHA256.zImage. Each boot takes the last line for the firmware
+#   kernel's release.
 kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.6.84-og.zImage 478e78d4ecc3d7aa2b8b876ea503aaa7aacb273fd963cfb86ca6defa468ad2ef
 kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.18.33-og.zImage 07697c9c6f68d0b8afd067dc654f7514b85ee5f160c5ddb248999ad07a9ebbc9
 kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v3/cm8100-6.6.142-og.zImage 952da1a4c7abf3a29e2a154169f185c8c18fe8544df648accafe18da305f7606

@@ -276,14 +276,16 @@ func show(out io.Writer, dir string) error {
 	case c != nil:
 		row("Clone", "of the golden image %s (instance %s, disk SHA256 %s)", c.Golden, c.InstanceID, c.DiskSHA256)
 	}
-	pins := []string{"QEMU " + vm.Assets.QEMU}
-	if sum := vm.Assets.BIOSSHA256; sum != "" {
-		pins = append(pins, biosPin(sum))
-	}
+	// The BIOS is the VM's own; the rest is what it last used.
+	ran := []string{"QEMU " + vm.Assets.QEMU}
 	for _, release := range slices.Sorted(maps.Keys(vm.Assets.Kernels)) {
-		pins = append(pins, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
+		ran = append(ran, fmt.Sprintf("kernel %s for %s", short(vm.Assets.Kernels[release]), release))
 	}
-	row("Assets", "%s", strings.Join(pins, ", "))
+	used := "last used " + strings.Join(ran, ", ")
+	if sum := vm.Assets.BIOSSHA256; sum != "" {
+		used = biosPin(sum) + ", the VM's own; " + used
+	}
+	row("Assets", "%s", used)
 	status, err := vmdir.ReadStatus(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err

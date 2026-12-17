@@ -164,12 +164,10 @@ func fakeQEMU(args []string) int {
 		}
 		if request.Execute == "cont" {
 			// As the guest starts, before ogvm hears it has.
-			var vm struct {
-				TPMInitialized bool `json:"tpm_initialized"`
-			}
+			var vm vmdir.VM
 			data, _ := os.ReadFile(filepath.Join(dir, vmdir.VMFile))
 			_ = json.Unmarshal(data, &vm)
-			logf("cont, tpm_initialized %v", vm.TPMInitialized)
+			logf("cont, tpm_initialized %v, qemu %s", vm.TPMInitialized, vm.Assets.QEMU)
 		}
 		send(map[string]any{"return": result, "id": request.ID})
 		switch request.Execute {
@@ -443,6 +441,33 @@ func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
 func TestAPoweroffEndsTheRun(t *testing.T) {
 	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "the guest powered off") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+// A VM that last used another QEMU build runs on this ogvm's, which it
+// records before the guest starts, once; its BIOS is still its own.
+func TestAVMRunsOnThisOgvmsQEMU(t *testing.T) {
+	var build string
+	dir, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) {
+		build = vm.Assets.QEMU
+		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = "9.2.4-ffffffffffff", strings.Repeat("1", 64)
+	}, fakeBoot{Say: "Welcome\n", MarkGood: true}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	want := "running on this ogvm's QEMU build " + build + "; the VM last used 9.2.4-ffffffffffff"
+	if err != nil || strings.Count(log, want) != 1 || strings.Count(qemu, "launch") != 2 || strings.Count(qemu, "cont, tpm_initialized true, qemu "+build) != 2 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	vm, err := vmdir.Load(dir)
+	if err != nil || vm.Assets.QEMU != build || vm.Assets.QEMUManifestSHA256 != pinnedAssets().CurrentQEMU().ManifestSHA256 {
+		t.Fatalf("vm.json: %+v, %v", vm, err)
+	}
+	if status, err := vmdir.ReadStatus(dir); err != nil || status.QEMU != build {
+		t.Fatalf("status: %+v, %v", status, err)
+	}
+	// A BIOS this ogvm's store does not have is still an error.
+	_, log, qemu, err = fakeRun(t, booted, func(vm *vmdir.VM) { vm.Assets.BIOSSHA256 = strings.Repeat("1", 64) }, fakeBoot{Poweroff: true})
+	if err == nil || !strings.Contains(err.Error(), "does not have the BIOS "+strings.Repeat("1", 64)+": ") ||
+		!strings.Contains(err.Error(), "this VM needs an ogvm whose asset store has it") || strings.Contains(qemu, "launch") {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
 }

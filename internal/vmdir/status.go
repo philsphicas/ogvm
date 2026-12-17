@@ -98,6 +98,8 @@ type Status struct {
 	// CPUs and MemoryMiB are the effective resources.
 	CPUs      int `json:"cpus,omitempty"`
 	MemoryMiB int `json:"memory_mib,omitempty"`
+	// QEMU is the QEMU build of this run.
+	QEMU string `json:"qemu,omitempty"`
 	// Boots counts the QEMU launches of this run.
 	Boots int `json:"boots,omitempty"`
 	// Slot and FirmwareVersion are those of the last boot.
