@@ -49,8 +49,9 @@ type Kernel struct {
 	Release, URL, SHA256 string
 }
 
-// Pins are the assets this ogvm knows; new VMs use the last of each kind,
-// and of the kernels, the last for each release.
+// Pins are the assets this ogvm knows. Every run uses the last QEMU build
+// and, for each firmware kernel release, the last kernel; new VMs use the
+// last BIOS, which they keep.
 type Pins struct {
 	QEMU    []QEMUBuild
 	BIOS    []BIOS
@@ -112,7 +113,7 @@ func parsePins(text string) (Pins, error) {
 	return p, nil
 }
 
-// CurrentQEMU is the QEMU build new VMs use.
+// CurrentQEMU is the QEMU build every run uses.
 func (p Pins) CurrentQEMU() QEMUBuild { return p.QEMU[len(p.QEMU)-1] }
 
 // CurrentBIOS is the BIOS new VMs use.
@@ -128,8 +129,8 @@ func (p Pins) BIOSBySHA256(sum string) (BIOS, bool) {
 	return BIOS{}, false
 }
 
-// CurrentKernel is the ogvm kernel a VM first booting a firmware kernel
-// of release uses.
+// CurrentKernel is the ogvm kernel that boots a firmware kernel of
+// release.
 func (p Pins) CurrentKernel(release string) (Kernel, bool) {
 	for i := len(p.Kernels) - 1; i >= 0; i-- {
 		if p.Kernels[i].Release == release {

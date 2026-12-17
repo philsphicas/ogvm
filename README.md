@@ -188,7 +188,9 @@ BIOS)". This goes when the legacy BIOS does.
 
 A VM directory made by a build of ogvm before v0.1.0 is refused: recreate it. An ogvm that
 predates startup configs or golden images refuses a VM directory whose `vm.json` this
-version has written.
+version has written. v0.2.0, which reads it, required the exact QEMU build and CM8100
+kernels recorded in `vm.json`: once this version has booted a VM on others, v0.2.0 refuses
+it unless its asset store has them ("this VM needs an ogvm whose asset store has it").
 
 ## Network ports
 
@@ -424,7 +426,7 @@ provisioning.
 
 | Entry | |
 |---|---|
-| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory at creation, its asset pins, and first-boot provisioning progress. Written by ogvm; not configuration. |
+| `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory at creation, its BIOS (OM2200), the QEMU build and CM8100 kernels it last used, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state, which belong together: the firmware seals its disk keys to the TPM. Once the TPM has made its state (recorded in `vm.json`), ogvm refuses to run the VM without it, before touching the disk. To back up or restore a VM, stop it and copy the whole directory; for a clone, whose disk is an overlay on its golden image's, keep the golden image too, at the same path and with its disk's modification time (as `cp -a` does). |
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
@@ -453,6 +455,7 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `state` | `preparing`, `starting` (QEMU is being started; between boots too), `running` (the guest has been started), or, once the run is over, `stopped` or `failed` (with `error`). |
 | `updated`, `heartbeat_seconds` | While the runner runs, it rewrites the snapshot at least every `heartbeat_seconds` (10). A snapshot in a non-final state that is much older than that, say three heartbeats, is stale: its runner is gone or stuck. Within the runner's PID namespace, `pid`, `pid_start`, `boot_id` and `pid_namespace` identify the runner for an exact check; `ogvm show` makes it. |
 | `boots` | The QEMU launches of this run: it goes up at each guest reboot. |
+| `qemu` | The QEMU build of this run. |
 | `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |
 | `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
 | `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
@@ -527,12 +530,13 @@ each boot checks the slot's signed kernel, as the hardware's boot loader does, t
 release and the initramfs built into it, and boots the ogvm kernel for that release
 (upstream Linux at the same version, from
 [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)) with that initramfs. The
-firmware's root file system and early boot are unchanged. `vm.json` pins the ogvm kernel
-for each release the VM boots; if the VM boots a release this ogvm has no kernel for, such
-as after an upgrade to newer firmware, ogvm stops with an error naming it. A device tree
-presents the machine as the hardware: the ports where the firmware expects them, the
-serial cards' buses, the unit's model and serial number, and the firmware's signing
-certificate.
+firmware's root file system and early boot are unchanged. Each boot uses this ogvm's
+kernel for the release, whichever kernel the VM booted for it before (nothing it boots
+measures the kernel), and `vm.json` records it; if the VM boots a release this ogvm has no
+kernel for, such as after an upgrade to newer firmware, ogvm stops with an error naming
+it. A device tree presents the machine as the hardware: the ports where the firmware
+expects them, the serial cards' buses, the unit's model and serial number, and the
+firmware's signing certificate.
 
 The ogvm kernel has the drivers built in. ogvm prevents it from loading the firmware's
 modules and from running `modprobe` on demand. Otherwise the kernel can run `modprobe`
@@ -588,10 +592,10 @@ VM was created from, and `OGVM_FIRMWARE`, if set, must still name that bundle.
 
 On a CM8100, the new slot's kernel release needs an ogvm kernel in this ogvm (see
 [CM8100](#cm8100)). A CM8148-10G upgraded from 25.11.9 to 26.08.2 and then to 26.11.1,
-each in turn into the other slot, with ogvm pinning each new kernel release as the new
-slot first booted. The firmware refuses to install the version it runs again, unless told
-to ignore the version (`puginstall -I URL`). Reinstalling 26.11.0 that way on a CM8148-10G
-switched slots as an upgrade does, and the new slot booted and stayed.
+each in turn into the other slot, with ogvm booting its kernel for each new kernel release
+as the new slot first booted. The firmware refuses to install the version it runs again,
+unless told to ignore the version (`puginstall -I URL`). Reinstalling 26.11.0 that way on a
+CM8148-10G switched slots as an upgrade does, and the new slot booted and stayed.
 
 **Stopping the container during an upgrade.** This was tested from 22.11.0 to 25.11.9
 on an OM2248-10G, starting the container again with the same `/data` each time:
@@ -665,7 +669,9 @@ A clone has the golden image's model, firmware and BIOS: `OGVM_MODEL` and `OGVM_
 may be unset or repeat them. It starts with the golden image's CPUs and memory, which
 `OGVM_CPUS` and `OGVM_MEMORY` change, when it is created or on any run, as for any VM (see
 [Configuration](#configuration)), unless it is on the legacy OM2200 BIOS, whose clones keep
-them. This ogvm's asset store must have the QEMU, BIOS and kernels the golden image pins.
+them. This ogvm's asset store must have the golden image's BIOS, and this ogvm a kernel for
+each CM8100 kernel release the golden image booted; a clone runs on this ogvm's QEMU and
+kernels.
 
 **What clones share.** Each clone has its own instance ID, so its own MAC addresses and
 serial number, and is provisioned on its first boot like any new VM, from its own
@@ -714,8 +720,13 @@ the OM2200 BIOSes (from [seabios-vpd](https://github.com/philsphicas/seabios-vpd
 CM8100 ogvm kernels (from [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)), one
 for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only asset store
 that ogvm checks against the SHA256s pinned in
-[`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. A VM keeps
-using the assets it was created with.
+[`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. Every VM runs
+on the image's QEMU and, on a CM8100, boots the image's kernel for its firmware kernel's
+release, whatever it used before: the versioned machine types (`pc-q35-8.2`,
+`virt-8.2,highmem=off`) fix the hardware the guest sees, and nothing measures the kernel.
+An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-bios)).
+`vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
+boot on another QEMU build or kernel logs it.
 
 ### The OM2200 BIOS
 
@@ -725,7 +736,13 @@ build, `bios-vpd-normalized-smbios.bin`, which measures the tables without the s
 UUID and serial number and without the CPU and memory structures; the SKU and the BIOS's
 own version are still measured. Another BIOS version or build variant can change PCR1, by
 what it puts in the tables or measures of them, so a VM keeps the BIOS it was created with;
-`ogvm show` names it. Its CPUs and memory can change on each run (see
+`ogvm show` names it. What QEMU puts in the tables comes from ogvm's settings and the
+machine type, `pc-q35-8.2`, and SeaBIOS measures nothing else QEMU supplies into the PCRs
+the disk keys are sealed against, so as far as the BIOS goes, a VM can run on another QEMU
+build. The firmware itself also extends PCR15, from inputs ogvm doesn't know. So before a
+VM's first boot on another build, back up its directory (see
+[The VM directory](#the-vm-directory)): a boot that cannot unseal the disk keys uses up its
+slot's trial. Its CPUs and memory can change on each run (see
 [Configuration](#configuration)), and a clone of a golden image on it has its own serial
 number (see [Golden images](#golden-images)).
 

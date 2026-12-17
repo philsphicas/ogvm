@@ -104,7 +104,7 @@ func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := "ogcli import crashed twice on the startup config sha256 " + sum + " (UnboundLocalError: no key): it is not imported again"
-	if !strings.Contains(out.String(), want) {
+	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "Assets        BIOS abababababab, the VM's own; last used QEMU 9.2.4-0123456789ab\n") {
 		t.Fatalf("show:\n%s", out.String())
 	}
 	// Still shown once provisioning is complete: its undo failed.

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/bundle"
@@ -142,18 +143,21 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		}
 		r.prepared = startup
 	}
-	q, err := r.store.QEMU(golden.Assets.QEMU, golden.Assets.QEMUManifestSHA256)
+	// The clone runs on this ogvm's QEMU and kernels, but on the golden
+	// image's BIOS, which its disk keys are sealed against.
+	qemuPin := pinnedAssets().CurrentQEMU()
+	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
 	if err != nil {
-		return nil, fmt.Errorf("%w; the golden image needs an ogvm whose asset store has it", err)
+		return nil, err
 	}
 	if m.Platform == model.OM2200 {
 		if _, err := r.store.BIOS(golden.Assets.BIOSSHA256); err != nil {
 			return nil, fmt.Errorf("%w; the golden image needs an ogvm whose asset store has it", err)
 		}
 	}
-	for _, sum := range golden.Assets.Kernels {
-		if _, err := r.store.Kernel(sum); err != nil {
-			return nil, fmt.Errorf("%w; the golden image needs an ogvm whose asset store has it", err)
+	for _, release := range slices.Sorted(maps.Keys(golden.Assets.Kernels)) {
+		if _, _, err := r.ogvmKernel(release); err != nil {
+			return nil, fmt.Errorf("the golden image: %w", err)
 		}
 	}
 	if err := tool.Require(disk.HostTools...); err != nil {

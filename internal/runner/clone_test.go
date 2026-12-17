@@ -62,7 +62,23 @@ func testStoreWith(t *testing.T, bins map[string][]byte) (assets.Store, vmdir.As
 	bios := []byte("bios")
 	pins.BIOSSHA256 = fmt.Sprintf("%x", sha256.Sum256(bios))
 	writeFile(t, filepath.Join(store.Dir, "bios", pins.BIOSSHA256+".bin"), bios, 0o444)
+	// The build is this ogvm's.
+	useAssets(t, func(p *assets.Pins) {
+		p.QEMU = []assets.QEMUBuild{{ID: pins.QEMU, URL: "https://q", ArchiveSHA256: strings.Repeat("0", 64), ManifestSHA256: pins.QEMUManifestSHA256}}
+	})
 	return store, pins
+}
+
+// useAssets makes this ogvm's assets its own changed by change, for the
+// test.
+func useAssets(t *testing.T, change func(*assets.Pins)) {
+	t.Helper()
+	saved := pinnedAssets
+	t.Cleanup(func() { pinnedAssets = saved })
+	p := saved()
+	p.QEMU, p.BIOS, p.Kernels = slices.Clone(p.QEMU), slices.Clone(p.BIOS), slices.Clone(p.Kernels)
+	change(&p)
+	pinnedAssets = func() assets.Pins { return p }
 }
 
 func writeFile(t *testing.T, path string, data []byte, mode os.FileMode) {
@@ -393,14 +409,15 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	kernel := []byte("ogvm kernel")
 	ksum := fmt.Sprintf("%x", sha256.Sum256(kernel))
 	writeFile(t, filepath.Join(store.Dir, "kernels", ksum+".zImage"), kernel, 0o444)
-	cm := func(kernel string) func(vm *vmdir.VM) {
+	useKernels(t, map[string]string{"6.18.33-og": ksum})
+	cm := func(kernels map[string]string) func(vm *vmdir.VM) {
 		return func(vm *vmdir.VM) {
 			vm.Firmware.Version = "26.11.0"
 			vm.Assets.BIOSSHA256 = ""
-			vm.Assets.Kernels = map[string]string{"6.18.33-og": kernel}
+			vm.Assets.Kernels = kernels
 		}
 	}
-	golden := testGoldenOf(t, "CM8148-10G", pins, cm(ksum))
+	golden := testGoldenOf(t, "CM8148-10G", pins, cm(map[string]string{"6.18.33-og": ksum}))
 	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden})
 	r.store = store
 	vm, err := r.prepareClone(context.Background())
@@ -431,16 +448,31 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
 		t.Fatalf("a refused clone left %v", entries)
 	}
-	// A kernel this ogvm's store does not have.
-	golden = testGoldenOf(t, "CM8148-10G", pins, cm(strings.Repeat("1", 64)))
+	// A golden image made on another QEMU build, which booted another
+	// kernel for the release: its clones run on this ogvm's, and start with
+	// the golden image's record.
+	other := map[string]string{"6.18.33-og": strings.Repeat("1", 64)}
+	golden = testGoldenOf(t, "CM8148-10G", pins, func(vm *vmdir.VM) {
+		cm(other)(vm)
+		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = "9.2.4-ffffffffffff", strings.Repeat("1", 64)
+	})
+	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden})
+	r.store = store
+	vm, err = r.prepareClone(context.Background())
+	r.golden.Close()
+	if err != nil || !maps.Equal(vm.Assets.Kernels, other) || vm.Assets.QEMU != "9.2.4-ffffffffffff" {
+		t.Fatalf("another QEMU and kernel: %+v, %v", vm, err)
+	}
+	// A release this ogvm has no kernel for.
+	golden = testGoldenOf(t, "CM8148-10G", pins, cm(map[string]string{"6.6.84-og": ksum}))
 	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden})
 	r.store = store
 	_, err = r.prepareClone(context.Background())
 	if r.golden != nil {
 		r.golden.Close()
 	}
-	if err == nil || !strings.Contains(err.Error(), "needs an ogvm whose asset store has it") {
-		t.Fatalf("a missing kernel: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "the golden image: this ogvm has no ogvm kernel for the firmware's kernel 6.6.84-og") {
+		t.Fatalf("a missing release: %v", err)
 	}
 }
 
