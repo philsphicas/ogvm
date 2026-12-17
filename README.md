@@ -738,9 +738,13 @@ own version are still measured. Another BIOS version or build variant can change
 what it puts in the tables or measures of them, so a VM keeps the BIOS it was created with;
 `ogvm show` names it. What QEMU puts in the tables comes from ogvm's settings and the
 machine type, `pc-q35-8.2`, and SeaBIOS measures nothing else QEMU supplies into the PCRs
-the disk keys are sealed against, so a VM can run on another QEMU build. Its CPUs and
-memory can change on each run (see [Configuration](#configuration)), and a clone of a
-golden image on it has its own serial number (see [Golden images](#golden-images)).
+the disk keys are sealed against, so as far as the BIOS goes, a VM can run on another QEMU
+build. The firmware itself also extends PCR15, from inputs ogvm doesn't know. So before a
+VM's first boot on another build, back up its directory (see
+[The VM directory](#the-vm-directory)): a boot that cannot unseal the disk keys uses up its
+slot's trial. Its CPUs and memory can change on each run (see
+[Configuration](#configuration)), and a clone of a golden image on it has its own serial
+number (see [Golden images](#golden-images)).
 
 **Legacy BIOS.** OM2200 VMs created before ogvm adopted the normalized build (by ogvm
 v0.1.0, or a later build until then) use v0.1.0's `bios-vpd.bin`, which measures the
