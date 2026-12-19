@@ -290,6 +290,43 @@ func TestProvisioningChecksOnlyPendingSteps(t *testing.T) {
 	}
 }
 
+func TestFactoryFirstProvisioning(t *testing.T) {
+	for _, tc := range []struct {
+		name, model        string
+		fresh, clone, want bool
+	}{
+		{"new", "CM8148-10G", true, false, true},
+		{"new clone", "CM8148-10G", true, true, true},
+		{"resume", "CM8148-10G", false, false, false},
+		{"resume clone", "CM8148-10G", false, true, false},
+		{"other SKU", "CM8148-10G-USB", true, false, false},
+		{"other CM", "CM8132-10G", true, false, false},
+		{"OM clone", "OM2248-10G", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mod, err := model.Lookup(tc.model)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, _ := testRunner(t, nil)
+			r.fresh = tc.fresh
+			m := &machine{model: mod, vm: &vmdir.VM{}}
+			if tc.clone {
+				m.vm.Clone = &vmdir.Clone{Golden: "/golden"}
+			}
+			if err := r.planProvisioning(m); err != nil {
+				t.Fatal(err)
+			}
+			if got := m.nextProvisioningPlan().FactoryFirst; got != tc.want {
+				t.Fatalf("FactoryFirst = %t, want %t", got, tc.want)
+			}
+			if m.nextProvisioningPlan().FactoryFirst {
+				t.Fatal("retry after guest reboot still assumes factory state")
+			}
+		})
+	}
+}
+
 func TestOnlyClonesRegenerateTheirIdentity(t *testing.T) {
 	for _, clone := range []*vmdir.Clone{nil, {Golden: "/golden"}} {
 		r, _ := testRunner(t, map[string]string{})
