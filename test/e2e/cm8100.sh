@@ -16,9 +16,11 @@
 # killed container, and a restarted and a recreated container keeping the
 # VM's identity. (A restarted container loses its containerlab links, so
 # the restart is checked on the console; containerlab deploy recreates a
-# container with its links.) It needs Docker, containerlab, sudo (for containerlab) and
-# the image IMAGE (default ogvm:dev, from make image) and jq; no /dev/kvm. The lab
-# is LAB (default ogvm-e2e-cm); it is destroyed at the end unless KEEP=1.
+# container with its links.) During and after a boot, it checks the CPU
+# weight that ogvm gives background services for the start. It needs Docker,
+# containerlab, sudo (for containerlab) and the image IMAGE (default
+# ogvm:dev, from make image) and jq; no /dev/kvm. The lab is LAB (default
+# ogvm-e2e-cm); it is destroyed at the end unless KEEP=1.
 # CPUS (default 4) speeds up the emulated boots.
 set -eu
 
@@ -131,6 +133,23 @@ serial_status() {
 carrier() { serial_status "$1" | grep -q '|CD'; }
 no_carrier() { status=$(serial_status "$1") && ! printf '%s\n' "$status" | grep -q '|CD'; }
 sent() { node peer1 grep -q "$1" /tmp/serial-in; }
+# starting: fail the test if a background service has the default CPU weight
+# although the guest is still starting.
+starting() {
+	weight=$(guest 'cat /sys/fs/cgroup/cpu/system.slice/ogtrapd-redis.service/cpu.shares; systemctl is-system-running' | tr '\n' ' ')
+	case $weight in
+	"51 "*) ;;
+	"1024 running " | "1024 degraded ") log "the guest has started already: its CPU weights were not checked" ;;
+	*) fail "a background service's CPU weight and the guest's state: ${weight:-none}" ;;
+	esac
+}
+# started: whether the guest has started, and Docker the default CPU weight
+# again.
+started() {
+	guest 'case $(systemctl is-system-running) in running | degraded) ;; *) exit 1 ;; esac
+		systemctl show -p StartupCPUShares docker.service; cat /sys/fs/cgroup/cpu/system.slice/docker.service/cpu.shares' >"$work/weight" &&
+		printf 'StartupCPUShares=51\n1024\n' | cmp -s - "$work/weight"
+}
 # console_shows TEXT: whether the console shows TEXT after a return, read
 # with socat in the peer image. The input stays open meanwhile: the
 # console takes a closed one as a client leaving.
@@ -269,10 +288,12 @@ run=$(field .run_id) boots=$(field .boots)
 guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &'
 wait_for 120 "the reboot" status ".run_id == \"$run\" and .boots > $boots and .state == \"running\""
 wait_for 1200 "SSH after the reboot" guest true
+starting
 # Emulated, the firmware may still be reapplying its connections minutes
 # after it answers SSH.
 wait_for 900 "the switch ports after the reboot" switch_ports
 wait_for 120 "carrier on port01 after the reboot" carrier port01
+wait_for 900 "the end of the start and of its CPU weights" started
 
 log "a restarted container"
 docker stop "clab-$LAB-og1" >/dev/null
@@ -291,5 +312,6 @@ wait_for 1200 "SSH after recreating the container" guest true
 if logged "first boot:"; then fail "the recreated container provisioned again"; fi
 wait_for 900 "the switch ports after recreating the container" switch_ports
 wait_for 120 "carrier on port01 after recreating the container" carrier port01
+wait_for 900 "the end of the start and of its CPU weights" started
 
 log "PASS"

@@ -542,13 +542,21 @@ each boot checks the slot's signed kernel, as the hardware's boot loader does, t
 release and the initramfs built into it, and boots the ogvm kernel for that release
 (upstream Linux at the same version, from
 [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels)) with that initramfs. The
-firmware's root file system and early boot are unchanged. Each boot uses this ogvm's
-kernel for the release, whichever kernel the VM booted for it before (nothing it boots
-measures the kernel), and `vm.json` records it; if the VM boots a release this ogvm has no
-kernel for, such as after an upgrade to newer firmware, ogvm stops with an error naming
-it. A device tree presents the machine as the hardware: the ports where the firmware
-expects them, the serial cards' buses, the unit's model and serial number, and the
+firmware's root file system is unchanged, and its own init still checks and mounts it. Each
+boot uses this ogvm's kernel for the release, whichever kernel the VM booted for it before
+(nothing it boots measures the kernel), and `vm.json` records it; if the VM boots a release
+this ogvm has no kernel for, such as after an upgrade to newer firmware, ogvm stops with an
+error naming it. A device tree presents the machine as the hardware: the ports where the
+firmware expects them, the serial cards' buses, the unit's model and serial number, and the
 firmware's signing certificate.
+
+ogvm adds a few files of its own to that initramfs, so that the login prompt comes sooner
+and the first SSH login takes less time. They have systemd give Docker, Salt, the telemetry
+and the SNMP trap services, which the login prompt, SSH and the web interface don't need, a
+twentieth of the default CPU weight until it has started the system. These services start
+as before if there is CPU to spare, and otherwise later. The settings (`50-ogvm.conf`,
+below `/run/systemd/system`) are in the running guest only, anew at each boot: neither the
+disk nor the firmware changes.
 
 The ogvm kernel has the drivers built in. ogvm prevents it from loading the firmware's
 modules and from running `modprobe` on demand. Otherwise the kernel can run `modprobe`

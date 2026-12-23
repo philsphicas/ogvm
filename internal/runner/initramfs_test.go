@@ -67,7 +67,7 @@ func TestUnpackKernel(t *testing.T) {
 			if err != nil || k.Release != "6.18.33-og" {
 				t.Fatalf("release %q, %v", k.Release, err)
 			}
-			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, tc.want) {
+			if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, withStartup(tc.want)) {
 				t.Fatalf("initramfs %q, %v", got, err)
 			}
 			info, err := os.Stat(path)

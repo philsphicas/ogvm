@@ -15,7 +15,8 @@ import (
 )
 
 // In the runtime directory: the initramfs of a CM8100's firmware kernel,
-// unpacked for QEMU, and what is recorded of it (unpacked).
+// unpacked for QEMU, with startupArchive behind it, and what is recorded of
+// it (unpacked).
 const (
 	initramfsFile = "initrd.cpio"
 	unpackedFile  = "initrd.json"
@@ -28,10 +29,10 @@ type unpacked struct {
 	// KernelSHA256 is the firmware kernel's, and Release its release.
 	KernelSHA256 string `json:"kernel_sha256"`
 	Release      string `json:"release"`
-	// InitramfsSHA256 is the initramfs's.
+	// InitramfsSHA256 is that of the initramfs, startupArchive included.
 	InitramfsSHA256 string `json:"initramfs_sha256"`
 	// OgvmSHA256 is that of the ogvm that unpacked it: another may do it
-	// differently.
+	// differently, or add something else.
 	OgvmSHA256 string `json:"ogvm_sha256"`
 	// RecordSHA256 is that of the fields above: a damaged record is not
 	// used.
@@ -60,8 +61,9 @@ var ogvmSHA256 = sync.OnceValue(func() string {
 })
 
 // unpackKernel unpacks the initramfs of the firmware kernel at path, whose
-// signature the caller has checked, to the runtime directory rundir, unless
-// it is there already. It returns its record and its path.
+// signature the caller has checked, to the runtime directory rundir, with
+// startupArchive behind it, unless it is there already. It returns its
+// record and its path.
 func (r *runner) unpackKernel(path, rundir string) (unpacked, string, error) {
 	kernel, err := fsutil.ReadRegular(path, maxFirmwareKernel)
 	if err != nil {
@@ -73,7 +75,7 @@ func (r *runner) unpackKernel(path, rundir string) (unpacked, string, error) {
 	var u unpacked
 	if data, err := fsutil.ReadRegular(record, 64*1024); err == nil && json.Unmarshal(data, &u) == nil && u.RecordSHA256 == u.sum() &&
 		u.KernelSHA256 == sum && ogvm != "" && u.OgvmSHA256 == ogvm {
-		if got, _, err := fsutil.HashRegular(initramfs, zimage.MaxInitramfs); err == nil && got == u.InitramfsSHA256 {
+		if got, _, err := fsutil.HashRegular(initramfs, int64(zimage.MaxInitramfs+len(startupArchive()))); err == nil && got == u.InitramfsSHA256 {
 			return u, initramfs, nil
 		}
 	}
@@ -81,10 +83,11 @@ func (r *runner) unpackKernel(path, rundir string) (unpacked, string, error) {
 	if err != nil {
 		return unpacked{}, "", err
 	}
-	if err := fsutil.WriteAtomic(initramfs, k.Initramfs, 0o600); err != nil {
+	data := withStartup(k.Initramfs)
+	if err := fsutil.WriteAtomic(initramfs, data, 0o600); err != nil {
 		return unpacked{}, "", err
 	}
-	u = unpacked{KernelSHA256: sum, Release: k.Release, InitramfsSHA256: sha256Hex(k.Initramfs), OgvmSHA256: ogvm}
+	u = unpacked{KernelSHA256: sum, Release: k.Release, InitramfsSHA256: sha256Hex(data), OgvmSHA256: ogvm}
 	u.RecordSHA256 = u.sum()
 	if err := fsutil.WriteJSON(record, u, 0o600); err != nil {
 		// This boot has what it needs, and the next checks what it finds.

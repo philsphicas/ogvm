@@ -623,7 +623,7 @@ func TestStageKernel(t *testing.T) {
 	if kernel != filepath.Join(r.store.Dir, "kernels", sums["this"]+".zImage") || k != (bootKernel{"6.18.33-og", sums["this"]}) {
 		t.Fatal(kernel, k)
 	}
-	if got, err := os.ReadFile(initrd); err != nil || !bytes.Equal(got, newc()) {
+	if got, err := os.ReadFile(initrd); err != nil || !bytes.Equal(got, withStartup(newc())) {
 		t.Fatalf("initramfs %q %v", got, err)
 	}
 	// A release this ogvm has no kernel for is an error.
