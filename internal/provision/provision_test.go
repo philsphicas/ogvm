@@ -433,6 +433,11 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		g.password, g.forced = line, false
+		if g.stalledBanner {
+			g.emit("\r\nLast login: ")
+			g.state = "banner"
+			return
+		}
 		g.emit("\r\nroot@" + g.hostname + ":~# ")
 		g.state = "shell"
 	case "passwd-new":
@@ -704,6 +709,51 @@ func TestHostnameEndingInLast(t *testing.T) {
 	}
 }
 
+// splitReads is a guest whose console's reads end after each "login:" and
+// "password:", as a read can end anywhere.
+type splitReads struct {
+	*fakeGuest
+	rest []byte
+}
+
+var promptEnd = regexp.MustCompile(`(?i)(login|password):`)
+
+func (g *splitReads) Read(timeout time.Duration) ([]byte, error) {
+	data := g.rest
+	g.rest = nil
+	if len(data) == 0 {
+		var err error
+		if data, err = g.fakeGuest.Read(timeout); err != nil {
+			return nil, err
+		}
+	}
+	if at := promptEnd.FindIndex(data); at != nil {
+		data, g.rest = data[:at[1]], data[at[1]:]
+	}
+	return data, nil
+}
+
+// TestHostnameEndingLikeAPrompt: a read that ends within the root prompt of
+// a host named so, as at "root@edge-login:", has found no other prompt. It
+// must not end a login with the root shell open, nor confirm a logout whose
+// exit was lost.
+func TestHostnameEndingLikeAPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		hostname string
+		exitLost bool
+	}{{"edge-login", false}, {"edge-login", true}, {"edge-password", false}} {
+		g := newGuest("Opengear1", false)
+		g.hostname, g.ignoreLogout = tc.hostname, tc.exitLost
+		progress := Progress{RootPassword: "Opengear1", AddressesDone: true, Hostname: tc.hostname}
+		err := Run(&splitReads{fakeGuest: g}, Plan{RootPassword: "Opengear1", Hostname: tc.hostname}, progress, testTimeouts,
+			func(p Progress) error { progress = p; return nil }, func(string, ...any) {})
+		var open *ShellOpenError
+		if progress.Complete == tc.exitLost || errors.As(err, &open) != tc.exitLost {
+			t.Errorf("%+v: got %v, progress %+v, guest at %s", tc, err, progress, g.state)
+		}
+	}
+}
+
 func TestPasswdWithoutForcedChange(t *testing.T) {
 	g := newGuest(FactoryPassword, false)
 	got, _, err := runGuest(t, g, plan, Progress{})
@@ -838,12 +888,14 @@ func TestRejectionReason(t *testing.T) {
 }
 
 func TestStalledBannerLogsOut(t *testing.T) {
-	g := newGuest(plan.RootPassword, false)
-	g.stalledBanner = true
-	_, _, err := runGuest(t, g, plan, Progress{})
-	var open *ShellOpenError
-	if err == nil || errors.As(err, &open) || g.state != "login" {
-		t.Fatalf("got %v, guest at %s", err, g.state)
+	// After a login, and after the forced password change in one.
+	for _, g := range []*fakeGuest{newGuest(plan.RootPassword, false), newGuest(FactoryPassword, true)} {
+		g.stalledBanner = true
+		_, _, err := runGuest(t, g, plan, Progress{})
+		var open *ShellOpenError
+		if err == nil || errors.As(err, &open) || g.state != "login" {
+			t.Errorf("got %v, guest at %s", err, g.state)
+		}
 	}
 }
 

@@ -168,9 +168,12 @@ func (e *RejectedError) Error() string {
 }
 
 var (
-	loginPrompt     = regexp.MustCompile(`login: *$`)
+	// A space or a new line comes before getty's login prompt and login's
+	// password prompt. That tells them from the root prompt of a host named
+	// like edge-login or edge-password, where a read may end.
+	loginPrompt     = regexp.MustCompile(`\slogin: *$`)
 	lastLoginBanner = regexp.MustCompile(`(?i)(^|[\r\n])last login: *$`)
-	passwordPrompt  = regexp.MustCompile(`(?i)password: *$`)
+	passwordPrompt  = regexp.MustCompile(`(?i)(^|\s)password: *$`)
 	currentPrompt   = regexp.MustCompile(`(?i)current password: *$`)
 	newPrompt       = regexp.MustCompile(`(?i)new password: *$`)
 	retypePrompt    = regexp.MustCompile(`(?i)retype new password: *$`)
@@ -485,9 +488,12 @@ func (s *session) forcedChange(password string) error {
 		if err := s.send(step.send); err != nil {
 			return s.abandon(err)
 		}
+		// Once the password is changed, "Last login:" can be a banner.
+		s.afterPassword = n == len(steps)-1
 		// After a refused new password, the firmware asks for one again
 		// (newPrompt also matches the retype prompt, which comes first).
 		i, err := s.expect(s.t.Step, 0, step.expect, loginIncorrect, loginPrompt, newPrompt)
+		s.afterPassword = false
 		if err != nil {
 			err = fmt.Errorf("changing the password: %w", err)
 			if n == len(steps)-1 {
