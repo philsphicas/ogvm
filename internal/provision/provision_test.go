@@ -106,6 +106,11 @@ type fakeGuest struct {
 	identities       int
 	identityHostname string
 	identityFails    bool
+	// commands are those the root shell ran.
+	commands []string
+	// hostnameKept: ogcli update leaves the hostname as it is;
+	// updateQuiet: it prints nothing.
+	hostnameKept, updateQuiet bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -482,6 +487,7 @@ func (g *fakeGuest) handle(line string) {
 			g.emit("root@" + g.hostname + ":~# ")
 			return
 		}
+		g.commands = append(g.commands, m[1])
 		output, rc := "", "0"
 		if out, code, ok := g.ogcliConns(m[1]); ok {
 			g.emit(out + "\r\n" + m[2] + "_" + code + "_END\r\nroot@" + g.hostname + ":~# ")
@@ -497,11 +503,17 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		switch {
+		case m[1] == prepareShell:
 		case strings.HasPrefix(m[1], `ogcli update system/hostname hostname=\"`):
 			if g.hostnameFails {
 				output, rc = "Error: invalid hostname\r\n", "1"
-			} else {
+				break
+			}
+			if !g.hostnameKept {
 				g.hostname = strings.TrimSuffix(strings.TrimPrefix(m[1], `ogcli update system/hostname hostname=\"`), `\"`)
+			}
+			if !g.updateQuiet {
+				output = "ogcli get system/hostname\r\n  hostname=\"" + g.hostname + "\"\r\n"
 			}
 		case m[1] == regenerateIdentityCommand:
 			if g.identityFails {
@@ -574,6 +586,11 @@ func TestFirstBoot(t *testing.T) {
 	}
 	if g.password != "Opengear1" || g.hostname != "og1" || g.state != "login" {
 		t.Fatalf("guest left with password %q, hostname %q, state %s", g.password, g.hostname, g.state)
+	}
+	// The shell was prepared first, and ogcli get did not have to report
+	// what ogcli update had.
+	if len(g.commands) == 0 || g.commands[0] != prepareShell || slices.Contains(g.commands, "ogcli get system/hostname") {
+		t.Fatalf("ran %q", g.commands)
 	}
 }
 
@@ -968,8 +985,9 @@ func TestQuietRefusalIsARejection(t *testing.T) {
 
 func TestHostnameReadback(t *testing.T) {
 	for name, set := range map[string]func(*fakeGuest){
-		"failing": func(g *fakeGuest) { g.readbackFails = true },
-		"wrong":   func(g *fakeGuest) { g.readbackWrong = true },
+		"failing": func(g *fakeGuest) { g.updateQuiet, g.readbackFails = true, true },
+		"wrong":   func(g *fakeGuest) { g.updateQuiet, g.readbackWrong = true, true },
+		"kept":    func(g *fakeGuest) { g.hostnameKept = true },
 	} {
 		g := newGuest(FactoryPassword, true)
 		set(g)
@@ -977,6 +995,13 @@ func TestHostnameReadback(t *testing.T) {
 		if err == nil || got.Complete || got.Hostname != "" || g.state != "login" {
 			t.Errorf("%s readback: got %v, progress %+v, guest at %s", name, err, got, g.state)
 		}
+	}
+	// ogcli get decides where ogcli update prints nothing.
+	g := newGuest(FactoryPassword, true)
+	g.updateQuiet = true
+	got, _, err := runGuest(t, g, plan, Progress{})
+	if err != nil || !got.Complete || !slices.Contains(g.commands, "ogcli get system/hostname") {
+		t.Fatalf("got %v, progress %+v after %q", err, got, g.commands)
 	}
 }
 
@@ -1651,6 +1676,69 @@ func TestBoundedOutputKeepsItsEnds(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 8300 ||
 		!strings.HasPrefix(string(out), "Error detected during IMPORT operation") || !strings.HasSuffix(string(out), "rollback successful\n") {
 		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
+	}
+}
+
+// TestPrepareShell runs prepareShell in a real shell, on files as each
+// version of cgroups has them: once the shell has ended, they are as they
+// were.
+func TestPrepareShell(t *testing.T) {
+	needPipeline(t)
+	for _, v := range []struct{ file, usual, raised, server string }{
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "1024"},
+		{"system.slice/%s/cpu.weight", "100", "1001", "100"},
+		// The configuration server has a weight of its own: as much as it
+		// would get, or the other version's default. It stays.
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "10001"},
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "100"},
+	} {
+		// How the shell begins and ends, and what is printed then: last,
+		// its exit status.
+		for _, shell := range []struct{ first, last, then string }{
+			{"", "exit", "0"},
+			// A signal ends it, as when the console hangs up.
+			{"", "kill -TERM $$", "143"},
+			// It has something of its own to do as it exits.
+			{"set -- mine; trap 'echo $1' EXIT; ", "exit", "mine\n0"},
+		} {
+			root := t.TempDir()
+			for unit, weight := range map[string]string{
+				"docker.service": v.usual, "ogconfig-srv.service": v.server, `system-serial\x2dgetty.slice`: v.usual,
+			} {
+				path := filepath.Join(root, fmt.Sprintf(v.file, unit))
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(weight+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raised, server := v.raised, v.server
+			if shell.first != "" {
+				raised = v.usual
+			}
+			if server == v.usual {
+				server = raised
+			}
+			// The weights of the three, in that order, before the shell
+			// ends and after it has.
+			show := "; cat " + fmt.Sprintf(v.file, "*")
+			script := shell.first + strings.ReplaceAll(prepareShell, guestCgroups, ".") + show + "; " + shell.last
+			cmd := exec.Command("bash", "-c", `bash -c "$0"; echo $?`+show, script)
+			cmd.Dir = root
+			out, err := cmd.Output()
+			want := strings.Join([]string{v.usual, server, raised, shell.then, v.usual, v.server, v.usual, ""}, "\n")
+			if err != nil || string(out) != want {
+				t.Errorf("%+v, %+v: %v, printed %q, want %q", v, shell, err, out, want)
+			}
+		}
+	}
+	// Without cgroups, there is nothing to change, or to say.
+	cmd := exec.Command("bash", "-c", strings.ReplaceAll(prepareShell, guestCgroups, "."))
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if made, _ := os.ReadDir(cmd.Dir); err != nil || len(out) != 0 || len(made) != 0 {
+		t.Errorf("without cgroups: %v, printed %q, made %v", err, out, made)
 	}
 }
 

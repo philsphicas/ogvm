@@ -571,6 +571,9 @@ func (s *session) passwd(password string) error {
 
 // configure applies the steps that need a root shell.
 func (s *session) configure(plan Plan) error {
+	if _, err := s.command(prepareShell); err != nil {
+		return fmt.Errorf("preparing the root shell: %w", err)
+	}
 	if plan.RegenerateIdentity && !s.progress.IdentityRegenerated {
 		if err := s.regenerateIdentity(); err != nil {
 			return err
@@ -588,6 +591,42 @@ func (s *session) configure(plan Plan) error {
 	}
 	return s.startupConfig(plan.StartupConfig)
 }
+
+// prepareShell is the root shell's first command. It gives provisioning's
+// work about ten times the default CPU weight until the shell exits: the
+// rest of the first boot, such as loading container images and starting
+// Salt, keeps all of the guest's CPUs busy. Where it cannot, the work only
+// takes longer.
+//
+// The shell takes the weight back as it exits, even if that is because the
+// console hung up: so before getty's prompt, which confirms the logout. A
+// shell that has something of its own to do as it exits is left to that.
+// It saves no history of this.
+const prepareShell = `unset HISTFILE; case $(trap) in *EXIT*) ;; *) set --; ` +
+	`trap '` + restoreCPU + `' EXIT; ` + raiseCPU + `;; esac; :`
+
+// guestCgroups is where the guest mounts its cgroups.
+const guestCgroups = "/sys/fs/cgroup"
+
+// raiseCPU raises the CPU weight of the units that do provisioning's work:
+// the slice of the serial gettys, which holds the root shell and what it
+// runs, and the firmware's configuration server, which runs the
+// configurators for ogcli. It writes only to the running cgroups, to
+// version 1's cpu.shares or version 2's cpu.weight, and only where the
+// weight is the default. The files it writes to become the shell's
+// arguments. (systemd's name for the slice is
+// system-serial\x2dgetty.slice.)
+const raiseCPU = `for u in system-serial*getty.slice ogconfig-srv.service; do ` +
+	`for f in ` + guestCgroups + `/cpu/system.slice/$u/cpu.shares ` + guestCgroups + `/system.slice/$u/cpu.weight; do ` +
+	`read -r w <"$f" && case ${f##*.}$w in ` +
+	`shares1024) set -- "$@" "$f"; echo 10001 >"$f";; weight100) set -- "$@" "$f"; echo 1001 >"$f";; esac; ` +
+	`done; done 2>/dev/null`
+
+// restoreCPU gives the files that raiseCPU wrote to the default weight
+// again, unless they no longer hold its odd value, as those of a unit
+// restarted since. A reboot undoes raiseCPU too.
+const restoreCPU = `for f in "$@"; do read -r w <"$f" && case ${f##*.}$w in ` +
+	`shares10001) echo 1024 >"$f";; weight1001) echo 100 >"$f";; esac; done 2>/dev/null`
 
 // regenerateIdentity has the firmware make a new SSH certificate authority
 // and SSH host keys signed by it, a new self-signed HTTPS certificate and a
@@ -615,18 +654,23 @@ const regenerateIdentityCommand = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /et
 	" && rm -f /etc/machine-id && systemd-machine-id-setup" +
 	" && sync"
 
-// hostname sets the hostname, and reads it back.
+// hostname sets the hostname, and checks it.
 func (s *session) hostname(hostname string) error {
 	s.logf("first boot: setting the hostname to %s", hostname)
-	if _, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, hostname)); err != nil {
+	set := fmt.Sprintf(`hostname="%s"`, hostname)
+	out, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, hostname))
+	if err != nil {
 		return fmt.Errorf("setting the hostname: %w", err)
 	}
-	out, err := s.command("ogcli get system/hostname")
-	if err != nil {
-		return fmt.Errorf("reading back the hostname: %w", err)
-	}
-	if !strings.Contains(out, fmt.Sprintf(`hostname="%s"`, hostname)) {
-		return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
+	// ogcli update prints what it leaves, as ogcli get would. Unless that is
+	// the hostname set, ogcli get decides.
+	if !slices.Contains(lines(out), set) {
+		if out, err = s.command("ogcli get system/hostname"); err != nil {
+			return fmt.Errorf("reading back the hostname: %w", err)
+		}
+		if !strings.Contains(out, set) {
+			return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
+		}
 	}
 	s.progress.Hostname = hostname
 	return s.save()

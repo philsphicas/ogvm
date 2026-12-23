@@ -181,6 +181,11 @@ First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PA
 `OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY`, `OGVM_HOSTNAME` and `OGVM_STARTUP_CONFIG` values are
 ignored, with a note; the guest owns its configuration.
 
+The guest is still busy with the rest of its first boot while ogvm provisions it. So ogvm
+gives its own work there, the console's root shell and the firmware's configuration server,
+about ten times the default CPU weight. It changes only the guest's running cgroups, and the
+root shell changes them back as it exits.
+
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
 normalized OM2200 BIOS (see [The OM2200 BIOS](#the-om2200-bios)), every VM's were fixed at
