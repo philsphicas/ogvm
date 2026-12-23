@@ -693,11 +693,14 @@ func TestFailedRecordLogsOut(t *testing.T) {
 }
 
 func TestGettyRestartDuringLogin(t *testing.T) {
-	g := newGuest("Opengear1", false)
-	g.restartsAfterPassword = 1
-	got, _, err := runGuest(t, g, plan, Progress{RootPassword: "Opengear1"})
-	if err != nil || !got.Complete {
-		t.Fatalf("got %v, progress %+v", err, got)
+	// The prompt of a host named last is not login's "Last login: ".
+	for _, hostname := range []string{"om2248-10g", "last"} {
+		g := newGuest("Opengear1", false)
+		g.hostname, g.restartsAfterPassword = hostname, 1
+		got, _, err := runGuest(t, g, plan, Progress{RootPassword: "Opengear1"})
+		if err != nil || !got.Complete {
+			t.Errorf("%s: got %v, progress %+v", hostname, err, got)
+		}
 	}
 }
 

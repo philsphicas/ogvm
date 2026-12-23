@@ -171,8 +171,10 @@ var (
 	// A space or a new line comes before getty's login prompt and login's
 	// password prompt. That tells them from the root prompt of a host named
 	// like edge-login or edge-password, where a read may end.
-	loginPrompt     = regexp.MustCompile(`\slogin: *$`)
-	lastLoginBanner = regexp.MustCompile(`(?i)(^|[\r\n])last login: *$`)
+	loginPrompt = regexp.MustCompile(`\slogin: *$`)
+	// login's banner begins like the prompt of a host named last, but with a
+	// capital letter.
+	lastLoginBanner = regexp.MustCompile(`(^|[\r\n])Last login: *$`)
 	passwordPrompt  = regexp.MustCompile(`(?i)(^|\s)password: *$`)
 	currentPrompt   = regexp.MustCompile(`(?i)current password: *$`)
 	newPrompt       = regexp.MustCompile(`(?i)new password: *$`)
