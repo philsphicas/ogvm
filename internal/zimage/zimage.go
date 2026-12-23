@@ -25,9 +25,10 @@ type Kernel struct {
 
 // Bounds on what a zImage holds; maxName is Linux's PATH_MAX.
 const (
-	maxName      = 4096
-	maxImage     = 256 << 20
-	maxInitramfs = 128 << 20
+	maxName  = 4096
+	maxImage = 256 << 20
+	// MaxInitramfs bounds the initramfs.
+	MaxInitramfs = 128 << 20
 )
 
 var (
@@ -191,8 +192,8 @@ func extractInitramfs(image []byte) ([]byte, error) {
 	if found == nil {
 		return nil, errors.New("the firmware kernel holds no initramfs with an init")
 	}
-	if len(found) > maxInitramfs {
-		return nil, fmt.Errorf("the firmware kernel's initramfs is larger than %d bytes", maxInitramfs)
+	if len(found) > MaxInitramfs {
+		return nil, fmt.Errorf("the firmware kernel's initramfs is larger than %d bytes", MaxInitramfs)
 	}
 	return found, nil
 }

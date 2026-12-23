@@ -589,7 +589,7 @@ func TestSchemaUpgradesOnSave(t *testing.T) {
 
 func TestRemoveRuntimeTemps(t *testing.T) {
 	dir := t.TempDir()
-	for _, name := range []string{".initrd.cpio.123", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {
+	for _, name := range []string{".initrd.cpio.123", ".initrd.json.7", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
 			t.Fatal(err)
 		}

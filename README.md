@@ -442,7 +442,7 @@ provisioning.
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
-| `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. |
+| `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. A CM8100's unpacked initramfs stays in `tmp/`: a boot by the same ogvm uses it again if its SHA256, and that of the signed kernel it came from, are still those recorded with it. |
 
 ogvm prepares a VM only in an empty directory, staging its work inside it and writing
 `vm.json` last. If preparation is interrupted, the next `ogvm run` cleans up its own

@@ -133,7 +133,7 @@ func RemoveTemps(dir string) error { return removeTemps(dir, isTemp) }
 
 // runtimeTemp matches the temporary files of the atomic writes to the
 // runtime directory (fsutil.WriteAtomic).
-var runtimeTemp = regexp.MustCompile(`^\.(attempt\.json|vpd\.bin|initrd\.cpio|machine\.dtb)\.[0-9]+$`)
+var runtimeTemp = regexp.MustCompile(`^\.(attempt\.json|vpd\.bin|initrd\.cpio|initrd\.json|machine\.dtb)\.[0-9]+$`)
 
 // RemoveRuntimeTemps removes the temporary files that interrupted atomic
 // writes left in the runtime directory rundir: an initramfs is tens of MiB.
