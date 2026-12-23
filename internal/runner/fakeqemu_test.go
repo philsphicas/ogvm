@@ -641,13 +641,19 @@ func TestThreeFailedFirstBootsStop(t *testing.T) {
 func TestASlowFirstBootIsExplained(t *testing.T) {
 	const reason = "setting up its configuration takes too long"
 	for _, tc := range []struct {
-		never bool
-		ran   time.Duration
-		want  bool
-	}{{true, configLimit, true}, {true, configLimit - 1, false}, {false, time.Hour, false}} {
-		m := &machine{vm: &vmdir.VM{NeverBooted: tc.never}, ran: tc.ran}
+		never, poweringOff bool
+		ran                time.Duration
+		want               bool
+	}{
+		{never: true, ran: configLimit, want: true},
+		{never: true, ran: configLimit - 1},
+		{ran: time.Hour},
+		// A golden image, after its login prompt.
+		{never: true, poweringOff: true, ran: time.Hour},
+	} {
+		m := &machine{vm: &vmdir.VM{NeverBooted: tc.never}, poweringOff: tc.poweringOff, ran: tc.ran}
 		if got := m.slowFirstBoot(); strings.Contains(got, reason) != tc.want {
-			t.Errorf("never booted %v, ran for %v: %q", tc.never, tc.ran, got)
+			t.Errorf("%+v: got %q", tc, got)
 		}
 	}
 	saved := configLimit

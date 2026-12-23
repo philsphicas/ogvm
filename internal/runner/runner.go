@@ -645,6 +645,9 @@ type machine struct {
 	lock        *os.File
 	// ran is how long the guest ran in the last boot, set as QEMU ends.
 	ran time.Duration
+	// poweringOff: the golden image being made has come to its login prompt
+	// and was asked to power off.
+	poweringOff bool
 	// plan is what first-boot provisioning sets, while it is pending.
 	plan provision.Plan
 	// held is a provisioning session that may have left a root shell on
@@ -917,9 +920,10 @@ var configLimit = 2 * time.Minute
 
 // slowFirstBoot is what to add to the report that the guest restarted: the
 // likely reason, if the VM has never booted and the guest ran long enough
-// for it, or nothing.
+// for it, or nothing. A golden image that is powering off has set up its
+// configuration.
 func (m *machine) slowFirstBoot() string {
-	if !m.vm.NeverBooted || m.ran < configLimit {
+	if !m.vm.NeverBooted || m.ran < configLimit || m.poweringOff {
 		return ""
 	}
 	return ". The firmware restarts when setting up its configuration takes too long, as on a slow or busy host: " +
@@ -1498,11 +1502,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
 	// down, does not report a shutdown in time.
 	var tpmGone <-chan time.Time
-	// poweringOff: the golden image being made was asked to power off,
-	// which it must do by powerOffBy, when poweredOff fires. Its power
-	// button is pressed again every goldenPress meanwhile: a polled
-	// button (CM8100) can miss a press.
-	poweringOff := false
+	// Asked to power off (m.poweringOff), the golden image being made must
+	// do so by powerOffBy, when poweredOff fires. Its power button is
+	// pressed again every goldenPress meanwhile: a polled button (CM8100)
+	// can miss a press.
 	var powerOffBy time.Time
 	var poweredOff <-chan time.Time
 	var press *time.Ticker
@@ -1535,7 +1538,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				}
 				return 0, "", fmt.Errorf("making the golden image: powering it off: %w", err)
 			}
-			poweringOff = true
+			m.poweringOff = true
 			wait := goldenPowerOff
 			if !m.spec.KVM() {
 				wait = goldenPowerOffEmulated
@@ -1614,19 +1617,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			switch {
 			case ctx.Err() != nil:
 				return stop()
-			case m.making && reason == "guest-shutdown" && !poweringOff:
+			case m.making && reason == "guest-shutdown" && !m.poweringOff:
 				disp = ended
 				return 0, "", errors.New("making the golden image: the guest powered off before its first login prompt")
 			case m.making && reason == "guest-reset":
 				// A golden image is what one first boot left.
 				disp = ended
-				why := ""
-				if !poweringOff {
-					// It had not come to its login prompt.
-					why = m.slowFirstBoot()
-				}
 				return 0, "", fmt.Errorf("making the golden image: the guest restarted during its first boot (see the serial log in %s)%s",
-					filepath.Join(r.dir, vmdir.LogsDir), why)
+					filepath.Join(r.dir, vmdir.LogsDir), m.slowFirstBoot())
 			case m.making && reason == "guest-shutdown" && vm.Err() == nil && exited.After(powerOffBy):
 				disp = ended
 				return 0, "", errors.New("making the golden image: the guest did not power off in time")
