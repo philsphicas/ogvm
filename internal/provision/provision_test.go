@@ -1173,6 +1173,16 @@ func TestAddresses(t *testing.T) {
 	if g.state != "login" {
 		t.Fatal(g.state)
 	}
+	// Before the first address, and to read each of the two back.
+	listed := 0
+	for _, command := range g.commands {
+		if command == listConns {
+			listed++
+		}
+	}
+	if listed != 3 {
+		t.Fatalf("listed the connections %d times, want 3", listed)
+	}
 }
 
 func TestAddressesResume(t *testing.T) {

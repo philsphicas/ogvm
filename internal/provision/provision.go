@@ -199,6 +199,9 @@ type session struct {
 	progress Progress
 	record   func(Progress) error
 	logf     func(string, ...any)
+	// conns are the guest's network connections, as the last address's
+	// read-back listed them.
+	conns []connection
 	// shell is true while the console is at a root shell.
 	shell bool
 	// afterPassword is true while waiting for the outcome of a login.
@@ -1181,9 +1184,13 @@ var connID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // address gives a port a static address, and reads it back.
 func (s *session) address(a *Address, factoryStatic string) error {
-	conns, err := s.connections()
-	if err != nil {
-		return err
+	// An address's read-back is the list that the next one starts from.
+	var err error
+	conns := s.conns
+	if conns == nil {
+		if conns, err = s.connections(); err != nil {
+			return err
+		}
 	}
 	addr, mask := a.Prefix.Addr().String(), netmask(a.Prefix.Bits())
 	// The connection to update: the one an interrupted step chose, else one
@@ -1259,6 +1266,7 @@ func (s *session) address(a *Address, factoryStatic string) error {
 	if !given {
 		return errors.New("ogcli does not report it after setting it")
 	}
+	s.conns = conns
 	return nil
 }
 
