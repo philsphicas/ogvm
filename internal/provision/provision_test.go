@@ -53,6 +53,10 @@ type fakeGuest struct {
 	// stalledBanner: a login stalls in its "Last login: " banner until
 	// the next line.
 	stalledBanner bool
+	// asksSize: a login asks for the terminal's size before its shell
+	// prompts. sizeLate: the answer comes too late, and begins the shell's
+	// line; sizeEchoed: the shell has echoed it.
+	asksSize, sizeLate, sizeEchoed bool
 	// quietRefusal: a refused new password only gets the prompt again.
 	quietRefusal bool
 	// conns are the network connections, in ogcli's order.
@@ -338,9 +342,16 @@ func (g *fakeGuest) Write(data []byte) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, b := range data {
+		if b == '\x15' {
+			g.line = ""
+			continue
+		}
 		if b != '\r' {
 			g.line += string([]byte{b})
-			continue
+			// The answer about the terminal's size does not end the line.
+			if g.state != "size" || b != 'R' {
+				continue
+			}
 		}
 		line := g.line
 		g.line = ""
@@ -356,6 +367,22 @@ var commandLine = regexp.MustCompile(`^(.*); printf '\\n%s_%s_END\\n' (OGVM_[0-9
 var exitLine = regexp.MustCompile(`^(?:ogvm=(OGVM_[A-Z2-7]{8}); )?exit$`)
 
 func (g *fakeGuest) prompt() string { return "\r\n" + g.hostname + " login: " }
+
+// openShell ends a login in a root shell, unless it stalls in its banner or
+// first asks for the terminal's size.
+func (g *fakeGuest) openShell() {
+	switch {
+	case g.stalledBanner:
+		g.emit("\r\nLast login: ")
+		g.state = "banner"
+	case g.asksSize:
+		g.emit("\r\n\x1b7\x1b[r\x1b[999;999H\x1b[6n")
+		g.state = "size"
+	default:
+		g.emit("\r\nroot@" + g.hostname + ":~# ")
+		g.state = "shell"
+	}
+}
 
 func (g *fakeGuest) handle(line string) {
 	switch g.state {
@@ -379,6 +406,19 @@ func (g *fakeGuest) handle(line string) {
 	case "banner":
 		g.emit("Mon Dec 14 23:42:44 UTC 2026 on ttyS0\r\nroot@" + g.hostname + ":~# ")
 		g.state = "shell"
+	case "size":
+		if line != usualSize {
+			return
+		}
+		echo := ""
+		if g.sizeLate {
+			g.line = ";80R"
+			if g.sizeEchoed {
+				echo = "\a" + g.line
+			}
+		}
+		g.emit("\x1b8root@" + g.hostname + ":~# " + echo)
+		g.state = "shell"
 	case "wrong-user":
 		g.emit("\r\n\r\nLogin incorrect" + g.prompt())
 		g.state = "login"
@@ -401,12 +441,8 @@ func (g *fakeGuest) handle(line string) {
 			g.emit("\r\nYou are required to change your password immediately (administrator enforced).\r\n" +
 				"Password Requirements:\r\n-> Must be at least 8 characters long\r\nChanging password for root.\r\nEnter current password: ")
 			g.state = "current"
-		case line == g.password && g.stalledBanner:
-			g.emit("\r\nLast login: ")
-			g.state = "banner"
 		case line == g.password:
-			g.emit("\r\nroot@" + g.hostname + ":~# ")
-			g.state = "shell"
+			g.openShell()
 		default:
 			g.emit("\r\n\r\nLogin incorrect" + g.prompt())
 			g.state = "login"
@@ -444,13 +480,7 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		g.password, g.forced = line, false
-		if g.stalledBanner {
-			g.emit("\r\nLast login: ")
-			g.state = "banner"
-			return
-		}
-		g.emit("\r\nroot@" + g.hostname + ":~# ")
-		g.state = "shell"
+		g.openShell()
 	case "passwd-new":
 		if len(line) < g.minLength {
 			g.refusedAnswers++
@@ -966,6 +996,23 @@ func TestStalledBannerLogsOut(t *testing.T) {
 		var open *ShellOpenError
 		if err == nil || errors.As(err, &open) || g.state != "login" {
 			t.Errorf("got %v, guest at %s", err, g.state)
+		}
+	}
+}
+
+func TestLoginAnswersTheSizeQuery(t *testing.T) {
+	for name, set := range map[string]func(*fakeGuest){
+		"in time":          func(*fakeGuest) {},
+		"late":             func(g *fakeGuest) { g.sizeLate = true },
+		"late, and echoed": func(g *fakeGuest) { g.sizeLate, g.sizeEchoed = true, true },
+	} {
+		// After a login, and after the forced password change in one.
+		for _, g := range []*fakeGuest{newGuest(plan.RootPassword, false), newGuest(FactoryPassword, true)} {
+			g.asksSize = true
+			set(g)
+			if got, _, err := runGuest(t, g, plan, Progress{}); err != nil || !got.Complete {
+				t.Errorf("%s: got %v, progress %+v", name, err, got)
+			}
 		}
 	}
 }

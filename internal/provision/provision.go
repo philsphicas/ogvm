@@ -203,6 +203,8 @@ type session struct {
 	shell bool
 	// afterPassword is true while waiting for the outcome of a login.
 	afterPassword bool
+	// answered is true from an answer to sizeQuery to the next line sent.
+	answered bool
 }
 
 // Run provisions the guest on c, which must hold the console from before
@@ -261,9 +263,32 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 }
 
 func (s *session) send(text string) error {
+	if s.answered {
+		// If the answer came too late, this line begins with it.
+		text = killLine + text
+	}
 	_, err := s.c.Write([]byte(text + "\r"))
+	if err == nil {
+		s.answered = false
+	}
 	return err
 }
+
+// sizeQuery is how the firmware's profile asks the terminal of a serial
+// console for its size, before the shell of a login prompts: it sends the
+// cursor far off and asks where it is. It waits 3 seconds for an answer.
+// usualSize is what the shell assumes without one. An answer that comes too
+// late begins the shell's next line, which killLine empties, and what the
+// shell echoes of it follows its prompt (answeredPrompt).
+var (
+	sizeQuery      = regexp.MustCompile(`\x1b\[999;999H\x1b\[6n$`)
+	answeredPrompt = regexp.MustCompile(`root@[^\r\n]*# *(?:[^\s#]*R)?$`)
+)
+
+const (
+	usualSize = "\x1b[24;80R"
+	killLine  = "\x15"
+)
 
 // expect waits for output matching one of patterns and returns its index.
 // Output up to the end of the match is consumed. With nudge, it sends an
@@ -310,6 +335,26 @@ func (s *session) expect(timeout, nudge time.Duration, patterns ...*regexp.Regex
 			}
 		}
 	}
+}
+
+// expectLogin is expect, for what a login comes to. Once the password is
+// sent (afterPassword), it answers sizeQuery, if that comes first.
+func (s *session) expectLogin(patterns ...*regexp.Regexp) (int, error) {
+	if !s.afterPassword {
+		return s.expect(s.t.Step, 0, patterns...)
+	}
+	i, err := s.expect(s.t.Step, 0, append(patterns, sizeQuery)...)
+	if err != nil || i < len(patterns) {
+		return i, err
+	}
+	s.answered = true
+	if _, err := s.c.Write([]byte(usualSize)); err != nil {
+		return -1, err
+	}
+	if n := slices.Index(patterns, shellPrompt); n >= 0 {
+		patterns[n] = answeredPrompt
+	}
+	return s.expect(s.t.Step, 0, patterns...)
 }
 
 // AwaitLoginPrompt waits, for at most timeout, for the console's login
@@ -363,7 +408,7 @@ func (s *session) login(plan Plan) error {
 		// Only after a password can "Last login:" be a banner rather than
 		// a login prompt.
 		s.afterPassword = true
-		i, err := s.expect(s.t.Step, 0, shellPrompt, currentPrompt, loginIncorrect, loginPrompt, passwordPrompt)
+		i, err := s.expectLogin(shellPrompt, currentPrompt, loginIncorrect, loginPrompt, passwordPrompt)
 		s.afterPassword = false
 		if err != nil {
 			// The password was sent: where the console is is unknown.
@@ -498,7 +543,7 @@ func (s *session) forcedChange(password string) error {
 		s.afterPassword = n == len(steps)-1
 		// After a refused new password, the firmware asks for one again
 		// (newPrompt also matches the retype prompt, which comes first).
-		i, err := s.expect(s.t.Step, 0, step.expect, loginIncorrect, loginPrompt, newPrompt)
+		i, err := s.expectLogin(step.expect, loginIncorrect, loginPrompt, newPrompt)
 		s.afterPassword = false
 		if err != nil {
 			err = fmt.Errorf("changing the password: %w", err)
