@@ -482,7 +482,8 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 `ogvm run` is the only reader of the VM's console. It records every boot in `logs/` and
 serves one client at a time on `console.sock`; another client is told the console is
 busy. A client stays attached across guest reboots. While first-boot provisioning uses
-the console, a client sees the output but its input is discarded.
+the console, a client sees the output but its input is discarded. That lasts until the
+login prompt is back, up to some seconds after provisioning is complete.
 
 `ogvm console` is a plain socket client; `socat -,raw,echo=0 UNIX-CONNECT:console.sock`
 works too.

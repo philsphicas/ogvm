@@ -74,7 +74,9 @@ type Progress struct {
 	CrashedStartupConfig, StartupConfigCrash string
 	// IdentityRegenerated: the identity step is done.
 	IdentityRegenerated bool
-	// Complete: every step is done and the console was logged out.
+	// Complete: every step is done and the root shell has ended. Run holds
+	// the console until getty prompts after that, and returns a
+	// ShellOpenError if it does not.
 	Complete bool
 }
 
@@ -246,11 +248,7 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 		err = s.configure(plan)
 	}
 	if err == nil {
-		if err := s.logout(); err != nil {
-			return &ShellOpenError{err}
-		}
-		s.progress.Complete = true
-		return s.save()
+		return s.complete()
 	}
 	// Never leave a root shell behind a failure.
 	var open *ShellOpenError
@@ -599,11 +597,11 @@ func (s *session) configure(plan Plan) error {
 // takes longer.
 //
 // The shell takes the weight back as it exits, even if that is because the
-// console hung up: so before getty's prompt, which confirms the logout. A
-// shell that has something of its own to do as it exits is left to that.
-// It saves no history of this.
+// console hung up, and then says that it ends (sayExit). A shell that has
+// something of its own to do as it exits is left to that. It saves no
+// history of this.
 const prepareShell = `unset HISTFILE; case $(trap) in *EXIT*) ;; *) set --; ` +
-	`trap '` + restoreCPU + `' EXIT; ` + raiseCPU + `;; esac; :`
+	`trap '` + restoreCPU + `; ` + sayExit + `' EXIT; ` + raiseCPU + `;; esac; :`
 
 // guestCgroups is where the guest mounts its cgroups.
 const guestCgroups = "/sys/fs/cgroup"
@@ -627,6 +625,11 @@ const raiseCPU = `for u in system-serial*getty.slice ogconfig-srv.service; do ` 
 // restarted since. A reboot undoes raiseCPU too.
 const restoreCPU = `for f in "$@"; do read -r w <"$f" && case ${f##*.}$w in ` +
 	`shares10001) echo 1024 >"$f";; weight1001) echo 100 >"$f";; esac; done 2>/dev/null`
+
+// sayExit prints the marker that complete gives the shell with its exit, if
+// it did. The shell runs this only once it can no longer stay, as it can
+// after printing "logout".
+const sayExit = `[ -z "$ogvm" ] || printf "\n%s_EXIT\n" "$ogvm"`
 
 // regenerateIdentity has the firmware make a new SSH certificate authority
 // and SSH host keys signed by it, a new self-signed HTTPS certificate and a
@@ -1277,6 +1280,32 @@ func (s *session) logout() error {
 	}
 	s.shell = false
 	return nil
+}
+
+// complete logs out, and records that provisioning is complete as soon as
+// the root shell says that it ends. It returns only once getty prompts,
+// seconds later: with jobs queued, as during the first boot, systemd waits
+// for 5 seconds before it starts one. It hangs up the console first: only
+// then can nothing that the shell started still read what clients type.
+func (s *session) complete() error {
+	marker := "OGVM_" + rand.Text()[:8]
+	if err := s.send("ogvm=" + marker + "; exit"); err != nil {
+		return &ShellOpenError{err}
+	}
+	i, err := s.expect(s.t.Step, 0, loginPrompt, regexp.MustCompile(`\n`+marker+`_EXIT\r?\n`))
+	if err != nil {
+		return &ShellOpenError{fmt.Errorf("the logout was not confirmed: %w", err)}
+	}
+	s.shell, s.progress.Complete = false, true
+	saveErr := s.save()
+	if i == 1 {
+		// Nobody can log in meanwhile, so this is getty's prompt even if
+		// other output follows it.
+		if _, err := s.expect(s.t.Step, 0, regexp.MustCompile(`(^|[\r\n])\S+ login: `)); err != nil {
+			return &ShellOpenError{errors.Join(saveErr, fmt.Errorf("the login prompt did not return: %w", err))}
+		}
+	}
+	return saveErr
 }
 
 // abandonSettle is how long abandon reads what the console has already

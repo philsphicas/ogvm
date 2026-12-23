@@ -111,6 +111,8 @@ type fakeGuest struct {
 	// hostnameKept: ogcli update leaves the hostname as it is;
 	// updateQuiet: it prints nothing.
 	hostnameKept, updateQuiet bool
+	// gettySilent: getty does not prompt after the root shell has exited.
+	gettySilent bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -349,6 +351,10 @@ func (g *fakeGuest) Write(data []byte) (int, error) {
 
 var commandLine = regexp.MustCompile(`^(.*); printf '\\n%s_%s_END\\n' (OGVM_[0-9A-F]+) "\$\?"$`)
 
+// exitLine is how the root shell is told to exit, with complete's marker or
+// without one.
+var exitLine = regexp.MustCompile(`^(?:ogvm=(OGVM_[A-Z2-7]{8}); )?exit$`)
+
 func (g *fakeGuest) prompt() string { return "\r\n" + g.hostname + " login: " }
 
 func (g *fakeGuest) handle(line string) {
@@ -473,12 +479,18 @@ func (g *fakeGuest) handle(line string) {
 			g.state = "passwd-new"
 			return
 		}
-		if line == "exit" {
+		if m := exitLine.FindStringSubmatch(line); m != nil {
 			if g.ignoreLogout {
-				g.emit("root@" + g.hostname + ":~# ")
+				g.emit("logout\r\nThere are stopped jobs.\r\nroot@" + g.hostname + ":~# ")
 				return
 			}
-			g.emit("logout\r\n" + g.prompt())
+			g.emit("logout\r\n")
+			if m[1] != "" && slices.Contains(g.commands, prepareShell) {
+				g.emit("\r\n" + m[1] + "_EXIT\r\n")
+			}
+			if !g.gettySilent {
+				g.emit(g.prompt())
+			}
 			g.state = "login"
 			return
 		}
@@ -700,6 +712,26 @@ func TestUnconfirmedLogoutKeepsTheConsole(t *testing.T) {
 	}
 }
 
+// TestCompleteBeforeGettyPrompts: provisioning is complete once its shell
+// has ended, but keeps the console until getty prompts, whatever follows.
+func TestCompleteBeforeGettyPrompts(t *testing.T) {
+	for getty, released := range map[string]bool{"\r\nog1 login: ": true, "\r\nog1 login: \r\nnet1:dhcp  10.0.2.15/24\r\n": true, "": false} {
+		g := newGuest(FactoryPassword, true)
+		g.gettySilent = true
+		var progress Progress
+		err := Run(g, plan, Progress{}, testTimeouts, func(p Progress) error {
+			if progress = p; p.Complete {
+				g.emit(getty)
+			}
+			return nil
+		}, func(string, ...any) {})
+		var open *ShellOpenError
+		if !progress.Complete || (err == nil) != released || errors.As(err, &open) == released {
+			t.Errorf("getty prints %q: got %v, progress %+v", getty, err, progress)
+		}
+	}
+}
+
 func TestWaitsForTheLoginPrompt(t *testing.T) {
 	g := &fakeGuest{out: make(chan []byte, 16)}
 	_, _, err := runGuest(t, g, plan, Progress{})
@@ -908,8 +940,9 @@ func runGuestFailing(t *testing.T, g *fakeGuest, fail int) (Progress, error) {
 }
 
 func TestFailedRecordsAtAShellLogOut(t *testing.T) {
-	// Records: 1 pending password, 2 password set, 3 hostname set.
-	for _, fail := range []int{2, 3} {
+	// Records: 1 pending password, 2 password set, 3 addresses done,
+	// 4 hostname set, 5 complete.
+	for _, fail := range []int{2, 3, 5} {
 		g := newGuest(FactoryPassword, true)
 		got, err := runGuestFailing(t, g, fail)
 		var open *ShellOpenError
@@ -1696,6 +1729,8 @@ func TestPrepareShell(t *testing.T) {
 		// its exit status.
 		for _, shell := range []struct{ first, last, then string }{
 			{"", "exit", "0"},
+			// complete tells it to exit, and it says that it ends.
+			{"", "ogvm=OGVM_1; exit", "\nOGVM_1_EXIT\n0"},
 			// A signal ends it, as when the console hangs up.
 			{"", "kill -TERM $$", "143"},
 			// It has something of its own to do as it exits.

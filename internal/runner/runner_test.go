@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -20,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -1040,6 +1042,123 @@ func TestProvisioningOutcomesArePublished(t *testing.T) {
 		if _, open := c.err.(*provision.ShellOpenError); (m.held == session) != open {
 			t.Errorf("%s: held %v", c.name, m.held)
 		}
+	}
+}
+
+// TestCompleteProvisioningKeepsTheConsole: provisioning is reported complete
+// before its end, which gives the console back to clients, unless getty did
+// not prompt.
+func TestCompleteProvisioningKeepsTheConsole(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		err  error
+		held bool
+	}{
+		{"getty prompts", nil, false},
+		{"the guest is gone", &provision.ShellOpenError{Err: console.ErrGuestGone}, false},
+		{"getty does not prompt", &provision.ShellOpenError{Err: errors.New("no prompt")}, true},
+	} {
+		r, _ := testRunner(t, map[string]string{})
+		r.publishing = true
+		vm := testVM()
+		vm.Provisioning = vmdir.Provisioning{Complete: true}
+		m := &machine{vm: vm}
+		guestEnd, qemu := net.Pipe()
+		go func() { _, _ = io.Copy(io.Discard, qemu) }()
+		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
+		has := func() bool {
+			_, err := session.Write([]byte("x"))
+			return err == nil
+		}
+		r.finishProvisioning(provisioning{}, m)
+		if !has() {
+			t.Errorf("%s: released before its end", c.name)
+		}
+		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
+		s, err := vmdir.ReadStatus(r.dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if has() != c.held || (m.held == session) != c.held || s.ProvisioningState != vmdir.ProvisioningComplete || s.Provisioning != "complete" {
+			t.Errorf("%s: held %v, status %+v", c.name, m.held, s)
+		}
+		guestEnd.Close()
+	}
+}
+
+// guestShell plays the console of a guest whose provisioning has little left
+// to do: getty, a login and a root shell. Once that has ended, getty prompts
+// when prompt closes.
+func guestShell(conn net.Conn, prompt <-chan struct{}) {
+	in := bufio.NewReader(conn)
+	io.WriteString(conn, "\r\nog1 login: ")
+	_, _ = in.ReadString('\r')
+	io.WriteString(conn, "root\r\nPassword: ")
+	_, _ = in.ReadString('\r')
+	for {
+		io.WriteString(conn, "\r\nroot@og1:~# ")
+		line, err := in.ReadString('\r')
+		if err != nil {
+			return
+		}
+		if typed, ok := strings.CutSuffix(line, "exit\r"); ok {
+			marker := strings.TrimPrefix(strings.TrimSuffix(typed, "; "), "ogvm=")
+			fmt.Fprintf(conn, "logout\r\n\r\n%s_EXIT\r\n", marker)
+			<-prompt
+			io.WriteString(conn, "\r\nog1 login: ")
+			return
+		}
+		// Every other line ends with: MARKER "$?".
+		if words := strings.Fields(line); len(words) > 1 {
+			fmt.Fprintf(conn, "\r\n%s_0_END\r\n", words[len(words)-2])
+		}
+	}
+}
+
+// TestProvisioningIsCompleteBeforeItsEnd: provisioning reports that it is
+// complete once its root shell has ended, and gives its session back once
+// getty prompts. Then there is no more to report.
+func TestProvisioningIsCompleteBeforeItsEnd(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{})
+	savedVM(t, r, func(vm *vmdir.VM) {
+		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
+	})
+	vm, err := vmdir.Load(r.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := &machine{vm: vm, plan: provision.Plan{RootPassword: "Opengear1", Hostname: "og1"}}
+	guestEnd, conn := net.Pipe()
+	defer conn.Close()
+	prompt := make(chan struct{})
+	gettyPrompts := sync.OnceFunc(func() { close(prompt) })
+	defer gettyPrompts()
+	go guestShell(conn, prompt)
+	_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
+	results := r.startProvisioning(m, session)
+	next := func() (provisioning, bool) {
+		select {
+		case res, more := <-results:
+			return res, more
+		case <-time.After(10 * time.Second):
+			t.Fatal("nothing more is reported")
+			return provisioning{}, false
+		}
+	}
+	if res, _ := next(); res.session != nil || res.err != nil || !m.vm.Provisioning.Complete {
+		t.Fatalf("at the shell's end: %+v, provisioning %+v", res, m.vm.Provisioning)
+	}
+	select {
+	case res := <-results:
+		t.Fatalf("before getty's prompt: %+v", res)
+	case <-time.After(100 * time.Millisecond):
+	}
+	gettyPrompts()
+	if res, _ := next(); res.session != session || res.err != nil {
+		t.Fatalf("at getty's prompt: %+v", res)
+	}
+	if res, more := next(); more {
+		t.Fatalf("after its end: %+v", res)
 	}
 }
 
