@@ -47,6 +47,10 @@ type Machine struct {
 	// UplinkMAC the internal uplink's, if the model has one.
 	MACs      []string
 	UplinkMAC string
+	// SpareMAC, if set, is the MAC address of one more network card, joined
+	// to nothing, which an OM2200's kernel finds before the ports' and so
+	// names eth0.
+	SpareMAC string
 	// SerialSockets gives each serial port a listening socket in RunDir,
 	// serial.Socket(n), for the runner's port to connect to; without it,
 	// every port is an empty jack.
@@ -212,6 +216,11 @@ func (m Machine) Args() ([]string, error) {
 			"-kernel", m.Kernel, "-append", m.Append,
 			"-smbios", "type=1,manufacturer=Opengear,product=platypus,sku="+m.Model.Name+",serial="+m.Serial,
 			"-smbios", "type=2,manufacturer=Opengear,product=platypus")
+		if m.SpareMAC != "" {
+			// The kernel gets to the root bus before the ports' buses.
+			args = append(args, "-netdev", fmt.Sprintf("hubport,id=spare,hubid=%d", len(m.Model.Ports)),
+				"-device", "igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x10,mac="+m.SpareMAC)
+		}
 	} else {
 		// The firmware's initramfs mounts the eMMC, mmcblk0: the ogvm
 		// kernel gives the disk that name (see DeviceTree).

@@ -51,11 +51,13 @@ func TestMain(m *testing.M) {
 // may refuse to start the guest (RefuseCont), start it but close QMP before
 // replying (ContNoReply), exit without a shutdown once it has (Crash), or
 // keep it running until it is stopped (Hang) or powers off on the QMP command
-// PowersOffOn, the only one of system_powerdown and send-key that it reacts to.
+// PowersOffOn, the only one of system_powerdown and send-key that it reacts to;
+// or it does not start with the temporary network card (RefuseEth0).
 type fakeBoot struct {
 	Say                                  string
 	Write, MarkGood, RemoveTPM, Poweroff bool
 	RefuseCont, ContNoReply, Crash, Hang bool
+	RefuseEth0                           bool
 	PowersOffOn                          string
 }
 
@@ -98,7 +100,25 @@ func fakeQEMU(args []string) int {
 		return 1
 	}
 	boot := boots[min(n, len(boots)-1)]
-	logf("launch %d", n+1)
+	// The temporary network card needs all of these.
+	all, parts := strings.Join(args, " "), 0
+	for _, part := range []string{" -netdev hubport,id=spare,hubid=3 ",
+		" -device igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x10,mac=", " net.ifnames=0 "} {
+		if strings.Contains(all, part) {
+			parts++
+		}
+	}
+	switch parts {
+	case 0:
+		logf("launch %d", n+1)
+	case 3:
+		logf("launch %d with eth0", n+1)
+		if boot.RefuseEth0 {
+			return 1
+		}
+	default:
+		logf("launch %d with a part of eth0", n+1)
+	}
 	qmp, err := net.Listen("unix", qmpPath)
 	if err != nil {
 		logf("%v", err)
@@ -511,6 +531,40 @@ func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
 	if err != nil || !strings.Contains(log, "platypus_0 keeps its trial; starting it again") ||
 		strings.Count(log, "booting platypus_0") != 2 || strings.Contains(log, "booting platypus_1") {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+// TestTheTemporaryNetworkCard checks which boots have it: those of a new VM on a
+// firmware version that needs it, until that has marked its slot booted. A QEMU
+// that does not start with it starts without, from the same slot.
+func TestTheTemporaryNetworkCard(t *testing.T) {
+	versions := eth0Firmware
+	t.Cleanup(func() { eth0Firmware = versions })
+	last := fakeBoot{Say: "Welcome\n", Poweroff: true}
+	for _, test := range []struct {
+		name, firmware string
+		env            map[string]string
+		boots          []fakeBoot
+		want           string
+	}{
+		{"a first boot and the next", "1.0.0", fresh, []fakeBoot{{Say: "Welcome\n", MarkGood: true}, last}, "launch 1 with eth0, launch 2"},
+		{"another firmware version", "1.0.1", fresh, []fakeBoot{last}, "launch 1"},
+		{"an upgrade", "1.0.0", installed, []fakeBoot{last}, "launch 1"},
+		{"a QEMU that refuses it", "1.0.0", fresh, []fakeBoot{{RefuseEth0: true}, last}, "launch 1 with eth0, launch 2"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			eth0Firmware = []string{test.firmware}
+			_, log, qemu, err := fakeRun(t, test.env, func(vm *vmdir.VM) { vm.NeverBooted = true }, test.boots...)
+			var launches []string
+			for line := range strings.Lines(qemu) {
+				if strings.HasPrefix(line, "launch") {
+					launches = append(launches, strings.TrimSpace(line))
+				}
+			}
+			if got := strings.Join(launches, ", "); err != nil || got != test.want || strings.Contains(log, "booting platypus_1") {
+				t.Errorf("%s, not %s; %v\nlog:\n%s\nQEMU:\n%s", got, test.want, err, log, qemu)
+			}
+		})
 	}
 }
 
