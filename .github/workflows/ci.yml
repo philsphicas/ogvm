@@ -67,13 +67,40 @@ jobs:
 
   image:
     runs-on: ubuntu-latest
+    env:
+      # What publish-image publishes the tested image as: main, or pr-NUMBER.
+      # Nothing for pull requests from forks and from Dependabot, and nothing
+      # at all in a fork or another copy of the repository.
+      TAG: >-
+        ${{ github.repository == 'philsphicas/ogvm' && (github.event_name == 'push' && 'main'
+        || github.event.pull_request.head.repo.full_name == github.repository
+        && github.event.pull_request.user.login != 'dependabot[bot]'
+        && format('pr-{0}', github.event.pull_request.number)) || '' }}
+    outputs:
+      tag: ${{ env.TAG }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the container image
-        run: docker build -f container/Dockerfile -t ogvm:ci .
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          # What ogvm version and the labels say: main, or the pull request
+          # and its newest commit; and the commit built, which for a pull
+          # request is its merge into the base branch.
+          version=main
+          if [ -n "$NUMBER" ]; then version=pr-$NUMBER-${HEAD:0:7}; fi
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          # Without provenance, the image is one manifest, not an index of
+          # several, so that deleting its version from ghcr.io deletes it all.
+          docker build -f container/Dockerfile --build-arg VERSION="$version" --build-arg COMMIT="$GITHUB_SHA" \
+            --label org.opencontainers.image.version="$version" \
+            --label org.opencontainers.image.revision="$GITHUB_SHA" \
+            --provenance=false -t ogvm:ci .
       - name: Smoke test
         run: |
-          docker run --rm ogvm:ci version
+          test "$(docker run --rm ogvm:ci version)" = "$(printf 'ogvm %s\ncommit %s' "$VERSION" "$GITHUB_SHA")"
           # The release lists the image's OS packages this way.
           docker run --rm --entrypoint rpm ogvm:ci -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' | grep -q '^swtpm '
           # Without a model, an empty VM directory is refused with advice.
@@ -114,6 +141,91 @@ jobs:
           if docker run --rm -v "$PWD/fake/other.raucb:/other.raucb:ro" -e OGVM_MODEL=CM8148-10G \
             -e OGVM_FIRMWARE=/other.raucb ogvm-fake:ci 2>err.txt; then exit 1; fi
           grep 'OGVM_FIRMWARE names another bundle' err.txt
+      # For publish-image, which takes it by its ID: the very image that
+      # passed the tests above.
+      - name: Save the image
+        if: env.TAG
+        run: docker save -o image.tar ogvm:ci
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        if: env.TAG
+        with:
+          name: image
+          path: image.tar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+          overwrite: true
+
+  # Publishes the tested image as ghcr.io/OWNER/ogvm:pr-NUMBER or :main, never
+  # as latest or a version, which only the release workflows move. It is the
+  # only job here whose token may write packages, and it does not run the image.
+  publish-image:
+    needs: image
+    if: needs.image.outputs.tag
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      pull-requests: read
+    # One at a time for a tag, with the deletion in delete-image.yml. All of
+    # them wait: by default, a newer job would cancel the one waiting.
+    concurrency:
+      group: image-${{ needs.image.outputs.tag }}
+      queue: max
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.image.outputs.artifact }}
+      - name: Publish the image
+        # Explicitly bash: -e and pipefail.
+        shell: bash
+        env:
+          TAG: ${{ needs.image.outputs.tag }}
+          HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image=ghcr.io/${GITHUB_REPOSITORY,,}:$TAG
+          # A newer commit has a run of its own, whose image this one must
+          # not replace; and a closed pull request's image is deleted.
+          if [ "$TAG" = main ]; then
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          else
+            newest=$(gh api "repos/$GITHUB_REPOSITORY/pulls/${TAG#pr-}" --jq 'select(.state == "open") | .head.sha')
+          fi
+          if [ "$newest" != "$HEAD" ]; then
+            echo "Not published: $TAG has a newer commit than $HEAD, or is closed." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          docker load -i image.tar
+          docker tag ogvm:ci "$image"
+          printf '%s\n' "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          # ghcr.io keeps the image that a push replaces, without a tag. Only
+          # one that has no other tag now is deleted: never a release's.
+          versions=users/$GITHUB_REPOSITORY_OWNER/packages/container/ogvm/versions
+          replaced=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"$TAG\"]) | .id")
+          docker push "$image"
+          for id in $replaced; do
+            # The API may lag behind the push.
+            for wait in 5 10 20 40; do
+              sleep "$wait"
+              untagged=$(gh api "$versions/$id" --jq '.metadata.container.tags == []') || continue
+              if [ "$untagged" = true ] && gh api -X DELETE "$versions/$id"; then
+                echo "deleted the replaced image (version $id)"
+                continue 2
+              fi
+            done
+            # As after a push of the same image, which keeps its version.
+            echo "::warning::version $id was not deleted: it still has the tag $TAG, or the API refused"
+          done
+          {
+            echo '```sh'
+            echo "docker pull $image"
+            echo '```'
+            echo
+            docker image inspect "$image" --format \
+              '`ogvm version`: {{with .Config.Labels}}{{index . "org.opencontainers.image.version"}}, commit {{index . "org.opencontainers.image.revision"}}{{end}}'
+          } >>"$GITHUB_STEP_SUMMARY"
 
   examples:
     runs-on: ubuntu-latest

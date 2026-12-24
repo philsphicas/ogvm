@@ -1,0 +1,55 @@
+name: Delete a closed pull request's image
+
+# CI publishes the image of a pull request as ghcr.io/OWNER/ogvm:pr-NUMBER
+# (publish-image in ci.yml). It goes when the pull request is closed or merged.
+
+# pull_request_target, since pull_request workflows do not run for a pull
+# request with conflicts. This runs main's version of this file, and nothing
+# from the pull request.
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  delete-image:
+    # The others have no image, as in TAG in ci.yml.
+    if: >-
+      github.repository == 'philsphicas/ogvm'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      pull-requests: read
+    # After a publish-image that is still running for the pull request.
+    concurrency:
+      group: image-pr-${{ github.event.pull_request.number }}
+      queue: max
+    steps:
+      - name: Delete the image
+        # Explicitly bash: -e and pipefail.
+        shell: bash
+        env:
+          NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          versions=users/$GITHUB_REPOSITORY_OWNER/packages/container/ogvm/versions
+          # The API may lag behind a push that has just finished.
+          for wait in 0 10 30; do
+            sleep "$wait"
+            state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .state)
+            if [ "$state" != closed ]; then
+              echo "the pull request is $state again: its image stays"
+              exit 0
+            fi
+            # Only an image that has this tag and no other: never a release's.
+            ids=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"pr-$NUMBER\"]) | .id")
+            if [ -n "$ids" ]; then break; fi
+          done
+          if [ -z "$ids" ]; then echo "there is no image pr-$NUMBER"; fi
+          for id in $ids; do
+            gh api -X DELETE "$versions/$id"
+            echo "deleted pr-$NUMBER (version $id)"
+          done

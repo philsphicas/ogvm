@@ -938,6 +938,21 @@ latest. Only a digest that a release tag published can be promoted; pre-release 
 (`vX.Y.Z-PRE`) are published but never become `candidate` or promoted. Pin images by
 digest.
 
+**Test images.** CI also publishes the image of `main`, as `main`, and that of each open pull
+request from a branch of this repository (except Dependabot's), as `pr-NUMBER`, once the image
+has passed its tests:
+
+```sh
+docker pull ghcr.io/philsphicas/ogvm:main        # or :pr-NUMBER
+```
+
+These images are public, as the releases are, but only for testing: the next push replaces
+one, a pull request's is deleted when it is closed, and none is ever promoted. `ogvm version`
+says what is in one: `main`, or the pull request and its newest commit, as in `pr-77-9856ae8`,
+and the commit that was built, which for a pull request is GitHub's merge of it into its base
+branch. A pull request can only use QEMU builds and kernels that are already released, since
+the image build downloads them.
+
 ## License
 
 MIT; see [LICENSE](LICENSE). The container image also contains QEMU, SeaBIOS, Linux kernels
