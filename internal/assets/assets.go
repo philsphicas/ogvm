@@ -1,4 +1,4 @@
-// Package assets finds and checks ogvm's read-only assets: its QEMU build,
+// Package assets finds and checks ogvm's read-only assets: its QEMU builds,
 // the OM2200 BIOS and the CM8100 ogvm kernels. They are installed in an
 // asset store, which ogvm never writes, and are pinned by SHA256 in
 // assets.txt.
@@ -20,6 +20,7 @@ import (
 	"syscall"
 
 	"github.com/philsphicas/ogvm/internal/fsutil"
+	"github.com/philsphicas/ogvm/internal/model"
 )
 
 //go:embed assets.txt
@@ -49,11 +50,12 @@ type Kernel struct {
 	Release, URL, SHA256 string
 }
 
-// Pins are the assets this ogvm knows. Every run uses the last QEMU build
-// and, for each firmware kernel release, the last kernel; new VMs use the
-// last BIOS, which they keep.
+// Pins are the assets this ogvm knows. Every run uses its platform's QEMU
+// build and, for each firmware kernel release, the last kernel; new VMs use
+// the last BIOS, which they keep.
 type Pins struct {
-	QEMU    []QEMUBuild
+	// QEMU is every platform's QEMU build. They can be the same.
+	QEMU    map[model.Platform]QEMUBuild
 	BIOS    []BIOS
 	Kernels []Kernel
 }
@@ -77,6 +79,9 @@ func Pinned() Pins {
 
 func parsePins(text string) (Pins, error) {
 	var p Pins
+	// named is the ID of each platform's QEMU build, and builds are those
+	// that a line gives the URL and SHA256s of.
+	named, builds := map[model.Platform]string{}, map[string]QEMUBuild{}
 	for n, line := range strings.Split(text, "\n") {
 		fields := strings.Fields(line)
 		if len(fields) == 0 || strings.HasPrefix(fields[0], "#") {
@@ -84,13 +89,21 @@ func parsePins(text string) (Pins, error) {
 		}
 		bad := fmt.Errorf("assets.txt line %d is invalid", n+1)
 		switch {
-		case fields[0] == "qemu" && len(fields) == 5:
-			b := QEMUBuild{ID: fields[1], URL: fields[2], ArchiveSHA256: fields[3], ManifestSHA256: fields[4]}
-			if !buildPattern.MatchString(b.ID) || !strings.HasPrefix(b.URL, "https://") ||
+		case fields[0] == "qemu" && (len(fields) == 3 || len(fields) == 6):
+			platform, id := model.Platform(fields[1]), fields[2]
+			if _, ok := model.SpecFor(platform); !ok || named[platform] != "" || !buildPattern.MatchString(id) {
+				return p, bad
+			}
+			named[platform] = id
+			if len(fields) == 3 {
+				continue
+			}
+			b := QEMUBuild{ID: id, URL: fields[3], ArchiveSHA256: fields[4], ManifestSHA256: fields[5]}
+			if _, again := builds[id]; again || !strings.HasPrefix(b.URL, "https://") ||
 				!sha256Pattern.MatchString(b.ArchiveSHA256) || !sha256Pattern.MatchString(b.ManifestSHA256) {
 				return p, bad
 			}
-			p.QEMU = append(p.QEMU, b)
+			builds[id] = b
 		case fields[0] == "bios" && len(fields) == 4:
 			b := BIOS{Name: fields[1], URL: fields[2], SHA256: fields[3]}
 			if !namePattern.MatchString(b.Name) || !strings.HasPrefix(b.URL, "https://") || !sha256Pattern.MatchString(b.SHA256) {
@@ -107,14 +120,26 @@ func parsePins(text string) (Pins, error) {
 			return p, bad
 		}
 	}
-	if len(p.QEMU) == 0 || len(p.BIOS) == 0 || len(p.Kernels) == 0 {
-		return p, errors.New("assets.txt must pin a QEMU build, a BIOS and a kernel")
+	p.QEMU = map[model.Platform]QEMUBuild{}
+	for _, platform := range model.Platforms() {
+		id := named[platform]
+		if id == "" {
+			return p, fmt.Errorf("assets.txt names no QEMU build for %s", platform)
+		}
+		b, ok := builds[id]
+		if !ok {
+			return p, fmt.Errorf("assets.txt names the QEMU build %s for %s, but no line has its URL and SHA256s", id, platform)
+		}
+		p.QEMU[platform] = b
+	}
+	if len(p.BIOS) == 0 || len(p.Kernels) == 0 {
+		return p, errors.New("assets.txt must pin a BIOS and a kernel")
 	}
 	return p, nil
 }
 
-// CurrentQEMU is the QEMU build every run uses.
-func (p Pins) CurrentQEMU() QEMUBuild { return p.QEMU[len(p.QEMU)-1] }
+// CurrentQEMU is the QEMU build every run of a VM of platform uses.
+func (p Pins) CurrentQEMU(platform model.Platform) QEMUBuild { return p.QEMU[platform] }
 
 // CurrentBIOS is the BIOS new VMs use.
 func (p Pins) CurrentBIOS() BIOS { return p.BIOS[len(p.BIOS)-1] }

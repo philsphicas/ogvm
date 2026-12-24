@@ -1,4 +1,4 @@
-# ogvm's base image: ogvm, its pinned QEMU build, the OM2200 BIOS and the
+# ogvm's base image: ogvm, its pinned QEMU builds, the OM2200 BIOS and the
 # CM8100 ogvm kernels (a read-only, hash-checked asset store in
 # /usr/share/ogvm), and the programs ogvm runs. It holds no firmware: mount a bundle and name it with
 # OGVM_FIRMWARE, or build a firmware image FROM this one.

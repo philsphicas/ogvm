@@ -9,12 +9,19 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/philsphicas/ogvm/internal/model"
 )
 
 func TestPinnedParses(t *testing.T) {
 	p := Pinned()
-	if p.CurrentQEMU().ID == "" || p.CurrentBIOS().SHA256 == "" || len(p.KernelReleases()) == 0 {
+	if p.CurrentBIOS().SHA256 == "" || len(p.KernelReleases()) == 0 {
 		t.Fatalf("%+v", p)
+	}
+	for _, platform := range model.Platforms() {
+		if p.CurrentQEMU(platform).ManifestSHA256 == "" {
+			t.Errorf("%s: %+v", platform, p.QEMU)
+		}
 	}
 }
 
@@ -33,18 +40,63 @@ func TestPinnedBIOS(t *testing.T) {
 	}
 }
 
+// Lines of pins that parse, in which the platforms share a QEMU build.
+var (
+	aSum       = strings.Repeat("a", 64)
+	om2200Line = "qemu om2200 9.2.4-0123456789ab https://q " + aSum + " " + aSum + "\n"
+	cm8100Line = "qemu cm8100 9.2.4-0123456789ab\n"
+	otherLines = "bios b https://b " + aSum + "\nkernel 6.6.84-og https://k/1 " + aSum + "\n"
+)
+
 func TestParsePinsRejects(t *testing.T) {
-	sum := strings.Repeat("a", 64)
-	for _, text := range []string{
-		"",
-		"qemu 9.2.4-0123456789ab https://x " + sum + " " + sum,
-		"bios b https://x " + sum,
-		"qemu 9.2.4 https://x " + sum + " " + sum + "\nbios b https://x " + sum,
-		"qemu 9.2.4-0123456789ab http://x " + sum + " " + sum + "\nbios b https://x " + sum,
-		"other line",
+	for _, tc := range []struct{ text, want string }{
+		{"", "names no QEMU build for"},
+		{om2200Line + otherLines, "names no QEMU build for cm8100"},
+		{strings.Replace(om2200Line, "om2200", "cm8100", 1) + otherLines, "names no QEMU build for om2200"},
+		// A build whose URL and SHA256s no line has, or two.
+		{om2200Line + "qemu cm8100 10.0.16-0123456789ab\n" + otherLines, "names the QEMU build 10.0.16-0123456789ab for cm8100, but no line has"},
+		{om2200Line + strings.Replace(om2200Line, "om2200", "cm8100", 1) + otherLines, "line 2 is invalid"},
+		// A platform with two builds, an unknown one, and none.
+		{om2200Line + cm8100Line + "qemu cm8100 10.0.16-0123456789ab https://r " + aSum + " " + aSum + "\n" + otherLines, "line 3 is invalid"},
+		{om2200Line + cm8100Line + "qemu cm7100 9.2.4-0123456789ab\n" + otherLines, "line 3 is invalid"},
+		{strings.Replace(om2200Line, " om2200", "", 1) + cm8100Line + otherLines, "line 1 is invalid"},
+		{strings.Replace(om2200Line, "-0123456789ab", "", 1) + cm8100Line + otherLines, "line 1 is invalid"},
+		{strings.Replace(om2200Line, "https:", "http:", 1) + cm8100Line + otherLines, "line 1 is invalid"},
+		{om2200Line + cm8100Line, "must pin a BIOS and a kernel"},
+		{"other line\n" + om2200Line + cm8100Line + otherLines, "line 1 is invalid"},
 	} {
-		if _, err := parsePins(text); err == nil {
-			t.Errorf("accepted %q", text)
+		if _, err := parsePins(tc.text); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%q: got %v, want %q", tc.text, err, tc.want)
+		}
+	}
+}
+
+// Each platform's VMs run on the QEMU build its line names. The platforms can
+// share one, which either line may describe.
+func TestCurrentQEMU(t *testing.T) {
+	const id = "10.0.16-ba9876543210"
+	b, c := strings.Repeat("b", 64), strings.Repeat("c", 64)
+	one := QEMUBuild{ID: "9.2.4-0123456789ab", URL: "https://q", ArchiveSHA256: aSum, ManifestSHA256: aSum}
+	other := QEMUBuild{ID: id, URL: "https://r", ArchiveSHA256: b, ManifestSHA256: c}
+	otherCM8100 := "qemu cm8100 " + id + " https://r " + b + " " + c + "\n"
+	for _, tc := range []struct {
+		qemu           string
+		om2200, cm8100 QEMUBuild
+	}{
+		{om2200Line + cm8100Line, one, one},
+		{om2200Line + otherCM8100, one, other},
+		{otherCM8100 + om2200Line, one, other},
+		{"qemu om2200 " + id + "\n" + otherCM8100, other, other},
+	} {
+		p, err := parsePins(tc.qemu + otherLines)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := p.CurrentQEMU(model.OM2200); got != tc.om2200 {
+			t.Errorf("%q: an OM2200 gets %+v", tc.qemu, got)
+		}
+		if got := p.CurrentQEMU(model.CM8100); got != tc.cm8100 {
+			t.Errorf("%q: a CM8100 gets %+v", tc.qemu, got)
 		}
 	}
 }
@@ -208,8 +260,8 @@ func TestKernel(t *testing.T) {
 
 func TestCurrentKernel(t *testing.T) {
 	a, b, c := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
-	p, err := parsePins("qemu 9.2.4-0123456789ab https://x " + a + " " + a + "\nbios b https://x " + a +
-		"\nkernel 6.6.84-og https://k/1 " + a + "\nkernel 6.18.33-og https://k/2 " + b + "\nkernel 6.6.84-og https://k/3 " + c + "\n")
+	pins := om2200Line + cm8100Line + otherLines
+	p, err := parsePins(pins + "kernel 6.18.33-og https://k/2 " + b + "\nkernel 6.6.84-og https://k/3 " + c + "\n")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +275,7 @@ func TestCurrentKernel(t *testing.T) {
 		t.Fatal(got)
 	}
 	for _, line := range []string{"kernel 6.6.84 https://k " + a, "kernel 6.6.84-og http://k " + a, "kernel 6.6.84-og https://k x"} {
-		if _, err := parsePins("qemu 9.2.4-0123456789ab https://x " + a + " " + a + "\nbios b https://x " + a + "\n" + line + "\n"); err == nil {
+		if _, err := parsePins(pins + line + "\n"); err == nil {
 			t.Errorf("accepted %q", line)
 		}
 	}

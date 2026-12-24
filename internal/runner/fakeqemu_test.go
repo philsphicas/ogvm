@@ -339,7 +339,7 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	wrapper := func(fake string) []byte {
 		return fmt.Appendf(nil, "#!/bin/sh\nOGVM_FAKE=%s exec %s \"$@\"\n", fake, shellQuote(exe))
 	}
-	store, pins := testStoreWith(t, map[string][]byte{"qemu-system-x86_64": wrapper("qemu")})
+	store, pins := testStoreWith(t, model.OM2200, map[string][]byte{"qemu-system-x86_64": wrapper("qemu")})
 	bin := t.TempDir()
 	writeFile(t, filepath.Join(bin, "swtpm"), wrapper("swtpm"), 0o755)
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
@@ -445,20 +445,21 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 	}
 }
 
-// A VM that last used another QEMU build runs on this ogvm's, which it
-// records before the guest starts, once; its BIOS is still its own.
+// A VM that last used another QEMU build, here the other platform's, runs on
+// this ogvm's, which it records before the guest starts, once; its BIOS is
+// still its own.
 func TestAVMRunsOnThisOgvmsQEMU(t *testing.T) {
 	var build string
 	dir, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) {
 		build = vm.Assets.QEMU
-		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = "9.2.4-ffffffffffff", strings.Repeat("1", 64)
+		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = otherBuild.ID, otherBuild.ManifestSHA256
 	}, fakeBoot{Say: "Welcome\n", MarkGood: true}, fakeBoot{Say: "Welcome\n", Poweroff: true})
-	want := "running on this ogvm's QEMU build " + build + "; the VM last used 9.2.4-ffffffffffff"
+	want := "running on this ogvm's QEMU build " + build + "; the VM last used " + otherBuild.ID
 	if err != nil || strings.Count(log, want) != 1 || strings.Count(qemu, "launch") != 2 || strings.Count(qemu, "cont, tpm_initialized true, qemu "+build) != 2 {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
 	vm, err := vmdir.Load(dir)
-	if err != nil || vm.Assets.QEMU != build || vm.Assets.QEMUManifestSHA256 != pinnedAssets().CurrentQEMU().ManifestSHA256 {
+	if err != nil || vm.Assets.QEMU != build || vm.Assets.QEMUManifestSHA256 != pinnedAssets().CurrentQEMU(model.OM2200).ManifestSHA256 {
 		t.Fatalf("vm.json: %+v, %v", vm, err)
 	}
 	if status, err := vmdir.ReadStatus(dir); err != nil || status.QEMU != build {

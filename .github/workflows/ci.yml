@@ -88,6 +88,11 @@ jobs:
           if docker run --rm -e OGVM_MODEL=CM8148-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi
           grep 'preparing /data: CM8148-10G' err.txt
           grep 'OGVM_FIRMWARE: open /missing.raucb' err.txt
+          # The image carries the QEMU build of each platform, a shared one
+          # once, and no other.
+          builds=$(awk '$1 == "qemu" { print $3 }' internal/assets/assets.txt | sort -u)
+          test -n "$builds"
+          test "$(docker run --rm --entrypoint ls ogvm:ci -A /usr/share/ogvm/qemu | sort)" = "$builds"
           # The image carries every pinned ogvm kernel.
           sums=$(awk '$1 == "kernel" { print $4 }' internal/assets/assets.txt)
           test -n "$sums"

@@ -733,12 +733,17 @@ CM8100 ogvm kernels (from [ogvm-kernels](https://github.com/philsphicas/ogvm-ker
 for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only asset store
 that ogvm checks against the SHA256s pinned in
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. Every VM runs
-on the image's QEMU and, on a CM8100, boots the image's kernel for its firmware kernel's
-release, whatever it used before: the versioned machine types (`pc-q35-8.2`,
+on the image's QEMU for its platform and, on a CM8100, boots the image's kernel for its
+firmware kernel's release, whatever it used before: the versioned machine types (`pc-q35-8.2`,
 `virt-8.2,highmem=off`) fix the hardware the guest sees, and nothing measures the kernel.
 An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-bios)).
 `vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
 boot on another QEMU build or kernel logs it.
+
+In `assets.txt`, each platform names its QEMU build; they can be the same, and the image then
+holds that build once. They may differ because only a CM8100, which is emulated, gets faster
+with a QEMU that emulates faster. An OM2200 runs under KVM and gains nothing from it, so it
+can stay on a build it is known to run well on.
 
 ### The OM2200 BIOS
 

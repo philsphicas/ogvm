@@ -24,15 +24,20 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
+// otherBuild is this ogvm's QEMU build, in tests with a testStore, for the
+// platform that the store is not for. The store does not have it.
+var otherBuild = assets.QEMUBuild{ID: "9.2.4-ffffffffffff", URL: "https://q", ArchiveSHA256: strings.Repeat("0", 64), ManifestSHA256: strings.Repeat("1", 64)}
+
 // testStore is an asset store with a QEMU build of the host's qemu-img and
-// qemu-io, and a BIOS, as the VM test assets pins them.
-func testStore(t *testing.T) (assets.Store, vmdir.Assets) {
+// qemu-io, this ogvm's for platform, and a BIOS, as the VM test assets pins
+// them.
+func testStore(t *testing.T, platform model.Platform) (assets.Store, vmdir.Assets) {
 	t.Helper()
-	return testStoreWith(t, nil)
+	return testStoreWith(t, platform, nil)
 }
 
 // testStoreWith is testStore with the QEMU build's bin also holding bins.
-func testStoreWith(t *testing.T, bins map[string][]byte) (assets.Store, vmdir.Assets) {
+func testStoreWith(t *testing.T, platform model.Platform, bins map[string][]byte) (assets.Store, vmdir.Assets) {
 	t.Helper()
 	store := assets.Store{Dir: t.TempDir()}
 	pins := vmdir.Assets{QEMU: "9.2.4-0123456789ab"}
@@ -62,9 +67,12 @@ func testStoreWith(t *testing.T, bins map[string][]byte) (assets.Store, vmdir.As
 	bios := []byte("bios")
 	pins.BIOSSHA256 = fmt.Sprintf("%x", sha256.Sum256(bios))
 	writeFile(t, filepath.Join(store.Dir, "bios", pins.BIOSSHA256+".bin"), bios, 0o444)
-	// The build is this ogvm's.
+	// The build is this ogvm's for platform.
 	useAssets(t, func(p *assets.Pins) {
-		p.QEMU = []assets.QEMUBuild{{ID: pins.QEMU, URL: "https://q", ArchiveSHA256: strings.Repeat("0", 64), ManifestSHA256: pins.QEMUManifestSHA256}}
+		for _, other := range model.Platforms() {
+			p.QEMU[other] = otherBuild
+		}
+		p.QEMU[platform] = assets.QEMUBuild{ID: pins.QEMU, URL: "https://q", ArchiveSHA256: strings.Repeat("0", 64), ManifestSHA256: pins.QEMUManifestSHA256}
 	})
 	return store, pins
 }
@@ -76,7 +84,7 @@ func useAssets(t *testing.T, change func(*assets.Pins)) {
 	saved := pinnedAssets
 	t.Cleanup(func() { pinnedAssets = saved })
 	p := saved()
-	p.QEMU, p.BIOS, p.Kernels = slices.Clone(p.QEMU), slices.Clone(p.BIOS), slices.Clone(p.Kernels)
+	p.QEMU, p.BIOS, p.Kernels = maps.Clone(p.QEMU), slices.Clone(p.BIOS), slices.Clone(p.Kernels)
 	change(&p)
 	pinnedAssets = func() assets.Pins { return p }
 }
@@ -148,7 +156,7 @@ func TestPrepareClone(t *testing.T) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		t.Skip(err)
 	}
-	store, pins := testStore(t)
+	store, pins := testStore(t, model.OM2200)
 	golden := testGolden(t, pins, nil)
 	// Read-only, as when it is mounted so.
 	for _, path := range []string{vmdir.DiskFile, vmdir.VMFile, vmdir.LockFile, filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile), vmdir.TPMDir, "."} {
@@ -247,7 +255,7 @@ func TestPrepareCloneRefuses(t *testing.T) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		t.Skip(err)
 	}
-	store, pins := testStore(t)
+	store, pins := testStore(t, model.OM2200)
 	other := strings.Repeat("1", 64)
 	for name, tc := range map[string]struct {
 		change func(vm *vmdir.VM)
@@ -339,7 +347,7 @@ func TestPrepareCloneRefuses(t *testing.T) {
 }
 
 func TestGoldenNeedsAnEmptyDirectoryOrAClone(t *testing.T) {
-	_, pins := testStore(t)
+	_, pins := testStore(t, model.OM2200)
 	vm := testGolden(t, pins, func(vm *vmdir.VM) { vm.Golden = nil })
 	r, _ := testRunner(t, map[string]string{config.EnvGolden: "/golden"})
 	r.dir = vm
@@ -352,7 +360,7 @@ func TestPrepareCloneSettings(t *testing.T) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		t.Skip(err)
 	}
-	store, pins := testStore(t)
+	store, pins := testStore(t, model.OM2200)
 	bundle := filepath.Join(t.TempDir(), "firmware.raucb")
 	writeFile(t, bundle, []byte("the golden image's bundle"), 0o444)
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte("the golden image's bundle")))
@@ -405,7 +413,7 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	if err := tool.Require(disk.HostTools...); err != nil {
 		t.Skip(err)
 	}
-	store, pins := testStore(t)
+	store, pins := testStore(t, model.CM8100)
 	kernel := []byte("ogvm kernel")
 	ksum := fmt.Sprintf("%x", sha256.Sum256(kernel))
 	writeFile(t, filepath.Join(store.Dir, "kernels", ksum+".zImage"), kernel, 0o444)
@@ -448,19 +456,19 @@ func TestPrepareCM8100Clone(t *testing.T) {
 	if entries, _ := os.ReadDir(r.dir); len(entries) != 0 {
 		t.Fatalf("a refused clone left %v", entries)
 	}
-	// A golden image made on another QEMU build, which booted another
-	// kernel for the release: its clones run on this ogvm's, and start with
-	// the golden image's record.
+	// A golden image made on another QEMU build, here the other platform's,
+	// which booted another kernel for the release: its clones run on this
+	// ogvm's, and start with the golden image's record.
 	other := map[string]string{"6.18.33-og": strings.Repeat("1", 64)}
 	golden = testGoldenOf(t, "CM8148-10G", pins, func(vm *vmdir.VM) {
 		cm(other)(vm)
-		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = "9.2.4-ffffffffffff", strings.Repeat("1", 64)
+		vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256 = otherBuild.ID, otherBuild.ManifestSHA256
 	})
 	r, _ = testRunner(t, map[string]string{config.EnvGolden: golden})
 	r.store = store
 	vm, err = r.prepareClone(context.Background())
 	r.golden.Close()
-	if err != nil || !maps.Equal(vm.Assets.Kernels, other) || vm.Assets.QEMU != "9.2.4-ffffffffffff" {
+	if err != nil || !maps.Equal(vm.Assets.Kernels, other) || vm.Assets.QEMU != otherBuild.ID {
 		t.Fatalf("another QEMU and kernel: %+v, %v", vm, err)
 	}
 	// A release this ogvm has no kernel for.
