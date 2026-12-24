@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/disk"
@@ -48,15 +50,17 @@ func TestMain(m *testing.M) {
 // then resets, or with Poweroff powers off. Instead, QEMU
 // may refuse to start the guest (RefuseCont), start it but close QMP before
 // replying (ContNoReply), exit without a shutdown once it has (Crash), or
-// keep it running until it is stopped (Hang).
+// keep it running until it is stopped (Hang) or powers off on the QMP command
+// PowersOffOn, the only one of system_powerdown and send-key that it reacts to.
 type fakeBoot struct {
 	Say                                  string
 	Write, MarkGood, RemoveTPM, Poweroff bool
 	RefuseCont, ContNoReply, Crash, Hang bool
+	PowersOffOn                          string
 }
 
 func fakeQEMU(args []string) int {
-	var qmpPath, consolePath, name string
+	var qmpPath, consolePath, tpmPath, name string
 	for i := 0; i+1 < len(args); i++ {
 		switch v := args[i+1]; {
 		case args[i] == "-name":
@@ -69,6 +73,8 @@ func fakeQEMU(args []string) int {
 					consolePath = p
 				}
 			}
+		case args[i] == "-chardev" && strings.HasPrefix(v, "socket,id=chrtpm,path="):
+			tpmPath = strings.TrimPrefix(v, "socket,id=chrtpm,path=")
 		}
 	}
 	dir := filepath.Dir(filepath.Dir(qmpPath))
@@ -126,15 +132,24 @@ func fakeQEMU(args []string) int {
 		send(map[string]any{"event": "SHUTDOWN", "data": map[string]any{"guest": reason != "host-qmp-system-powerdown", "reason": reason},
 			"timestamp": map[string]int64{"seconds": time.Now().Unix()}})
 		logf("shutdown %s", reason)
+		if boot.PowersOffOn != "" {
+			// Then QEMU stops its software TPM.
+			if c, err := net.Dial("unix", tpmPath); err == nil {
+				_, _ = io.WriteString(c, "shutdown")
+			}
+		}
 		conn.Close()
 		os.Exit(0)
 	}
 	send(map[string]any{"QMP": map[string]any{"version": map[string]any{}, "capabilities": []string{}}})
+	// up is closed once a guest that waits to be powered off has booted.
+	up := make(chan struct{})
 	requests := bufio.NewScanner(conn)
 	for requests.Scan() {
 		var request struct {
-			Execute string `json:"execute"`
-			ID      any    `json:"id"`
+			Execute   string          `json:"execute"`
+			Arguments json.RawMessage `json:"arguments"`
+			ID        any             `json:"id"`
 		}
 		if json.Unmarshal(requests.Bytes(), &request) != nil {
 			continue
@@ -200,13 +215,31 @@ func fakeQEMU(args []string) int {
 				case boot.Hang:
 					logf("running")
 					return
+				case boot.PowersOffOn != "":
+					close(up)
+					return
 				}
 				if boot.Poweroff {
 					shutdown("guest-shutdown")
 				}
 				shutdown("guest-reset")
 			}()
-		case "system_powerdown", "quit":
+		case "system_powerdown", "send-key":
+			var key struct {
+				Keys []struct{ Type, Data string } `json:"keys"`
+			}
+			if request.Execute == "send-key" && (json.Unmarshal(request.Arguments, &key) != nil || len(key.Keys) != 1 ||
+				key.Keys[0].Type != "qcode" || key.Keys[0].Data != "power") {
+				logf("unexpected send-key %s", request.Arguments)
+				continue
+			}
+			if request.Execute != boot.PowersOffOn {
+				logf("%s ignored", request.Execute)
+				continue
+			}
+			<-up
+			shutdown("guest-shutdown")
+		case "quit":
 			shutdown("host-qmp-system-powerdown")
 		}
 	}
@@ -271,7 +304,8 @@ func markGood(path, rundir string) error {
 }
 
 // fakeSwtpm makes the TPM's state, unless OGVM_FAKE_TPM_NO_STATE is set,
-// and serves its control socket until it is stopped.
+// and serves its control socket until it is stopped, or gets a request there:
+// the fake QEMU's only one is to shut down.
 func fakeSwtpm(args []string) int {
 	var dir, ctrl string
 	for i := 0; i+1 < len(args); i++ {
@@ -302,7 +336,11 @@ func fakeSwtpm(args []string) int {
 			if err != nil {
 				return
 			}
-			go func() { _, _ = io.Copy(io.Discard, c) }()
+			go func() {
+				if n, _ := io.Copy(io.Discard, io.LimitReader(c, 1)); n > 0 {
+					os.Exit(0)
+				}
+			}()
 		}
 	}()
 	stop := make(chan os.Signal, 1)
@@ -398,13 +436,51 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 			}
 		}()
 	}
-	err = Run(ctx, Options{Dir: dir, Env: map[string]string{config.EnvAssets: store.Dir}, Log: &out})
+	if vm.Golden == nil {
+		err = Run(ctx, Options{Dir: dir, Env: map[string]string{config.EnvAssets: store.Dir}, Log: &out})
+	} else {
+		err = makeGolden(ctx, dir, store, vm, &out)
+	}
 	fake, _ := os.ReadFile(script + ".log")
 	if deadline.Err() != nil {
 		// Run takes it for a stop.
 		t.Fatalf("Run timed out: %v\nlog:\n%s\nQEMU:\n%s", err, out.String(), fake)
 	}
 	return dir, out.String(), string(fake), err
+}
+
+// makeGolden runs the golden image being made vm, prepared in dir, as Run
+// does: Run itself makes one only from a firmware bundle.
+func makeGolden(ctx context.Context, dir string, store assets.Store, vm *vmdir.VM, log io.Writer) error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	lock, err := vmdir.Lock(dir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	r := &runner{dir: dir, env: map[string]string{}, store: store, node: "og1", log: log}
+	return r.run(ctx, vm, lock, filepath.Join(dir, vmdir.ConsolesDir), false)
+}
+
+// TestGoldenPowersOff checks that a golden image is made of a guest that
+// powers off on its keyboard's power key alone, as OM22xx 26.11.1 does, and of
+// one that does on the ACPI power button, so that QEMU may be gone before that
+// key is pressed.
+func TestGoldenPowersOff(t *testing.T) {
+	for _, on := range []string{"send-key", "system_powerdown"} {
+		t.Run(on, func(t *testing.T) {
+			dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
+				vm.NeverBooted, vm.Golden = true, &vmdir.Golden{State: vmdir.GoldenMaking}
+			}, fakeBoot{Say: "Loading...\nom2248-10g login: ", MarkGood: true, PowersOffOn: on})
+			if err != nil {
+				t.Fatalf("making it: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+			}
+			if vm, err := vmdir.Load(dir); err != nil || vm.Golden.State != vmdir.GoldenMade {
+				t.Fatalf("loading it: %+v, %v", vm, err)
+			}
+		})
+	}
 }
 
 func TestAQuietRestartWithoutDiskWritesStops(t *testing.T) {

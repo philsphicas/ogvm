@@ -1519,6 +1519,18 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// tpmGone fires if the TPM exited and QEMU, which stops it as it shuts
 	// down, does not report a shutdown in time.
 	var tpmGone <-chan time.Time
+	// pressPower asks the guest to power off: the firmware's logind does
+	// that on the ACPI power button and on a keyboard's power key. An OM2200
+	// gets both: OM22xx 25.11.9 reacts to the button, but 26.11.1 does not.
+	// A CM8100 has no keyboard.
+	pressPower := func() error {
+		_, err := call("system_powerdown", nil)
+		if err == nil && m.model.Platform == model.OM2200 {
+			// This fails if the button was enough, and QEMU is gone.
+			_, _ = call("send-key", map[string]any{"keys": []map[string]string{{"type": "qcode", "data": "power"}}})
+		}
+		return err
+	}
 	// Asked to power off (m.poweringOff), the golden image being made must
 	// do so by powerOffBy, when poweredOff fires. Its power button is
 	// pressed again every goldenPress meanwhile: a polled button (CM8100)
@@ -1549,7 +1561,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				return 0, "", fmt.Errorf("making the golden image: %w", err)
 			}
 			r.logf("golden image: the first boot reached its login prompt; powering it off")
-			if _, err := call("system_powerdown", nil); err != nil {
+			if err := pressPower(); err != nil {
 				if ctx.Err() != nil {
 					return stop()
 				}
@@ -1567,7 +1579,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
 		case <-pressAgain:
 			// The guest may be shutting down already: QEMU may be gone.
-			_, _ = call("system_powerdown", nil)
+			_ = pressPower()
 		case <-poweredOff:
 			select {
 			case <-q.Done():
