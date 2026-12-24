@@ -680,6 +680,8 @@ type machine struct {
 	// retried is whether the last boot's slot kept its trial: the VM had
 	// never booted, and the boot ended before the firmware marked it.
 	retried bool
+	// withoutEth0: QEMU did not start with the temporary network card.
+	withoutEth0 bool
 	// links follows the container's links; linksKnown: their states have
 	// come; linksLost: it stopped.
 	links                 *netwire.Client
@@ -877,6 +879,11 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return nil
 		}
 		action, slot, err := r.boot(ctx, m, boot)
+		if _, ok := err.(eth0Error); ok {
+			r.logf("warning: %v; starting it without the temporary network card eth0", err)
+			m.withoutEth0 = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -1278,6 +1285,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if err := fsutil.WriteAtomic(machine.VPD, qemu.VPD([]byte(m.vm.Firmware.SignerCertificate)), 0o600); err != nil {
 			return 0, "", err
 		}
+		if m.eth0(neverBooted, sel.Version) {
+			// The firmware's own udev rules name the ports. Without
+			// net.ifnames=0, udev would name this card after its slot.
+			machine.SpareMAC = m.vm.MAC(spareMAC)
+			machine.Append += " net.ifnames=0"
+			r.logf("a temporary network card, eth0, shortens the first boot of firmware %s; later boots are without it", sel.Version)
+		}
 	case model.CM8100:
 		if machine.Kernel, machine.Initrd, kernel, err = r.stageKernel(m, sel.Kernel); err != nil {
 			// As after an upgrade to a firmware with a new kernel.
@@ -1329,12 +1343,19 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if err != nil {
 		return 0, "", err
 	}
+	// notUp ends the boot as QEMU did not start.
+	notUp := func(err error) (action, string, error) {
+		if machine.SpareMAC != "" {
+			err = eth0Error{err}
+		}
+		return fail(err)
+	}
 	if err := awaitSocket(ctx, filepath.Join(m.rundir, qemu.QMPSocket), vm); err != nil {
-		return fail(fmt.Errorf("QEMU: %w (see %s)", err, processes.path))
+		return notUp(fmt.Errorf("QEMU: %w (see %s)", err, processes.path))
 	}
 	q, err := openQMP(ctx, filepath.Join(m.rundir, qemu.QMPSocket), name)
 	if err != nil {
-		return fail(err)
+		return notUp(err)
 	}
 	defer q.Close()
 	// QEMU has connected to the TPM, which made its state as it started;
