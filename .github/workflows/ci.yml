@@ -69,12 +69,13 @@ jobs:
     runs-on: ubuntu-latest
     env:
       # What publish-image publishes the tested image as: main, or pr-NUMBER.
-      # Nothing for pull requests from forks and from Dependabot.
+      # Nothing for pull requests from forks and from Dependabot, and nothing
+      # at all in a fork or another copy of the repository.
       TAG: >-
-        ${{ github.event_name == 'push' && 'main'
+        ${{ github.repository == 'philsphicas/ogvm' && (github.event_name == 'push' && 'main'
         || github.event.pull_request.head.repo.full_name == github.repository
         && github.event.pull_request.user.login != 'dependabot[bot]'
-        && format('pr-{0}', github.event.pull_request.number) || '' }}
+        && format('pr-{0}', github.event.pull_request.number)) || '' }}
     outputs:
       tag: ${{ env.TAG }}
       artifact: ${{ steps.upload.outputs.artifact-id }}
