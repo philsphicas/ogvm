@@ -34,14 +34,19 @@ jobs:
           NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .state)
-          if [ "$state" != closed ]; then
-            echo "the pull request is $state again: its image stays"
-            exit 0
-          fi
-          # Only an image that has this tag and no other: never a release's.
           versions=users/$GITHUB_REPOSITORY_OWNER/packages/container/ogvm/versions
-          ids=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"pr-$NUMBER\"]) | .id")
+          # The API may lag behind a push that has just finished.
+          for wait in 0 10 30; do
+            sleep "$wait"
+            state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .state)
+            if [ "$state" != closed ]; then
+              echo "the pull request is $state again: its image stays"
+              exit 0
+            fi
+            # Only an image that has this tag and no other: never a release's.
+            ids=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"pr-$NUMBER\"]) | .id")
+            if [ -n "$ids" ]; then break; fi
+          done
           if [ -z "$ids" ]; then echo "there is no image pr-$NUMBER"; fi
           for id in $ids; do
             gh api -X DELETE "$versions/$id"

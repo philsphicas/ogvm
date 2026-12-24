@@ -205,13 +205,17 @@ jobs:
           replaced=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"$TAG\"]) | .id")
           docker push "$image"
           for id in $replaced; do
-            # The API may lag behind the push. The version still has the tag
-            # if this push was of the same image.
-            sleep 10
-            if [ "$(gh api "$versions/$id" --jq '.metadata.container.tags == []')" = true ]; then
-              gh api -X DELETE "$versions/$id" && echo "deleted the replaced image (version $id)" ||
-                echo "::warning::the replaced image (version $id) could not be deleted"
-            fi
+            # The API may lag behind the push.
+            for wait in 5 10 20 40; do
+              sleep "$wait"
+              untagged=$(gh api "$versions/$id" --jq '.metadata.container.tags == []') || continue
+              if [ "$untagged" = true ] && gh api -X DELETE "$versions/$id"; then
+                echo "deleted the replaced image (version $id)"
+                continue 2
+              fi
+            done
+            # As after a push of the same image, which keeps its version.
+            echo "::warning::version $id was not deleted: it still has the tag $TAG, or the API refused"
           done
           {
             echo '```sh'
