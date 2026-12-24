@@ -8,6 +8,8 @@ name: Release
 #
 # A version is published once: its GitHub release is the record. A release,
 # or a draft of one, is never changed: a run stops if the tag has either.
+# Its notes start with the version's section of CHANGELOG.md, and a vX.Y.Z
+# without one stops before anything is pushed.
 # An image without a release was never published (nor can it be promoted),
 # so a rerun after a failure builds and pushes it again; a draft that a
 # failed upload left must be deleted by hand first. Each run checks that
@@ -46,6 +48,26 @@ jobs:
           fi
           echo "version=$version" >>"$GITHUB_OUTPUT"
           echo "image=ghcr.io/${GITHUB_REPOSITORY,,}" >>"$GITHUB_OUTPUT"
+      - name: What is new
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          # The version's section of CHANGELOG.md, "## X.Y.Z", for the top of
+          # the release notes. X.Y.Z-PRE has it too, but does not need it.
+          awk -v version="${VERSION%%-*}" '
+            /^## / { found = $2 == version; next }
+            found && (NF || text) { text = 1; print }' CHANGELOG.md >new.md
+          # A comment alone is no text.
+          if ! grep -q '^[[:space:]]*[^<[:space:]]' new.md && [ "$VERSION" = "${VERSION%%-*}" ]; then
+            echo "::error::CHANGELOG.md has no section '## $VERSION' with text for the release notes"
+            exit 1
+          fi
+          # candidate and promote find the image's digest in the notes by
+          # such a line.
+          if grep -Eq '^docker pull .*@sha256:[0-9a-f]{64}$' new.md; then
+            echo "::error::the section '## ${VERSION%%-*}' in CHANGELOG.md has a docker pull line with a digest; only the release's own image may have one"
+            exit 1
+          fi
       - name: Log in to the registry
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -121,6 +143,10 @@ jobs:
           echo "$IMAGE@$DIGEST" >"$image"
           sha256sum "$binary" "$licenses" "$packages" "$image" >SHA256SUMS
           {
+            if [ -s new.md ]; then
+              cat new.md
+              printf '\n### Image and files\n\n'
+            fi
             case $VERSION in
             *-*) echo "A pre-release: its image is never promoted to \`latest\`." ;;
             *) echo "A release candidate: its image is promoted to \`latest\` and \`$(echo "$VERSION" | cut -d. -f1,2)\` once it has passed the firmware tests." ;;

@@ -926,7 +926,9 @@ with glibc and OpenSSL 3), its license notices, links to the source of the image
 assets, the image's reference by digest, and the list of its OS packages as built (they
 are resolved when the image is built). `ogvm version` reports the version and the commit
 it was built from. `candidate` names the newest release's image. The image is built for x86-64 only,
-as its assets are. A version is published once: its release is never changed.
+as its assets are. A version is published once: its release is never changed. The release notes
+start with the version's section of [`CHANGELOG.md`](CHANGELOG.md); a tag `vX.Y.Z` without one
+publishes nothing.
 
 Once a candidate has passed the firmware tests, the Promote workflow, run by hand with the
 candidate's image digest, moves `latest` and `X.Y` to that image and makes its release the

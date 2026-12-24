@@ -61,7 +61,9 @@ jobs:
             echo "::error::release v$version is not published"
             exit 1
           fi
-          if ! printf '%s' "$release" | jq -r .body | tr -d '\r' | grep -qx "docker pull $image@$DIGEST"; then
+          # grep -c reads the notes to their end: grep -q would stop at the
+          # line and, with pipefail, fail for longer notes.
+          if [ "$(printf '%s' "$release" | jq -r .body | tr -d '\r' | grep -cxF "docker pull $image@$DIGEST")" != 1 ]; then
             echo "::error::release v$version did not publish $DIGEST"
             exit 1
           fi
