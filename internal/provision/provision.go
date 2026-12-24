@@ -143,8 +143,10 @@ type Timeouts struct {
 	Import time.Duration
 }
 
-// DefaultTimeouts suit a KVM guest.
-var DefaultTimeouts = Timeouts{Boot: 15 * time.Minute, Step: 45 * time.Second, Command: 2 * time.Minute, Import: 10 * time.Minute}
+// DefaultTimeouts suit a KVM guest. The first boot of an OM2248-10G with
+// firmware 26.11.1 took 5.5 minutes to the login prompt on an idle host,
+// and more than 15 on a busy one.
+var DefaultTimeouts = Timeouts{Boot: 45 * time.Minute, Step: 45 * time.Second, Command: 2 * time.Minute, Import: 10 * time.Minute}
 
 // EmulatedTimeouts suit an emulated (TCG) guest, which boots and runs
 // commands many times slower: a CM8148-10G restores its whole
