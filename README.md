@@ -532,11 +532,10 @@ belongs to 1000 as it is.
 ## CM8100
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
-`/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G running firmware 26.11.0 took about
-12 minutes from an empty VM directory to the end of provisioning with 4 vCPUs
-(`OGVM_CPUS=4`). A restart reached the login prompt in under five minutes. With the
-default 2 vCPUs on a busy host, first boot took about 26 minutes. Give the container
-at least as many CPUs as the guest.
+`/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G with firmware 26.11.1 took about 4 minutes
+from an empty VM directory to the end of provisioning, and a restart a little over a minute
+until the login prompt. On a busy host, both take longer. Give the container at least as many
+CPUs as the guest.
 
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
 limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it
@@ -567,6 +566,8 @@ Differences from the hardware:
 - The switch isn't emulated: `net1` and `net2` are separate ports, and the switch's
   internal uplink (`sw0`) leads nowhere.
 - The USB console ports and cellular modems aren't emulated.
+- A single program has 1,776 MiB of address space rather than 3,056: the ogvm kernel gives up
+  the rest to run faster.
 - To boot faster, the guest runs without CPU vulnerability mitigations and without
   address space randomization of its processes' memory maps (`mitigations=off
   norandmaps`). These protect the guest's processes from each other and from exploits
@@ -636,9 +637,9 @@ testing, including the firewall's services, which made SSH unreachable.
 
 A golden image is a VM in its factory state, kept to start other VMs from: its first boot
 ran to the login prompt, with nothing provisioned, and it was powered off cleanly. A
-clone of it skips that first boot. In testing, a clone of an OM2248-10G reached its login
-prompt in about 30 seconds instead of about 2.5 minutes, and a CM8148-10G (emulated) in
-about 2.5 minutes instead of 10 or more.
+clone of it skips that first boot. In testing with ogvm 0.2.0, a clone of an OM2248-10G
+reached its login prompt in about 30 seconds instead of about 2.5 minutes, and a CM8148-10G
+(emulated) in about 2.5 minutes instead of 10 or more.
 
 **Making one.** Run ogvm on an empty directory with `OGVM_GOLDEN_MAKE=1`, the model, the
 firmware, and the CPUs and memory its clones start with. It boots the VM once and powers it

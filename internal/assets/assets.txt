@@ -8,7 +8,7 @@
 #   manifest lists the SHA256 of every file. Each platform names its build;
 #   they can be the same: then only one of the lines has the URL and SHA256s.
 qemu om2200 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
-qemu cm8100 9.2.4-4c3e68a5c561
+qemu cm8100 10.0.16-1b418f08f7b9 https://github.com/philsphicas/ogvm-qemu/releases/download/v4/ogvm-qemu-10.0.16-1b418f08f7b9-linux-x86_64.tar.gz 94c1636f1bb570c662a86a3ccb3c89f7f03c861e77ec9a22c007426b8bfe432e 6b6dd30fd7a95070c04e245725b1721513aad5f06c794f1eeeeb6b68151f9c5d
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
@@ -25,7 +25,7 @@ bios seabios-vpd-v0.2.0-normalized-smbios https://github.com/philsphicas/seabios
 #   Linux at the firmware kernel's release RELEASE, installed as
 #   kernels/SHA256.zImage. Each boot takes the last line for the firmware
 #   kernel's release.
-kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.6.84-og.zImage 478e78d4ecc3d7aa2b8b876ea503aaa7aacb273fd963cfb86ca6defa468ad2ef
-kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v2/cm8100-6.18.33-og.zImage 07697c9c6f68d0b8afd067dc654f7514b85ee5f160c5ddb248999ad07a9ebbc9
-kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v3/cm8100-6.6.142-og.zImage 952da1a4c7abf3a29e2a154169f185c8c18fe8544df648accafe18da305f7606
-kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v3/cm8100-6.18.57-og.zImage 529bfbb3684853bc26504745179057c29a61a28b9e47720f0930acea9fdd72a3
+kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.6.84-og.zImage d9a3472f63a55fbb7d0888e9c605fca44c1232a9c50c58fcf0d14213064d2383
+kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.18.33-og.zImage 127e9abbca85a55745adb6be457be8169a77605ba7f3f6ac4531c7c711e536ff
+kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.6.142-og.zImage 08752ad6a1dee68082d8b5d286c253c0e92e7e78cea586b8153bdf6609c2d019
+kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.18.57-og.zImage b884c3e73f509caa083b7ecab8d4a0b3ebf5bf2676524b9e211bf9fd516b2bd3
