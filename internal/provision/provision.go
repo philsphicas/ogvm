@@ -74,7 +74,9 @@ type Progress struct {
 	CrashedStartupConfig, StartupConfigCrash string
 	// IdentityRegenerated: the identity step is done.
 	IdentityRegenerated bool
-	// Complete: every step is done and the console was logged out.
+	// Complete: every step is done and the root shell has ended. Run holds
+	// the console until getty prompts after that, and returns a
+	// ShellOpenError if it does not.
 	Complete bool
 }
 
@@ -197,10 +199,15 @@ type session struct {
 	progress Progress
 	record   func(Progress) error
 	logf     func(string, ...any)
+	// conns are the guest's network connections, as the last address's
+	// read-back listed them.
+	conns []connection
 	// shell is true while the console is at a root shell.
 	shell bool
 	// afterPassword is true while waiting for the outcome of a login.
 	afterPassword bool
+	// answered is true from an answer to sizeQuery to the next line sent.
+	answered bool
 }
 
 // Run provisions the guest on c, which must hold the console from before
@@ -246,11 +253,7 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 		err = s.configure(plan)
 	}
 	if err == nil {
-		if err := s.logout(); err != nil {
-			return &ShellOpenError{err}
-		}
-		s.progress.Complete = true
-		return s.save()
+		return s.complete()
 	}
 	// Never leave a root shell behind a failure.
 	var open *ShellOpenError
@@ -263,9 +266,32 @@ func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progre
 }
 
 func (s *session) send(text string) error {
+	if s.answered {
+		// If the answer came too late, this line begins with it.
+		text = killLine + text
+	}
 	_, err := s.c.Write([]byte(text + "\r"))
+	if err == nil {
+		s.answered = false
+	}
 	return err
 }
+
+// sizeQuery is how the firmware's profile asks the terminal of a serial
+// console for its size, before the shell of a login prompts: it sends the
+// cursor far off and asks where it is. It waits 3 seconds for an answer.
+// usualSize is what the shell assumes without one. An answer that comes too
+// late begins the shell's next line, which killLine empties, and what the
+// shell echoes of it follows its prompt (answeredPrompt).
+var (
+	sizeQuery      = regexp.MustCompile(`\x1b\[999;999H\x1b\[6n$`)
+	answeredPrompt = regexp.MustCompile(`root@[^\r\n]*# *(?:[^\s#]*R)?$`)
+)
+
+const (
+	usualSize = "\x1b[24;80R"
+	killLine  = "\x15"
+)
 
 // expect waits for output matching one of patterns and returns its index.
 // Output up to the end of the match is consumed. With nudge, it sends an
@@ -312,6 +338,26 @@ func (s *session) expect(timeout, nudge time.Duration, patterns ...*regexp.Regex
 			}
 		}
 	}
+}
+
+// expectLogin is expect, for what a login comes to. Once the password is
+// sent (afterPassword), it answers sizeQuery, if that comes first.
+func (s *session) expectLogin(patterns ...*regexp.Regexp) (int, error) {
+	if !s.afterPassword {
+		return s.expect(s.t.Step, 0, patterns...)
+	}
+	i, err := s.expect(s.t.Step, 0, append(patterns, sizeQuery)...)
+	if err != nil || i < len(patterns) {
+		return i, err
+	}
+	s.answered = true
+	if _, err := s.c.Write([]byte(usualSize)); err != nil {
+		return -1, err
+	}
+	if n := slices.Index(patterns, shellPrompt); n >= 0 {
+		patterns[n] = answeredPrompt
+	}
+	return s.expect(s.t.Step, 0, patterns...)
 }
 
 // AwaitLoginPrompt waits, for at most timeout, for the console's login
@@ -365,7 +411,7 @@ func (s *session) login(plan Plan) error {
 		// Only after a password can "Last login:" be a banner rather than
 		// a login prompt.
 		s.afterPassword = true
-		i, err := s.expect(s.t.Step, 0, shellPrompt, currentPrompt, loginIncorrect, loginPrompt, passwordPrompt)
+		i, err := s.expectLogin(shellPrompt, currentPrompt, loginIncorrect, loginPrompt, passwordPrompt)
 		s.afterPassword = false
 		if err != nil {
 			// The password was sent: where the console is is unknown.
@@ -500,7 +546,7 @@ func (s *session) forcedChange(password string) error {
 		s.afterPassword = n == len(steps)-1
 		// After a refused new password, the firmware asks for one again
 		// (newPrompt also matches the retype prompt, which comes first).
-		i, err := s.expect(s.t.Step, 0, step.expect, loginIncorrect, loginPrompt, newPrompt)
+		i, err := s.expectLogin(step.expect, loginIncorrect, loginPrompt, newPrompt)
 		s.afterPassword = false
 		if err != nil {
 			err = fmt.Errorf("changing the password: %w", err)
@@ -571,6 +617,9 @@ func (s *session) passwd(password string) error {
 
 // configure applies the steps that need a root shell.
 func (s *session) configure(plan Plan) error {
+	if _, err := s.command(prepareShell); err != nil {
+		return fmt.Errorf("preparing the root shell: %w", err)
+	}
 	if plan.RegenerateIdentity && !s.progress.IdentityRegenerated {
 		if err := s.regenerateIdentity(); err != nil {
 			return err
@@ -588,6 +637,47 @@ func (s *session) configure(plan Plan) error {
 	}
 	return s.startupConfig(plan.StartupConfig)
 }
+
+// prepareShell is the root shell's first command. It gives provisioning's
+// work about ten times the default CPU weight until the shell exits: the
+// rest of the first boot, such as loading container images and starting
+// Salt, keeps all of the guest's CPUs busy. Where it cannot, the work only
+// takes longer.
+//
+// The shell takes the weight back as it exits, even if that is because the
+// console hung up, and then says that it ends (sayExit). A shell that has
+// something of its own to do as it exits is left to that. It saves no
+// history of this.
+const prepareShell = `unset HISTFILE; case $(trap) in *EXIT*) ;; *) set --; ` +
+	`trap '` + restoreCPU + `; ` + sayExit + `' EXIT; ` + raiseCPU + `;; esac; :`
+
+// guestCgroups is where the guest mounts its cgroups.
+const guestCgroups = "/sys/fs/cgroup"
+
+// raiseCPU raises the CPU weight of the units that do provisioning's work:
+// the slice of the serial gettys, which holds the root shell and what it
+// runs, and the firmware's configuration server, which runs the
+// configurators for ogcli. It writes only to the running cgroups, to
+// version 1's cpu.shares or version 2's cpu.weight, and only where the
+// weight is the default. The files it writes to become the shell's
+// arguments. (systemd's name for the slice is
+// system-serial\x2dgetty.slice.)
+const raiseCPU = `for u in system-serial*getty.slice ogconfig-srv.service; do ` +
+	`for f in ` + guestCgroups + `/cpu/system.slice/$u/cpu.shares ` + guestCgroups + `/system.slice/$u/cpu.weight; do ` +
+	`read -r w <"$f" && case ${f##*.}$w in ` +
+	`shares1024) set -- "$@" "$f"; echo 10001 >"$f";; weight100) set -- "$@" "$f"; echo 1001 >"$f";; esac; ` +
+	`done; done 2>/dev/null`
+
+// restoreCPU gives the files that raiseCPU wrote to the default weight
+// again, unless they no longer hold its odd value, as those of a unit
+// restarted since. A reboot undoes raiseCPU too.
+const restoreCPU = `for f in "$@"; do read -r w <"$f" && case ${f##*.}$w in ` +
+	`shares10001) echo 1024 >"$f";; weight1001) echo 100 >"$f";; esac; done 2>/dev/null`
+
+// sayExit prints the marker that complete gives the shell with its exit, if
+// it did. The shell runs this only once it can no longer stay, as it can
+// after printing "logout".
+const sayExit = `[ -z "$ogvm" ] || printf "\n%s_EXIT\n" "$ogvm"`
 
 // regenerateIdentity has the firmware make a new SSH certificate authority
 // and SSH host keys signed by it, a new self-signed HTTPS certificate and a
@@ -615,18 +705,23 @@ const regenerateIdentityCommand = "rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /et
 	" && rm -f /etc/machine-id && systemd-machine-id-setup" +
 	" && sync"
 
-// hostname sets the hostname, and reads it back.
+// hostname sets the hostname, and checks it.
 func (s *session) hostname(hostname string) error {
 	s.logf("first boot: setting the hostname to %s", hostname)
-	if _, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, hostname)); err != nil {
+	set := fmt.Sprintf(`hostname="%s"`, hostname)
+	out, err := s.command(fmt.Sprintf(`ogcli update system/hostname hostname=\"%s\"`, hostname))
+	if err != nil {
 		return fmt.Errorf("setting the hostname: %w", err)
 	}
-	out, err := s.command("ogcli get system/hostname")
-	if err != nil {
-		return fmt.Errorf("reading back the hostname: %w", err)
-	}
-	if !strings.Contains(out, fmt.Sprintf(`hostname="%s"`, hostname)) {
-		return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
+	// ogcli update prints what it leaves, as ogcli get would. Unless that is
+	// the hostname set, ogcli get decides.
+	if !slices.Contains(lines(out), set) {
+		if out, err = s.command("ogcli get system/hostname"); err != nil {
+			return fmt.Errorf("reading back the hostname: %w", err)
+		}
+		if !strings.Contains(out, set) {
+			return fmt.Errorf("the hostname did not change: ogcli reports %q", strings.TrimSpace(out))
+		}
 	}
 	s.progress.Hostname = hostname
 	return s.save()
@@ -1089,9 +1184,13 @@ var connID = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 
 // address gives a port a static address, and reads it back.
 func (s *session) address(a *Address, factoryStatic string) error {
-	conns, err := s.connections()
-	if err != nil {
-		return err
+	// An address's read-back is the list that the next one starts from.
+	var err error
+	conns := s.conns
+	if conns == nil {
+		if conns, err = s.connections(); err != nil {
+			return err
+		}
 	}
 	addr, mask := a.Prefix.Addr().String(), netmask(a.Prefix.Bits())
 	// The connection to update: the one an interrupted step chose, else one
@@ -1167,6 +1266,7 @@ func (s *session) address(a *Address, factoryStatic string) error {
 	if !given {
 		return errors.New("ogcli does not report it after setting it")
 	}
+	s.conns = conns
 	return nil
 }
 
@@ -1233,6 +1333,32 @@ func (s *session) logout() error {
 	}
 	s.shell = false
 	return nil
+}
+
+// complete logs out, and records that provisioning is complete as soon as
+// the root shell says that it ends. It returns only once getty prompts,
+// seconds later: with jobs queued, as during the first boot, systemd waits
+// for 5 seconds before it starts one. It hangs up the console first: only
+// then can nothing that the shell started still read what clients type.
+func (s *session) complete() error {
+	marker := "OGVM_" + rand.Text()[:8]
+	if err := s.send("ogvm=" + marker + "; exit"); err != nil {
+		return &ShellOpenError{err}
+	}
+	i, err := s.expect(s.t.Step, 0, loginPrompt, regexp.MustCompile(`\n`+marker+`_EXIT\r?\n`))
+	if err != nil {
+		return &ShellOpenError{fmt.Errorf("the logout was not confirmed: %w", err)}
+	}
+	s.shell, s.progress.Complete = false, true
+	saveErr := s.save()
+	if i == 1 {
+		// Nobody can log in meanwhile, so this is getty's prompt even if
+		// other output follows it.
+		if _, err := s.expect(s.t.Step, 0, regexp.MustCompile(`(^|[\r\n])\S+ login: `)); err != nil {
+			return &ShellOpenError{errors.Join(saveErr, fmt.Errorf("the login prompt did not return: %w", err))}
+		}
+	}
+	return saveErr
 }
 
 // abandonSettle is how long abandon reads what the console has already

@@ -53,6 +53,10 @@ type fakeGuest struct {
 	// stalledBanner: a login stalls in its "Last login: " banner until
 	// the next line.
 	stalledBanner bool
+	// asksSize: a login asks for the terminal's size before its shell
+	// prompts. sizeLate: the answer comes too late, and begins the shell's
+	// line; sizeEchoed: the shell has echoed it.
+	asksSize, sizeLate, sizeEchoed bool
 	// quietRefusal: a refused new password only gets the prompt again.
 	quietRefusal bool
 	// conns are the network connections, in ogcli's order.
@@ -106,6 +110,13 @@ type fakeGuest struct {
 	identities       int
 	identityHostname string
 	identityFails    bool
+	// commands are those the root shell ran.
+	commands []string
+	// hostnameKept: ogcli update leaves the hostname as it is;
+	// updateQuiet: it prints nothing.
+	hostnameKept, updateQuiet bool
+	// gettySilent: getty does not prompt after the root shell has exited.
+	gettySilent bool
 }
 
 // startupConfigCommand answers the commands that copy, import and undo
@@ -331,9 +342,16 @@ func (g *fakeGuest) Write(data []byte) (int, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	for _, b := range data {
+		if b == '\x15' {
+			g.line = ""
+			continue
+		}
 		if b != '\r' {
 			g.line += string([]byte{b})
-			continue
+			// The answer about the terminal's size does not end the line.
+			if g.state != "size" || b != 'R' {
+				continue
+			}
 		}
 		line := g.line
 		g.line = ""
@@ -344,7 +362,27 @@ func (g *fakeGuest) Write(data []byte) (int, error) {
 
 var commandLine = regexp.MustCompile(`^(.*); printf '\\n%s_%s_END\\n' (OGVM_[0-9A-F]+) "\$\?"$`)
 
+// exitLine is how the root shell is told to exit, with complete's marker or
+// without one.
+var exitLine = regexp.MustCompile(`^(?:ogvm=(OGVM_[A-Z2-7]{8}); )?exit$`)
+
 func (g *fakeGuest) prompt() string { return "\r\n" + g.hostname + " login: " }
+
+// openShell ends a login in a root shell, unless it stalls in its banner or
+// first asks for the terminal's size.
+func (g *fakeGuest) openShell() {
+	switch {
+	case g.stalledBanner:
+		g.emit("\r\nLast login: ")
+		g.state = "banner"
+	case g.asksSize:
+		g.emit("\r\n\x1b7\x1b[r\x1b[999;999H\x1b[6n")
+		g.state = "size"
+	default:
+		g.emit("\r\nroot@" + g.hostname + ":~# ")
+		g.state = "shell"
+	}
+}
 
 func (g *fakeGuest) handle(line string) {
 	switch g.state {
@@ -368,6 +406,19 @@ func (g *fakeGuest) handle(line string) {
 	case "banner":
 		g.emit("Mon Dec 14 23:42:44 UTC 2026 on ttyS0\r\nroot@" + g.hostname + ":~# ")
 		g.state = "shell"
+	case "size":
+		if line != usualSize {
+			return
+		}
+		echo := ""
+		if g.sizeLate {
+			g.line = ";80R"
+			if g.sizeEchoed {
+				echo = "\a" + g.line
+			}
+		}
+		g.emit("\x1b8root@" + g.hostname + ":~# " + echo)
+		g.state = "shell"
 	case "wrong-user":
 		g.emit("\r\n\r\nLogin incorrect" + g.prompt())
 		g.state = "login"
@@ -390,12 +441,8 @@ func (g *fakeGuest) handle(line string) {
 			g.emit("\r\nYou are required to change your password immediately (administrator enforced).\r\n" +
 				"Password Requirements:\r\n-> Must be at least 8 characters long\r\nChanging password for root.\r\nEnter current password: ")
 			g.state = "current"
-		case line == g.password && g.stalledBanner:
-			g.emit("\r\nLast login: ")
-			g.state = "banner"
 		case line == g.password:
-			g.emit("\r\nroot@" + g.hostname + ":~# ")
-			g.state = "shell"
+			g.openShell()
 		default:
 			g.emit("\r\n\r\nLogin incorrect" + g.prompt())
 			g.state = "login"
@@ -433,13 +480,7 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		g.password, g.forced = line, false
-		if g.stalledBanner {
-			g.emit("\r\nLast login: ")
-			g.state = "banner"
-			return
-		}
-		g.emit("\r\nroot@" + g.hostname + ":~# ")
-		g.state = "shell"
+		g.openShell()
 	case "passwd-new":
 		if len(line) < g.minLength {
 			g.refusedAnswers++
@@ -468,12 +509,18 @@ func (g *fakeGuest) handle(line string) {
 			g.state = "passwd-new"
 			return
 		}
-		if line == "exit" {
+		if m := exitLine.FindStringSubmatch(line); m != nil {
 			if g.ignoreLogout {
-				g.emit("root@" + g.hostname + ":~# ")
+				g.emit("logout\r\nThere are stopped jobs.\r\nroot@" + g.hostname + ":~# ")
 				return
 			}
-			g.emit("logout\r\n" + g.prompt())
+			g.emit("logout\r\n")
+			if m[1] != "" && slices.Contains(g.commands, prepareShell) {
+				g.emit("\r\n" + m[1] + "_EXIT\r\n")
+			}
+			if !g.gettySilent {
+				g.emit(g.prompt())
+			}
 			g.state = "login"
 			return
 		}
@@ -482,6 +529,7 @@ func (g *fakeGuest) handle(line string) {
 			g.emit("root@" + g.hostname + ":~# ")
 			return
 		}
+		g.commands = append(g.commands, m[1])
 		output, rc := "", "0"
 		if out, code, ok := g.ogcliConns(m[1]); ok {
 			g.emit(out + "\r\n" + m[2] + "_" + code + "_END\r\nroot@" + g.hostname + ":~# ")
@@ -497,11 +545,17 @@ func (g *fakeGuest) handle(line string) {
 			return
 		}
 		switch {
+		case m[1] == prepareShell:
 		case strings.HasPrefix(m[1], `ogcli update system/hostname hostname=\"`):
 			if g.hostnameFails {
 				output, rc = "Error: invalid hostname\r\n", "1"
-			} else {
+				break
+			}
+			if !g.hostnameKept {
 				g.hostname = strings.TrimSuffix(strings.TrimPrefix(m[1], `ogcli update system/hostname hostname=\"`), `\"`)
+			}
+			if !g.updateQuiet {
+				output = "ogcli get system/hostname\r\n  hostname=\"" + g.hostname + "\"\r\n"
 			}
 		case m[1] == regenerateIdentityCommand:
 			if g.identityFails {
@@ -574,6 +628,11 @@ func TestFirstBoot(t *testing.T) {
 	}
 	if g.password != "Opengear1" || g.hostname != "og1" || g.state != "login" {
 		t.Fatalf("guest left with password %q, hostname %q, state %s", g.password, g.hostname, g.state)
+	}
+	// The shell was prepared first, and ogcli get did not have to report
+	// what ogcli update had.
+	if len(g.commands) == 0 || g.commands[0] != prepareShell || slices.Contains(g.commands, "ogcli get system/hostname") {
+		t.Fatalf("ran %q", g.commands)
 	}
 }
 
@@ -680,6 +739,26 @@ func TestUnconfirmedLogoutKeepsTheConsole(t *testing.T) {
 	var open *ShellOpenError
 	if !errors.As(err, &open) || got.Complete {
 		t.Fatalf("got %v, progress %+v", err, got)
+	}
+}
+
+// TestCompleteBeforeGettyPrompts: provisioning is complete once its shell
+// has ended, but keeps the console until getty prompts, whatever follows.
+func TestCompleteBeforeGettyPrompts(t *testing.T) {
+	for getty, released := range map[string]bool{"\r\nog1 login: ": true, "\r\nog1 login: \r\nnet1:dhcp  10.0.2.15/24\r\n": true, "": false} {
+		g := newGuest(FactoryPassword, true)
+		g.gettySilent = true
+		var progress Progress
+		err := Run(g, plan, Progress{}, testTimeouts, func(p Progress) error {
+			if progress = p; p.Complete {
+				g.emit(getty)
+			}
+			return nil
+		}, func(string, ...any) {})
+		var open *ShellOpenError
+		if !progress.Complete || (err == nil) != released || errors.As(err, &open) == released {
+			t.Errorf("getty prints %q: got %v, progress %+v", getty, err, progress)
+		}
 	}
 }
 
@@ -891,8 +970,9 @@ func runGuestFailing(t *testing.T, g *fakeGuest, fail int) (Progress, error) {
 }
 
 func TestFailedRecordsAtAShellLogOut(t *testing.T) {
-	// Records: 1 pending password, 2 password set, 3 hostname set.
-	for _, fail := range []int{2, 3} {
+	// Records: 1 pending password, 2 password set, 3 addresses done,
+	// 4 hostname set, 5 complete.
+	for _, fail := range []int{2, 3, 5} {
 		g := newGuest(FactoryPassword, true)
 		got, err := runGuestFailing(t, g, fail)
 		var open *ShellOpenError
@@ -916,6 +996,23 @@ func TestStalledBannerLogsOut(t *testing.T) {
 		var open *ShellOpenError
 		if err == nil || errors.As(err, &open) || g.state != "login" {
 			t.Errorf("got %v, guest at %s", err, g.state)
+		}
+	}
+}
+
+func TestLoginAnswersTheSizeQuery(t *testing.T) {
+	for name, set := range map[string]func(*fakeGuest){
+		"in time":          func(*fakeGuest) {},
+		"late":             func(g *fakeGuest) { g.sizeLate = true },
+		"late, and echoed": func(g *fakeGuest) { g.sizeLate, g.sizeEchoed = true, true },
+	} {
+		// After a login, and after the forced password change in one.
+		for _, g := range []*fakeGuest{newGuest(plan.RootPassword, false), newGuest(FactoryPassword, true)} {
+			g.asksSize = true
+			set(g)
+			if got, _, err := runGuest(t, g, plan, Progress{}); err != nil || !got.Complete {
+				t.Errorf("%s: got %v, progress %+v", name, err, got)
+			}
 		}
 	}
 }
@@ -968,8 +1065,9 @@ func TestQuietRefusalIsARejection(t *testing.T) {
 
 func TestHostnameReadback(t *testing.T) {
 	for name, set := range map[string]func(*fakeGuest){
-		"failing": func(g *fakeGuest) { g.readbackFails = true },
-		"wrong":   func(g *fakeGuest) { g.readbackWrong = true },
+		"failing": func(g *fakeGuest) { g.updateQuiet, g.readbackFails = true, true },
+		"wrong":   func(g *fakeGuest) { g.updateQuiet, g.readbackWrong = true, true },
+		"kept":    func(g *fakeGuest) { g.hostnameKept = true },
 	} {
 		g := newGuest(FactoryPassword, true)
 		set(g)
@@ -977,6 +1075,13 @@ func TestHostnameReadback(t *testing.T) {
 		if err == nil || got.Complete || got.Hostname != "" || g.state != "login" {
 			t.Errorf("%s readback: got %v, progress %+v, guest at %s", name, err, got, g.state)
 		}
+	}
+	// ogcli get decides where ogcli update prints nothing.
+	g := newGuest(FactoryPassword, true)
+	g.updateQuiet = true
+	got, _, err := runGuest(t, g, plan, Progress{})
+	if err != nil || !got.Complete || !slices.Contains(g.commands, "ogcli get system/hostname") {
+		t.Fatalf("got %v, progress %+v after %q", err, got, g.commands)
 	}
 }
 
@@ -1067,6 +1172,16 @@ func TestAddresses(t *testing.T) {
 	}
 	if g.state != "login" {
 		t.Fatal(g.state)
+	}
+	// Before the first address, and to read each of the two back.
+	listed := 0
+	for _, command := range g.commands {
+		if command == listConns {
+			listed++
+		}
+	}
+	if listed != 3 {
+		t.Fatalf("listed the connections %d times, want 3", listed)
 	}
 }
 
@@ -1651,6 +1766,71 @@ func TestBoundedOutputKeepsItsEnds(t *testing.T) {
 	if !errors.As(err, &exit) || exit.ExitCode() != 1 || len(out) > 8300 ||
 		!strings.HasPrefix(string(out), "Error detected during IMPORT operation") || !strings.HasSuffix(string(out), "rollback successful\n") {
 		t.Fatalf("got %v, %d bytes: %.80q ... %q", err, len(out), out, out[max(0, len(out)-40):])
+	}
+}
+
+// TestPrepareShell runs prepareShell in a real shell, on files as each
+// version of cgroups has them: once the shell has ended, they are as they
+// were.
+func TestPrepareShell(t *testing.T) {
+	needPipeline(t)
+	for _, v := range []struct{ file, usual, raised, server string }{
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "1024"},
+		{"system.slice/%s/cpu.weight", "100", "1001", "100"},
+		// The configuration server has a weight of its own: as much as it
+		// would get, or the other version's default. It stays.
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "10001"},
+		{"cpu/system.slice/%s/cpu.shares", "1024", "10001", "100"},
+	} {
+		// How the shell begins and ends, and what is printed then: last,
+		// its exit status.
+		for _, shell := range []struct{ first, last, then string }{
+			{"", "exit", "0"},
+			// complete tells it to exit, and it says that it ends.
+			{"", "ogvm=OGVM_1; exit", "\nOGVM_1_EXIT\n0"},
+			// A signal ends it, as when the console hangs up.
+			{"", "kill -TERM $$", "143"},
+			// It has something of its own to do as it exits.
+			{"set -- mine; trap 'echo $1' EXIT; ", "exit", "mine\n0"},
+		} {
+			root := t.TempDir()
+			for unit, weight := range map[string]string{
+				"docker.service": v.usual, "ogconfig-srv.service": v.server, `system-serial\x2dgetty.slice`: v.usual,
+			} {
+				path := filepath.Join(root, fmt.Sprintf(v.file, unit))
+				if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(weight+"\n"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			raised, server := v.raised, v.server
+			if shell.first != "" {
+				raised = v.usual
+			}
+			if server == v.usual {
+				server = raised
+			}
+			// The weights of the three, in that order, before the shell
+			// ends and after it has.
+			show := "; cat " + fmt.Sprintf(v.file, "*")
+			script := shell.first + strings.ReplaceAll(prepareShell, guestCgroups, ".") + show + "; " + shell.last
+			cmd := exec.Command("bash", "-c", `bash -c "$0"; echo $?`+show, script)
+			cmd.Dir = root
+			out, err := cmd.Output()
+			want := strings.Join([]string{v.usual, server, raised, shell.then, v.usual, v.server, v.usual, ""}, "\n")
+			if err != nil || string(out) != want {
+				t.Errorf("%+v, %+v: %v, printed %q, want %q", v, shell, err, out, want)
+			}
+		}
+	}
+	// Without cgroups, there is nothing to change, or to say.
+	cmd := exec.Command("bash", "-c", strings.ReplaceAll(prepareShell, guestCgroups, "."))
+	cmd.Dir = t.TempDir()
+	out, err := cmd.CombinedOutput()
+	if made, _ := os.ReadDir(cmd.Dir); err != nil || len(out) != 0 || len(made) != 0 {
+		t.Errorf("without cgroups: %v, printed %q, made %v", err, out, made)
 	}
 }
 

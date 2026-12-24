@@ -1198,7 +1198,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			<-attached
 		}
 		if provisioned != nil {
-			r.finishProvisioning(<-provisioned, m)
+			for res := range provisioned {
+				r.finishProvisioning(res, m)
+			}
 		}
 		// The guest is gone, so a console held for a possible root shell
 		// can go back to clients, before the next boot takes it again.
@@ -1592,12 +1594,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 		case <-linksChanged:
 			linkErr = follow()
-		case res := <-provisioned:
-			provisioned = nil
+		case res, more := <-provisioned:
+			if !more {
+				provisioned = nil
+				continue
+			}
+			before := m.provisioned
 			r.finishProvisioning(res, m)
 			// The provisioning goroutine is done with vm.
 			m.provisioned = m.vm.Provisioning.Complete
-			if m.provisioned && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
+			if m.provisioned && !before && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
 				set, err := carrier()
 				if set {
 					r.logf("%s: the link has carrier", m.hold)
@@ -1927,7 +1933,9 @@ func stampDisk(path string) (diskStamp, error) {
 	return diskStamp{info.ModTime(), info.Size()}, nil
 }
 
-// provisioning is the outcome of a provisioning attempt.
+// provisioning is what a provisioning attempt reports: its end, which gives
+// its session back, or before that, without the session, that it is
+// complete.
 type provisioning struct {
 	err     error
 	session *console.Session
@@ -1943,12 +1951,13 @@ func (m *machine) nextProvisioningPlan() provision.Plan {
 
 // startProvisioning starts the pending first-boot provisioning in session,
 // which holds the console from before the guest starts. The attempt's outcome
-// arrives on the returned channel.
+// arrives on the returned channel, which then closes.
 func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan provisioning {
 	p := m.vm.Provisioning
 	r.publish(func(s *vmdir.Status) {
 		s.Provisioning, s.ProvisioningState = "in progress", vmdir.ProvisioningInProgress
 	})
+	results := make(chan provisioning, 2)
 	// Called by the provisioning goroutine alone, in turn.
 	record := func(progress provision.Progress) error {
 		next := *m.vm
@@ -1959,12 +1968,16 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		*m.vm = next
 		partial := next.Provisioning.StartupConfigPartial
 		r.publish(func(s *vmdir.Status) { s.StartupConfigPartial = partial })
+		if progress.Complete {
+			// Nothing is recorded after this.
+			results <- provisioning{}
+		}
 		return nil
 	}
 	progress := progressOf(p)
 	plan := m.nextProvisioningPlan()
-	results := make(chan provisioning, 1)
 	go func() {
+		defer close(results)
 		timeouts := provision.DefaultTimeouts
 		if !m.spec.KVM() {
 			timeouts = provision.EmulatedTimeouts
@@ -2025,6 +2038,8 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 func (r *runner) finishProvisioning(res provisioning, m *machine) {
 	var open *provision.ShellOpenError
 	var refused *provision.ConfigRefusedError
+	// An attempt that is complete was reported before its end.
+	reported := m.provisioned
 	// The outcome is published with what it changes: the ports' carrier
 	// hold, which the boot loop then releases.
 	m.provisioned = m.vm.Provisioning.Complete
@@ -2035,6 +2050,11 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		})
 	}
 	switch {
+	case reported && errors.As(res.err, &open) && !errors.Is(res.err, console.ErrGuestGone):
+		r.logf("warning: first boot: after provisioning, %v; the console stays closed to clients until the guest reboots", open.Err)
+		m.held = res.session
+		return
+	case reported:
 	case res.err == nil:
 		p := m.vm.Provisioning
 		given := ""
@@ -2079,7 +2099,9 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
 		publish("failed; it resumes at the next boot: "+res.err.Error(), vmdir.ProvisioningFailed)
 	}
-	res.session.Release()
+	if res.session != nil {
+		res.session.Release()
+	}
 }
 
 // awaitSocket waits for child to create the socket at path.
