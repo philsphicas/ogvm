@@ -488,6 +488,13 @@ login prompt is back, up to some seconds after provisioning is complete.
 `ogvm console` is a plain socket client; `socat -,raw,echo=0 UNIX-CONNECT:console.sock`
 works too.
 
+Provisioning types the root password on this console, where the guest doesn't echo it. If
+the guest restarts its login prompt at that very moment, though, it takes the password for
+a user name and echoes it. The password is then in that boot's serial log, and a client
+attached at the time sees it. Only the VM directory's owner (in the container, UID 1000) and
+root can read `logs/`. Changing root's password in the guest afterwards solves this for
+that VM: ogvm doesn't need the old one once provisioning is complete.
+
 ## Serial ports
 
 Each serial port listens on its own socket beside the console: `port01.sock` to
