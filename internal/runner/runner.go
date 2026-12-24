@@ -634,7 +634,7 @@ type machine struct {
 	model model.Model
 	spec  model.Spec
 	qemu  assets.QEMU
-	// qemuBuild is this ogvm's QEMU build, qemu.
+	// qemuBuild is this ogvm's QEMU build for the VM's platform, qemu.
 	qemuBuild assets.QEMUBuild
 	bios      string
 	// deviceTree is the CM8100's device tree, in rundir.
@@ -732,7 +732,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	// Any QEMU build runs the VM: its machine type fixes the hardware the
 	// guest sees. The BIOS is the VM's own, which the firmware's disk keys
 	// are sealed against.
-	m.qemuBuild = pinnedAssets().CurrentQEMU()
+	m.qemuBuild = pinnedAssets().CurrentQEMU(m.model.Platform)
 	if m.qemu, err = r.store.QEMU(m.qemuBuild.ID, m.qemuBuild.ManifestSHA256); err != nil {
 		return err
 	}

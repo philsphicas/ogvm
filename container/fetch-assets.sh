@@ -1,7 +1,7 @@
 #!/bin/sh
 # Installs the assets pinned in internal/assets/assets.txt into the asset
 # store DEST, checking each download against its pinned SHA256:
-#   DEST/qemu/BUILD/...        ogvm's QEMU build
+#   DEST/qemu/BUILD/...        ogvm's QEMU build for each platform
 #   DEST/bios/SHA256.bin       the OM2200 BIOS
 #   DEST/kernels/SHA256.zImage the CM8100 ogvm kernels
 # make assets runs it for ~/.cache/ogvm, the store a native ogvm uses by
@@ -79,7 +79,13 @@ check_qemu() {
 
 grep -q '^qemu ' "$pins" && grep -q '^bios ' "$pins" && grep -q '^kernel ' "$pins" ||
 	{ echo "$pins must pin a QEMU build, a BIOS and a kernel" >&2; exit 1; }
-grep '^qemu ' "$pins" | while read -r _ build url sum manifest; do
+grep '^qemu ' "$pins" | while read -r _ _ build url sum manifest; do
+	# Of the platforms that share a build, only one has its URL.
+	if [ -z "$url" ]; then
+		grep -q "^qemu [^ ]* $build https://" "$pins" && continue
+		echo "$pins names the QEMU build $build, but no line has its URL" >&2
+		exit 1
+	fi
 	if [ -e "$dest/qemu/$build" ] || [ -L "$dest/qemu/$build" ]; then
 		check_qemu "$dest/qemu/$build" "$manifest" && published "$dest/qemu/$build" ||
 			{ echo "$dest/qemu/$build does not match its pins; remove it and run this again" >&2; exit 1; }

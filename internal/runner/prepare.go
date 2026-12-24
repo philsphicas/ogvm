@@ -66,7 +66,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	pins := pinnedAssets()
-	qemuPin := pins.CurrentQEMU()
+	qemuPin := pins.CurrentQEMU(m.Platform)
 	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
 	if err != nil {
 		return nil, err

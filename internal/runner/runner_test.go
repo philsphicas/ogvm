@@ -713,6 +713,57 @@ func TestRecordAssets(t *testing.T) {
 	record(bootKernel{}, map[string]string{"6.18.33-og": sum("a"), "6.6.84-og": sum("c")})
 }
 
+// TestEachPlatformUsesItsQEMU checks that a new VM, a golden image, a clone
+// and a VM started again each ask the store, here an empty one, for the QEMU
+// build of their platform, also where they last used the other platform's.
+func TestEachPlatformUsesItsQEMU(t *testing.T) {
+	sum := func(s string) string { return strings.Repeat(s, 64) }
+	builds := map[model.Platform]assets.QEMUBuild{
+		model.OM2200: {ID: "9.2.4-0123456789ab", ManifestSHA256: sum("0")},
+		model.CM8100: {ID: "9.2.4-ffffffffffff", ManifestSHA256: sum("1")},
+	}
+	useAssets(t, func(p *assets.Pins) { p.QEMU = builds })
+	for name, last := range map[string]vmdir.Assets{
+		"OM2248-10G": {QEMU: builds[model.CM8100].ID, QEMUManifestSHA256: sum("1"), BIOSSHA256: sum("2")},
+		"CM8148-10G": {QEMU: builds[model.OM2200].ID, QEMUManifestSHA256: sum("0"), Kernels: map[string]string{"6.18.33-og": sum("3")}},
+	} {
+		m, err := model.Lookup(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		saved := func(golden *vmdir.Golden) string {
+			dir, vm := t.TempDir(), testVM()
+			vm.Schema, vm.ID, vm.Model, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", m.Name, string(m.Platform)
+			vm.Resources = &vmdir.Resources{CPUs: 2, MemoryMiB: 2048}
+			vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
+			vm.Assets, vm.Golden = last, golden
+			vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+			if err := vm.Save(dir); err != nil {
+				t.Fatal(err)
+			}
+			writeFile(t, filepath.Join(dir, vmdir.LockFile), nil, 0o600)
+			writeFile(t, filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("TPM state"), 0o600)
+			return dir
+		}
+		made := &vmdir.Golden{State: vmdir.GoldenMade, Made: time.Unix(1, 0).UTC(), DiskSHA256: sum("4"), TPMSHA256: sum("5")}
+		for what, tc := range map[string]struct {
+			dir string
+			env map[string]string
+		}{
+			"a new VM":           {t.TempDir(), map[string]string{config.EnvModel: name, config.EnvFirmware: "/missing.raucb"}},
+			"a golden image":     {t.TempDir(), map[string]string{config.EnvModel: name, config.EnvFirmware: "/missing.raucb", config.EnvGoldenMake: "1"}},
+			"a clone":            {t.TempDir(), map[string]string{config.EnvGolden: saved(made)}},
+			"a VM started again": {saved(nil), map[string]string{}},
+		} {
+			tc.env[config.EnvAssets], tc.env[config.EnvRootPassword] = t.TempDir(), ""
+			err := Run(context.Background(), Options{Dir: tc.dir, Env: tc.env, Log: io.Discard})
+			if want := "does not have ogvm's QEMU build " + builds[m.Platform].ID; err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("%s, %s: got %v, want %q", name, what, err, want)
+			}
+		}
+	}
+}
+
 func TestFirmware(t *testing.T) {
 	dir := t.TempDir()
 	write := func(name, data string) string {

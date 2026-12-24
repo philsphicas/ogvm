@@ -2,11 +2,13 @@
 # downloads each into an asset store (the container image's /usr/share/ogvm)
 # and checks it; ogvm checks the installed files again before it uses them.
 #
-# qemu BUILD URL ARCHIVE_SHA256 BUILD_MANIFEST_SHA256
-#   A build of ogvm's QEMU (github.com/philsphicas/ogvm-qemu), installed as
-#   qemu/BUILD. Its build manifest lists the SHA256 of every file. Every
-#   run uses the last.
-qemu 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
+# qemu PLATFORM BUILD [URL ARCHIVE_SHA256 BUILD_MANIFEST_SHA256]
+#   The build of ogvm's QEMU (github.com/philsphicas/ogvm-qemu) that every
+#   run of a VM of PLATFORM uses, installed as qemu/BUILD. Its build
+#   manifest lists the SHA256 of every file. Each platform names its build;
+#   they can be the same: then only one of the lines has the URL and SHA256s.
+qemu om2200 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
+qemu cm8100 9.2.4-4c3e68a5c561
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as

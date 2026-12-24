@@ -139,7 +139,7 @@ jobs:
             echo "**Corresponding source** of what the image holds besides ogvm (also pinned in \`internal/assets/assets.txt\`):"
             echo
             # Each asset's release, which carries its source.
-            awk '$1 == "qemu" || $1 == "bios" || $1 == "kernel" { print $3 }' internal/assets/assets.txt |
+            awk '$1 == "qemu" && NF == 6 { print $4 } $1 == "bios" || $1 == "kernel" { print $3 }' internal/assets/assets.txt |
               sed -E 's#/releases/download/([^/]+)/.*#/releases/tag/\1#' | sort -u | sed 's/^/- /'
             echo "- Azure Linux 3.0 packages: the sources of the base image's packages, published by the Azure Linux project."
           } >notes.md

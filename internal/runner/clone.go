@@ -145,7 +145,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	}
 	// The clone runs on this ogvm's QEMU and kernels, but on the golden
 	// image's BIOS, which its disk keys are sealed against.
-	qemuPin := pinnedAssets().CurrentQEMU()
+	qemuPin := pinnedAssets().CurrentQEMU(m.Platform)
 	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
 	if err != nil {
 		return nil, err

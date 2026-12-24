@@ -4,6 +4,8 @@ package model
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -120,6 +122,9 @@ var specs = map[Platform]Spec{
 		Partitions: layout(8*gib, 3145728, 780288),
 	},
 }
+
+// Platforms lists the platforms.
+func Platforms() []Platform { return slices.Sorted(maps.Keys(specs)) }
 
 // SpecFor returns platform's spec.
 func SpecFor(platform Platform) (Spec, bool) {
