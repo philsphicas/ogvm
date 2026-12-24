@@ -1,55 +1,53 @@
-name: Delete a closed pull request's image
+name: Delete the images of closed pull requests
 
 # CI publishes the image of a pull request as ghcr.io/OWNER/ogvm:pr-NUMBER
-# (publish-image in ci.yml). It goes when the pull request is closed or merged.
+# (publish-image in ci.yml). It is deleted after the pull request is closed:
+# with the next push to main, which its own merge is, or by the daily run.
+#
+# No event for the closing itself will do: pull_request does not run for a
+# pull request with conflicts, and GitHub does not allow pull_request_target
+# in public repositories by default.
 
-# pull_request_target, since pull_request workflows do not run for a pull
-# request with conflicts. This runs main's version of this file, and nothing
-# from the pull request.
 on:
-  pull_request_target:
-    types: [closed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
+concurrency:
+  group: delete-images
+
 jobs:
-  delete-image:
-    # The others have no image, as in TAG in ci.yml.
-    if: >-
-      github.repository == 'philsphicas/ogvm'
-      && github.event.pull_request.head.repo.full_name == github.repository
-      && github.event.pull_request.user.login != 'dependabot[bot]'
+  delete-images:
+    # A fork or another copy of the repository has none, as in TAG in ci.yml.
+    if: github.repository == 'philsphicas/ogvm'
     runs-on: ubuntu-latest
     permissions:
       packages: write
       pull-requests: read
-    # After a publish-image that is still running for the pull request.
-    concurrency:
-      group: image-pr-${{ github.event.pull_request.number }}
-      queue: max
     steps:
-      - name: Delete the image
+      - name: Delete the images
         # Explicitly bash: -e and pipefail.
         shell: bash
         env:
-          NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           versions=users/$GITHUB_REPOSITORY_OWNER/packages/container/ogvm/versions
-          # The API may lag behind a push that has just finished.
-          for wait in 0 10 30; do
-            sleep "$wait"
-            state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" --jq .state)
-            if [ "$state" != closed ]; then
-              echo "the pull request is $state again: its image stays"
-              exit 0
+          # Only images with a pull request's tag and no other: never a
+          # release's.
+          images=$(gh api --paginate "$versions" \
+            --jq '.[] | select(.metadata.container.tags | length == 1)
+              | "\(.id):\(.metadata.container.tags[0])" | select(test("^[0-9]+:pr-[0-9]+$"))')
+          for image in $images; do
+            id=${image%:*} number=${image#*:pr-}
+            state=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq .state)
+            if [ "$state" = closed ]; then
+              gh api -X DELETE "$versions/$id"
+              echo "pr-$number: deleted (version $id)"
+            else
+              echo "pr-$number: $state, stays"
             fi
-            # Only an image that has this tag and no other: never a release's.
-            ids=$(gh api --paginate "$versions" --jq ".[] | select(.metadata.container.tags == [\"pr-$NUMBER\"]) | .id")
-            if [ -n "$ids" ]; then break; fi
-          done
-          if [ -z "$ids" ]; then echo "there is no image pr-$NUMBER"; fi
-          for id in $ids; do
-            gh api -X DELETE "$versions/$id"
-            echo "deleted pr-$NUMBER (version $id)"
           done

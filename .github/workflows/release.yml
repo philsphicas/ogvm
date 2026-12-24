@@ -54,12 +54,19 @@ jobs:
         run: |
           # The version's section of CHANGELOG.md, "## X.Y.Z", for the top of
           # the release notes. X.Y.Z-PRE has it too, but does not need it.
+          tr -d '\r' <CHANGELOG.md >changelog.txt
           awk -v version="${VERSION%%-*}" '
             /^## / { found = $2 == version; next }
-            found && (NF || text) { text = 1; print }' CHANGELOG.md >new.md
+            found && (NF || text) { text = 1; print }' changelog.txt >new.md
           # A comment alone is no text.
           if ! grep -q '^[[:space:]]*[^<[:space:]]' new.md && [ "$VERSION" = "${VERSION%%-*}" ]; then
             echo "::error::CHANGELOG.md has no section '## $VERSION' with text for the release notes"
+            exit 1
+          fi
+          # Comments belong above the first version. Further down, one means
+          # that something is unfinished, and could hide what follows it.
+          if ! awk '/^## / { v = 1 } v && /<!--|-->/ { print "line " NR ": " $0; exit 1 }' changelog.txt; then
+            echo "::error::CHANGELOG.md has a comment (<!-- or -->) below its first version heading: finish the text and remove the comment"
             exit 1
           fi
           # candidate and promote find the image's digest in the notes by

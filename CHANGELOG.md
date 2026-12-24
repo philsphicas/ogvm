@@ -2,7 +2,7 @@
 
 What changes with each version of ogvm, for those who run it. The notes of a release start with its section here.
 
-<!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. -->
+<!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
 ## 0.3.0
 

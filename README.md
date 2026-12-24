@@ -947,7 +947,7 @@ docker pull ghcr.io/philsphicas/ogvm:main        # or :pr-NUMBER
 ```
 
 These images are public, as the releases are, but only for testing: the next push replaces
-one, a pull request's is deleted when it is closed, and none is ever promoted. `ogvm version`
+one, a pull request's is deleted after it is closed, and none is ever promoted. `ogvm version`
 says what is in one: `main`, or the pull request and its newest commit, as in `pr-77-9856ae8`,
 and the commit that was built, which for a pull request is GitHub's merge of it into its base
 branch. A pull request can only use QEMU builds and kernels that are already released, since
