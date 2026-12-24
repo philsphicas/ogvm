@@ -306,7 +306,7 @@ func bootView(ctx context.Context, diskPath, work string, tools Tools) (*view, e
 	}
 	v := &view{work: work}
 	if err := eachBlock(ctx, copied, func(_ int, data []byte) error {
-		v.sums = append(v.sums, sha256.Sum256(data))
+		v.sums = append(v.sums, blockSum(data))
 		return nil
 	}); err != nil {
 		return nil, err
@@ -373,6 +373,21 @@ func eachBlock(ctx context.Context, path string, f func(n int, data []byte) erro
 	}
 }
 
+// blockSum is the SHA-256 of data, a block of a view. A boot sums the whole
+// boot partition three times, and most of it is empty: the sum of an empty
+// block is known.
+func blockSum(data []byte) [sha256.Size]byte {
+	if bytes.Equal(data, emptyBlock) {
+		return emptySum
+	}
+	return sha256.Sum256(data)
+}
+
+var (
+	emptyBlock = make([]byte, viewBlock)
+	emptySum   = sha256.Sum256(emptyBlock)
+)
+
 // superblockSize is the size of an ext4 superblock, and of a journal's.
 const superblockSize = 1024
 
@@ -416,7 +431,7 @@ func (v *view) changes(ctx context.Context, late ...int64) ([]string, error) {
 	v.next = v.next[:0]
 	err := eachBlock(ctx, filepath.Join(v.work, viewFile), func(i int, data []byte) error {
 		n++
-		sum := sha256.Sum256(data)
+		sum := blockSum(data)
 		v.next = append(v.next, sum)
 		if i < len(v.sums) && sum == v.sums[i] {
 			return flush()

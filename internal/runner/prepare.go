@@ -232,16 +232,12 @@ func (r *runner) deviceTree(ctx context.Context, m *machine) (string, error) {
 // checked: it returns this ogvm's kernel for its release, and its SHA256,
 // and the firmware's initramfs, written to the runtime directory.
 func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd string, k bootKernel, err error) {
-	fw, err := readFirmwareKernel(firmware)
+	fw, initrd, err := r.unpackKernel(firmware, m.rundir)
 	if err != nil {
 		return "", "", bootKernel{}, err
 	}
 	sum, kernel, err := r.ogvmKernel(fw.Release)
 	if err != nil {
-		return "", "", bootKernel{}, err
-	}
-	initrd = filepath.Join(m.rundir, "initrd.cpio")
-	if err := fsutil.WriteAtomic(initrd, fw.Initramfs, 0o600); err != nil {
 		return "", "", bootKernel{}, err
 	}
 	return kernel, initrd, bootKernel{Release: fw.Release, SHA256: sum}, nil
