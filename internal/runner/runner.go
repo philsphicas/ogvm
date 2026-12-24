@@ -72,6 +72,8 @@ type runner struct {
 	// prepared is the startup config that prepare checked against the
 	// bundle, if it prepared the VM: the one first boot applies.
 	prepared []byte
+	// fresh is true only when this run prepared the VM or clone.
+	fresh bool
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -349,6 +351,7 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		}
 		fallthrough
 	case vmdir.Empty:
+		r.fresh = true
 		if r.settings.Golden != "" {
 			return r.prepareClone(ctx)
 		}
@@ -941,6 +944,7 @@ func (r *runner) planProvisioning(m *machine) error {
 		return err
 	}
 	plan.RegenerateIdentity = m.vm.Clone != nil
+	plan.FactoryFirst = r.fresh && m.model.Name == "CM8148-10G"
 	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
 		// Saved in this ogvm's schema, so that an ogvm without startup
 		// configs does not take over its first boot.
@@ -1860,6 +1864,14 @@ type provisioning struct {
 	session *console.Session
 }
 
+// A guest can reboot during provisioning. Only the first attempt can
+// assume a factory password, even if no progress was recorded.
+func (m *machine) nextProvisioningPlan() provision.Plan {
+	plan := m.plan
+	m.plan.FactoryFirst = false
+	return plan
+}
+
 // startProvisioning starts the pending first-boot provisioning in session,
 // which holds the console from before the guest starts. The attempt's outcome
 // arrives on the returned channel.
@@ -1881,13 +1893,14 @@ func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan 
 		return nil
 	}
 	progress := progressOf(p)
+	plan := m.nextProvisioningPlan()
 	results := make(chan provisioning, 1)
 	go func() {
 		timeouts := provision.DefaultTimeouts
 		if !m.spec.KVM() {
 			timeouts = provision.EmulatedTimeouts
 		}
-		err := provision.Run(session, m.plan, progress, timeouts, record, r.logf)
+		err := provision.Run(session, plan, progress, timeouts, record, r.logf)
 		results <- provisioning{err: err, session: session}
 	}()
 	return results

@@ -81,6 +81,9 @@ type Progress struct {
 // Plan is what to provision.
 type Plan struct {
 	RootPassword string
+	// FactoryFirst avoids a refused login when the guest is known to be
+	// in its factory state. Empty progress alone doesn't establish that.
+	FactoryFirst bool
 	// Addresses are the static addresses to give ports.
 	Addresses []Address
 	// FactoryStatic is the port with the factory's static address,
@@ -197,10 +200,9 @@ type session struct {
 
 // Run provisions the guest on c, which must hold the console from before
 // the guest starts. It resumes from progress, calling record after each step
-// so that an interrupted run resumes where it stopped. It logs in with the
-// requested password, else the factory one: the password may already have
-// been changed by an interrupted run. If it fails after logging in, it logs
-// out; if it cannot confirm that, it returns a ShellOpenError.
+// so that an interrupted run resumes where it stopped. Recorded passwords
+// take precedence over the plan's login order. If it fails after logging
+// in, it logs out; if it cannot confirm that, it returns a ShellOpenError.
 func Run(c Console, plan Plan, progress Progress, t Timeouts, record func(Progress) error, logf func(string, ...any)) error {
 	// The caller's record of the addresses is its own.
 	progress.Addresses = slices.Clone(progress.Addresses)
@@ -321,10 +323,14 @@ func AwaitLoginPrompt(c Console, timeout time.Duration) error {
 // login logs in as root, doing the forced password change if it is still
 // pending, and leaves a root shell.
 func (s *session) login(plan Plan) error {
-	// The pending password, if a change was interrupted, then the requested
-	// one, then the factory one.
+	// Avoid a refused login on a new VM. On resume, prefer the pending
+	// password, then the requested one, as the change may have taken effect.
+	first, second := plan.RootPassword, FactoryPassword
+	if plan.FactoryFirst && s.progress.PendingRootPassword == "" {
+		first, second = FactoryPassword, plan.RootPassword
+	}
 	var candidates []string
-	for _, p := range []string{s.progress.PendingRootPassword, plan.RootPassword, FactoryPassword} {
+	for _, p := range []string{s.progress.PendingRootPassword, first, second} {
 		if p != "" && !slices.Contains(candidates, p) {
 			candidates = append(candidates, p)
 		}
