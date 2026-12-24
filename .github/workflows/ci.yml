@@ -168,8 +168,8 @@ jobs:
       contents: read
       packages: write
       pull-requests: read
-    # One at a time for a tag, with the deletion in delete-image.yml. All of
-    # them wait: by default, a newer job would cancel the one waiting.
+    # One at a time for a tag. All of them wait: by default, a newer job would
+    # cancel the one waiting, even if that has the newer commit.
     concurrency:
       group: image-${{ needs.image.outputs.tag }}
       queue: max
