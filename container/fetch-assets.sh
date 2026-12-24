@@ -77,15 +77,22 @@ check_qemu() {
 		for program in "$1"/bin/*; do [ -x "$program" ] || return 1; done
 }
 
-grep -q '^qemu ' "$pins" && grep -q '^bios ' "$pins" && grep -q '^kernel ' "$pins" ||
+# pinned KIND prints the pins' lines of KIND. As for ogvm, any white space
+# separates their fields.
+pinned() {
+	grep "^[[:space:]]*$1[[:space:]]" "$pins"
+}
+
+pinned qemu >/dev/null && pinned bios >/dev/null && pinned kernel >/dev/null ||
 	{ echo "$pins must pin a QEMU build, a BIOS and a kernel" >&2; exit 1; }
-grep '^qemu ' "$pins" | while read -r _ _ build url sum manifest; do
-	# Of the platforms that share a build, only one has its URL.
-	if [ -z "$url" ]; then
-		grep -q "^qemu [^ ]* $build https://" "$pins" && continue
-		echo "$pins names the QEMU build $build, but no line has its URL" >&2
-		exit 1
-	fi
+# Of the platforms that share a QEMU build, only one has its URL.
+pinned qemu | while read -r _ _ build url _; do [ -z "$url" ] || echo "$build"; done >"$work/builds"
+pinned qemu | while read -r _ _ build _; do
+	grep -Fqx "$build" "$work/builds" ||
+		{ echo "$pins names the QEMU build $build, but no line has its URL" >&2; exit 1; }
+done
+pinned qemu | while read -r _ _ build url sum manifest; do
+	[ -n "$url" ] || continue
 	if [ -e "$dest/qemu/$build" ] || [ -L "$dest/qemu/$build" ]; then
 		check_qemu "$dest/qemu/$build" "$manifest" && published "$dest/qemu/$build" ||
 			{ echo "$dest/qemu/$build does not match its pins; remove it and run this again" >&2; exit 1; }
@@ -104,7 +111,7 @@ grep '^qemu ' "$pins" | while read -r _ _ build url sum manifest; do
 	mv "$work/ogvm-qemu-$build" "$dest/qemu/$build"
 	chmod a-w "$dest/qemu/$build"
 done
-grep '^bios ' "$pins" | while read -r _ name url sum; do
+pinned bios | while read -r _ name url sum; do
 	target=$dest/bios/$sum.bin
 	if [ -e "$target" ] || [ -L "$target" ]; then
 		[ -f "$target" ] && [ ! -L "$target" ] && small "$target" 1024 && published "$target" && hash_is "$target" "$sum" ||
@@ -116,7 +123,7 @@ grep '^bios ' "$pins" | while read -r _ name url sum; do
 	chmod a+r,a-w "$work/bios.bin"
 	mv -T "$work/bios.bin" "$target"
 done
-grep '^kernel ' "$pins" | while read -r _ release url sum; do
+pinned kernel | while read -r _ release url sum; do
 	target=$dest/kernels/$sum.zImage
 	if [ -e "$target" ] || [ -L "$target" ]; then
 		[ -f "$target" ] && [ ! -L "$target" ] && small "$target" 65536 && published "$target" && hash_is "$target" "$sum" ||
