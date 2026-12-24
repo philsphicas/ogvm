@@ -541,8 +541,8 @@ belongs to 1000 as it is.
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
 `/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G with firmware 26.11.1 and the default
-2 vCPUs took a little over 3 minutes from an empty VM directory to the end of provisioning,
-and a restart about a minute until the login prompt. On a busy host, both take longer. Give
+2 vCPUs took **TODO minutes** from an empty VM directory to the end of provisioning,
+and a restart **TODO seconds** until the login prompt. On a busy host, both take longer. Give
 the container at least as many CPUs as the guest.
 
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
