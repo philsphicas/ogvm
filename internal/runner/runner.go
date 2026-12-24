@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -633,7 +634,9 @@ type machine struct {
 	model model.Model
 	spec  model.Spec
 	qemu  assets.QEMU
-	bios  string
+	// qemuBuild is this ogvm's QEMU build, qemu.
+	qemuBuild assets.QEMUBuild
+	bios      string
 	// deviceTree is the CM8100's device tree, in rundir.
 	deviceTree string
 	cert       *x509.Certificate
@@ -726,8 +729,12 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			m.links.Close()
 		}()
 	}
-	if m.qemu, err = r.store.QEMU(vm.Assets.QEMU, vm.Assets.QEMUManifestSHA256); err != nil {
-		return fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+	// Any QEMU build runs the VM: its machine type fixes the hardware the
+	// guest sees. The BIOS is the VM's own, which the firmware's disk keys
+	// are sealed against.
+	m.qemuBuild = pinnedAssets().CurrentQEMU()
+	if m.qemu, err = r.store.QEMU(m.qemuBuild.ID, m.qemuBuild.ManifestSHA256); err != nil {
+		return err
 	}
 	if m.model.Platform == model.OM2200 {
 		if m.bios, err = r.store.BIOS(vm.Assets.BIOSSHA256); err != nil {
@@ -846,6 +853,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	ports, wiring := m.portStatus(), m.wiring()
 	r.publish(func(s *vmdir.Status) {
 		s.Console, s.SerialPorts, s.CPUs, s.MemoryMiB, s.State, s.Ports, s.Wiring = consoleSocket, portsDir, m.cpus, m.mem, vmdir.StateStarting, ports, wiring
+		s.QEMU = m.qemuBuild.ID
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
 	if m.model.Cellular && !vm.Provisioning.Complete {
@@ -1261,6 +1269,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		version = "unknown"
 	}
 	booting := fmt.Sprintf("booting %s (firmware %s)", sel.Slot, version)
+	var kernel bootKernel
 	switch m.model.Platform {
 	case model.OM2200:
 		machine.BIOS, machine.VPD = m.bios, filepath.Join(m.rundir, "vpd.bin")
@@ -1268,13 +1277,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", err
 		}
 	case model.CM8100:
-		release := ""
-		if machine.Kernel, machine.Initrd, release, err = r.stageKernel(m, sel.Kernel); err != nil {
+		if machine.Kernel, machine.Initrd, kernel, err = r.stageKernel(m, sel.Kernel); err != nil {
 			// As after an upgrade to a firmware with a new kernel.
 			return 0, "", fmt.Errorf("booting %s (firmware %s): %w", sel.Slot, version, err)
 		}
 		machine.DeviceTree, machine.UplinkMAC = m.deviceTree, m.vm.MAC(uplinkMAC)
-		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, version, release)
+		booting = fmt.Sprintf("booting %s (firmware %s, kernel %s)", sel.Slot, version, kernel.Release)
 	}
 	if m.spec.KernelOptions != "" {
 		machine.Append += " " + m.spec.KernelOptions
@@ -1334,6 +1342,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if err := tpmInitialized(r.dir, m.vm); err != nil {
 			return 0, "", err
 		}
+	}
+	if err := r.recordAssets(m, kernel); err != nil {
+		return 0, "", err
 	}
 	// A serial log is evidence that the TPM made its state (launched), so
 	// it starts only now, before the guest runs.
@@ -1820,6 +1831,41 @@ func (r *runner) booted(m *machine) error {
 		return err
 	}
 	*m.vm = next
+	return nil
+}
+
+// recordAssets records in vm.json the QEMU build and, on a CM8100, the
+// ogvm kernel k that boot the VM, where they are not those that last did.
+func (r *runner) recordAssets(m *machine, k bootKernel) error {
+	b, a := m.qemuBuild, m.vm.Assets
+	qemuChanged := a.QEMU != b.ID || a.QEMUManifestSHA256 != b.ManifestSHA256
+	was, known := a.Kernels[k.Release]
+	kernelChanged := k.Release != "" && was != k.SHA256
+	if !qemuChanged && !kernelChanged {
+		return nil
+	}
+	next := *m.vm
+	next.Assets.QEMU, next.Assets.QEMUManifestSHA256 = b.ID, b.ManifestSHA256
+	if kernelChanged {
+		next.Assets.Kernels = maps.Clone(next.Assets.Kernels)
+		if next.Assets.Kernels == nil {
+			next.Assets.Kernels = map[string]string{}
+		}
+		next.Assets.Kernels[k.Release] = k.SHA256
+	}
+	if err := next.Save(r.dir); err != nil {
+		return err
+	}
+	*m.vm = next
+	if qemuChanged {
+		r.logf("running on this ogvm's QEMU build %s; the VM last used %s", b.ID, a.QEMU)
+	}
+	switch {
+	case kernelChanged && known:
+		r.logf("booting this ogvm's kernel %s for %s; the VM last booted %s for it", k.SHA256, k.Release, was)
+	case kernelChanged:
+		r.logf("the firmware's kernel is now %s: booting the ogvm kernel %s for it", k.Release, k.SHA256)
+	}
 	return nil
 }
 

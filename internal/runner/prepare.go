@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,7 +65,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	pins := assets.Pinned()
+	pins := pinnedAssets()
 	qemuPin := pins.CurrentQEMU()
 	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
 	if err != nil {
@@ -118,7 +117,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		if err != nil {
 			return nil, err
 		}
-		sum, _, err := r.ogvmKernel(k.Release, nil)
+		sum, _, err := r.ogvmKernel(k.Release)
 		if err != nil {
 			return nil, err
 		}
@@ -185,23 +184,19 @@ const maxFirmwareKernel = model.BootSectors * 512
 // pinnedAssets are the assets this ogvm pins; tests replace them.
 var pinnedAssets = assets.Pinned
 
-// ogvmKernel returns the SHA256 and path of the ogvm kernel for the
-// firmware kernel release: the one pins has for it, else this ogvm's.
-func (r *runner) ogvmKernel(release string, pins map[string]string) (string, string, error) {
-	sum, ok := pins[release]
+// ogvmKernel returns the SHA256 and path of this ogvm's kernel for the
+// firmware kernel release.
+func (r *runner) ogvmKernel(release string) (string, string, error) {
+	k, ok := pinnedAssets().CurrentKernel(release)
 	if !ok {
-		current, ok := pinnedAssets().CurrentKernel(release)
-		if !ok {
-			return "", "", fmt.Errorf("this ogvm has no ogvm kernel for the firmware's kernel %s (it has kernels for %s); use an ogvm that does",
-				release, strings.Join(pinnedAssets().KernelReleases(), ", "))
-		}
-		sum = current.SHA256
+		return "", "", fmt.Errorf("this ogvm has no ogvm kernel for the firmware's kernel %s (it has kernels for %s); use an ogvm that does",
+			release, strings.Join(pinnedAssets().KernelReleases(), ", "))
 	}
-	path, err := r.store.Kernel(sum)
+	path, err := r.store.Kernel(k.SHA256)
 	if err != nil {
-		return "", "", fmt.Errorf("%w; this VM needs an ogvm whose asset store has it", err)
+		return "", "", err
 	}
-	return sum, path, nil
+	return k.SHA256, path, nil
 }
 
 // uplinkMAC is the MAC address index of the CM8100's switch uplink.
@@ -234,33 +229,28 @@ func (r *runner) deviceTree(ctx context.Context, m *machine) (string, error) {
 }
 
 // stageKernel stages the boot of the CM8100 firmware kernel at firmware,
-// checked: it returns the ogvm kernel for its release, which it pins if
-// the VM has not booted that release before, and the firmware's initramfs,
-// written to the runtime directory.
-func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd, release string, err error) {
-	k, err := readFirmwareKernel(firmware)
+// checked: it returns this ogvm's kernel for its release, and its SHA256,
+// and the firmware's initramfs, written to the runtime directory.
+func (r *runner) stageKernel(m *machine, firmware string) (kernel, initrd string, k bootKernel, err error) {
+	fw, err := readFirmwareKernel(firmware)
 	if err != nil {
-		return "", "", "", err
+		return "", "", bootKernel{}, err
 	}
-	sum, kernel, err := r.ogvmKernel(k.Release, m.vm.Assets.Kernels)
+	sum, kernel, err := r.ogvmKernel(fw.Release)
 	if err != nil {
-		return "", "", "", err
+		return "", "", bootKernel{}, err
 	}
 	initrd = filepath.Join(m.rundir, "initrd.cpio")
-	if err := fsutil.WriteAtomic(initrd, k.Initramfs, 0o600); err != nil {
-		return "", "", "", err
+	if err := fsutil.WriteAtomic(initrd, fw.Initramfs, 0o600); err != nil {
+		return "", "", bootKernel{}, err
 	}
-	if _, ok := m.vm.Assets.Kernels[k.Release]; !ok {
-		next := *m.vm
-		next.Assets.Kernels = maps.Clone(next.Assets.Kernels)
-		next.Assets.Kernels[k.Release] = sum
-		if err := next.Save(r.dir); err != nil {
-			return "", "", "", err
-		}
-		*m.vm = next
-		r.logf("the firmware's kernel is now %s: pinned the ogvm kernel %s for it", k.Release, sum)
-	}
-	return kernel, initrd, k.Release, nil
+	return kernel, initrd, bootKernel{Release: fw.Release, SHA256: sum}, nil
+}
+
+// bootKernel is the ogvm kernel a CM8100 boot uses.
+type bootKernel struct {
+	// Release is the firmware kernel's release, SHA256 the ogvm kernel's.
+	Release, SHA256 string
 }
 
 // BakedFirmware is where a firmware image holds its bundle (see the
