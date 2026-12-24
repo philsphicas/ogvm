@@ -1,0 +1,36 @@
+# Changelog
+
+What changes with each version of ogvm, for those who run it. The notes of a release start with its section here.
+
+<!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. -->
+
+## 0.3.0
+
+**CM8100 VMs are much faster.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
+
+| | 0.2.0 | 0.3.0 |
+|---|---:|---:|
+| A new VM, until its first setup is complete | 9 to 10 minutes | a little over 3 minutes |
+| A restart, until the login prompt | 3 minutes | 1 minute |
+| Eight test commands in its shell (starting programs, a Python loop, three `ogcli` queries), together | 20 seconds | 5 seconds |
+| Of these, `ogcli get ports` alone | 10 seconds | 2.4 seconds |
+
+This comes from a faster QEMU, new kernels and a shorter first setup. Existing CM8100 VMs get the new QEMU and kernels at their next start. OM2200 VMs, which run under KVM, were fast already; they gain a few seconds, mostly in their first setup.
+
+### Fixed
+
+- A CM8100 VM with firmware 25.11.9 or 26.08.2 could freeze: its console stopped, and it no longer answered on the network until it was restarted ([ogvm-kernels#6](https://github.com/philsphicas/ogvm-kernels/pull/6)).
+- A CM8100 VM with any firmware could also crash, with `Insufficient stack space to handle exception!` on its console ([ogvm-kernels#3](https://github.com/philsphicas/ogvm-kernels/pull/3), [ogvm-kernels#7](https://github.com/philsphicas/ogvm-kernels/pull/7)).
+- In a CM8100 VM with two or more vCPUs, a program could read outdated data and possibly overwrite memory that no longer belonged to it. A program made to provoke this fault did read outdated data in a small test VM. On a CM8148, it has not been seen ([ogvm-kernels#6](https://github.com/philsphicas/ogvm-kernels/pull/6)).
+- Making a golden image of an OM2248-10G failed with firmware 26.11.1 ([#78](https://github.com/philsphicas/ogvm/pull/78)).
+- If the first setup of a VM whose hostname ends in "login" was interrupted, it could leave a root shell open on the console when it resumed, for whoever attached to the console next. With a hostname that ends in "password", the resumed setup failed ([#73](https://github.com/philsphicas/ogvm/pull/73)).
+- If a new VM restarts during its first boot and a slow or busy host is the likely reason, ogvm now says so, and what helps ([#74](https://github.com/philsphicas/ogvm/pull/74)).
+
+### Before you upgrade
+
+- **Existing VMs** and clones start with the new image as they are, and existing golden images can still be cloned.
+- **Going back to 0.2.0:** once a CM8100 VM has started with 0.3.0, the 0.2.0 image can no longer start it. If you may want to go back, stop the VM and copy its whole directory before its first start with 0.3.0.
+- **Stopping a CM8100 VM:** for the firmware, `docker stop` is like a power cut. File data that it hasn't written to its disk by then is lost, and that can now be more than before: with the default 2 GiB of memory, about 315 MiB of such data can pile up before Linux slows programs down, instead of about 125. To keep the data, shut the VM down from the inside, for example with `poweroff` in its shell.
+- **Large programs:** a single program in a CM8100 VM now has 1,776 MiB of address space instead of 3,056. In tests with firmware 26.08.2 and 26.11.1, the firmware's own programs stayed far below that. It can matter for large programs that you have added, for example in containers.
+- **Your own device rules or scripts:** in CM8100 VMs, the virtual terminals `/dev/tty0` to `/dev/tty63` no longer exist, and at boot, udev rules no longer get events for drivers, buses and most built-in kernel modules. Events for devices still come, and the serial console is unchanged.
+- **Waiting for the first setup:** `ogvm show --json` now reports `provisioning_state` as `complete` as soon as the setup is done. The console only takes your input once the login prompt is back, usually a few seconds later.
