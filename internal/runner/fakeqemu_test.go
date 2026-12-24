@@ -635,6 +635,37 @@ func TestThreeFailedFirstBootsStop(t *testing.T) {
 	}
 }
 
+// TestASlowFirstBootIsExplained checks that ogvm names the firmware's time
+// limits as the likely reason when the guest restarts in the first boot of a
+// VM, and only if it ran long enough for them.
+func TestASlowFirstBootIsExplained(t *testing.T) {
+	const reason = "setting up its configuration takes too long"
+	for _, tc := range []struct {
+		never, poweringOff bool
+		ran                time.Duration
+		want               bool
+	}{
+		{never: true, ran: configLimit, want: true},
+		{never: true, ran: configLimit - 1},
+		{ran: time.Hour},
+		// A golden image, after its login prompt.
+		{never: true, poweringOff: true, ran: time.Hour},
+	} {
+		m := &machine{vm: &vmdir.VM{NeverBooted: tc.never}, poweringOff: tc.poweringOff, ran: tc.ran}
+		if got := m.slowFirstBoot(); strings.Contains(got, reason) != tc.want {
+			t.Errorf("%+v: got %q", tc, got)
+		}
+	}
+	saved := configLimit
+	t.Cleanup(func() { configLimit = saved })
+	configLimit = 1
+	failing := fakeBoot{Say: "Loading...\n"}
+	_, log, _, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true }, failing, failing, failing)
+	if err == nil || !strings.Contains(err.Error(), reason) || strings.Count(log, reason) != 2 {
+		t.Fatalf("Run: %v\nlog:\n%s", err, log)
+	}
+}
+
 func TestAGoodBootThenARebootStartsAgain(t *testing.T) {
 	// The first boot of a VM: marked good, it is recorded as booted.
 	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true },

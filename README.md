@@ -64,6 +64,12 @@ static addresses (`OGVM_NETn_ADDR`), sets the hostname to the node name, applies
 startup config (`OGVM_STARTUP_CONFIG`) and logs out again. Log in as `root` with that
 password, unless the startup config changes it.
 
+Leave the host CPU to spare for the first boot. The firmware restarts when one of the
+services that set up its configuration takes longer than its time limit, 2 or 10 minutes,
+as on a slow host or with many VMs booting at once. ogvm starts it again, but gives up
+after the third restart in a row: then give the VM more CPUs, or start fewer at the same
+time.
+
 `/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
 volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
 guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
