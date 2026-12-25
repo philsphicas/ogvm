@@ -6,31 +6,35 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 ## 0.3.2
 
-<!-- TODO: the times from the release measurement, in both tables below and in README.md under "CM8100"; the sentence about SSH in the first paragraph, which goes if the measurement does not show it; and the pull request under "Fixed". The release workflow stops as long as this comment is here. -->
-
-**Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, start much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, TODO of TODO VMs still couldn't be reached over SSH TODO minutes after such a start. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:
+**Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, restart much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, it took especially long until such a VM could be reached over SSH from another network, because the firmware's connection manager kept exceeding its own time limits. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:
 
 | | 0.3.1 | 0.3.2 |
 |---|---:|---:|
-| A restart of four VMs at the same moment on four CPUs, until the login prompt (average) | TODO | TODO |
-| Eight test commands in the shell of each VM (starting programs, a Python loop, three `ogcli` queries), while all four run them | TODO | TODO |
-| A restart of one VM on a single CPU, until SSH answers | TODO | TODO |
-| The eight test commands in that VM | TODO | TODO |
+| A restart of four VMs at the same moment on four CPUs, until the login prompt | 152 s | 90 s |
+| The same restart, until a login over SSH works from the same network | 138 s | 68 s |
+| Eight test commands in the shell of each VM (starting programs, a Python loop, three `ogcli` queries), while all four run them | 7.3 s | 4.6 s |
+| A restart of one VM on a single CPU, until a login over SSH works from the same network | 163 s | 60 s |
+| The eight test commands in that VM | 12.9 s | 4.6 s |
+
+The times of the four VMs are averages of eight starts with each version, and those of the single VM are averages of two. The 12.9 seconds come from only one of the two starts with 0.3.1: in the other one, the VM was still busy starting after 20 minutes, and the commands took between 40 and 121 seconds.
 
 **With enough CPUs, a CM8100 VM is a little faster too,** above all when it starts programs. These are the times of one CM8148-10G:
 
 | | 0.3.1 | 0.3.2 |
 |---|---:|---:|
-| A new VM, until its first setup is complete | TODO | TODO |
-| A restart, until the login prompt | TODO | TODO |
-| The eight test commands | TODO | TODO |
-| Of these, `ogcli get ports` alone | TODO | TODO |
+| A restart, until the login prompt | 50.7 s | 48.5 s |
+| The eight test commands | 4.15 s | 3.83 s |
+| Of these, `ogcli get ports` alone | 1.89 s | 1.75 s |
+
+Each value is the average of two VMs. The times of 0.3.1 were measured again for this comparison, so they differ slightly from those in the notes of 0.3.1.
+
+The first setup of a new VM got about 5% faster: with six VMs being set up at the same time, it took 3 minutes 17 seconds instead of 3 minutes 27 (averages of 12 VMs with each version).
 
 All of this comes from a new QEMU and new kernels. Existing CM8100 VMs get them at their next start. Nothing changes for OM2200 VMs.
 
 ### Fixed
 
-- If one virtual CPU of a CM8100 VM changed program code while another one was running it, the other one could go on with the old code. This has only been seen in tests made to provoke it (TODO: the pull request in ogvm-qemu).
+- If one virtual CPU of a CM8100 VM changed program code while another one was running it, the other one could go on with the old code. A program that writes code in one thread and runs it in another could run into this. It has only been seen in tests made to provoke it. They no longer show it, although it is still possible in very rare cases ([ogvm-qemu#19](https://github.com/philsphicas/ogvm-qemu/pull/19)).
 
 ### Before you upgrade
 
