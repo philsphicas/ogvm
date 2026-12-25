@@ -541,13 +541,13 @@ belongs to 1000 as it is.
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
 `/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G with firmware 26.11.1 and the default
-2 vCPUs took about 2 minutes 40 seconds from an empty VM directory to the end of
-provisioning, and a restart about 50 seconds until the login prompt. On a busy host, both
+2 vCPUs took **TODO minutes** from an empty VM directory to the end of
+provisioning, and a restart **TODO seconds** until the login prompt. On a busy host, both
 take longer. Give the container at least as many CPUs as the guest.
 
-If the host has at least four CPUs to spare, `OGVM_CPUS=4` makes a restart faster: on the
-same host, the login prompt came about 8 seconds sooner. Commands in the guest didn't get
-faster, and the restart used about 16% more CPU time in total.
+If the host has at least four CPUs to spare, `OGVM_CPUS=4` makes a restart faster: with
+0.3.1 on the same host, the login prompt came about 8 seconds sooner. Commands in the guest
+didn't get faster, and the restart used about 16% more CPU time in total.
 
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
 limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it

@@ -4,6 +4,41 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.3.2
+
+<!-- TODO: the times from the release measurement, in both tables below and in README.md under "CM8100"; the sentence about SSH in the first paragraph, which goes if the measurement does not show it; and the pull request under "Fixed". The release workflow stops as long as this comment is here. -->
+
+**Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, start much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, TODO of TODO VMs still couldn't be reached over SSH TODO minutes after such a start. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:
+
+| | 0.3.1 | 0.3.2 |
+|---|---:|---:|
+| A restart of four VMs at the same moment on four CPUs, until the login prompt (average) | TODO | TODO |
+| Eight test commands in the shell of each VM (starting programs, a Python loop, three `ogcli` queries), while all four run them | TODO | TODO |
+| A restart of one VM on a single CPU, until SSH answers | TODO | TODO |
+| The eight test commands in that VM | TODO | TODO |
+
+**With enough CPUs, a CM8100 VM is a little faster too,** above all when it starts programs. These are the times of one CM8148-10G:
+
+| | 0.3.1 | 0.3.2 |
+|---|---:|---:|
+| A new VM, until its first setup is complete | TODO | TODO |
+| A restart, until the login prompt | TODO | TODO |
+| The eight test commands | TODO | TODO |
+| Of these, `ogcli get ports` alone | TODO | TODO |
+
+All of this comes from a new QEMU and new kernels. Existing CM8100 VMs get them at their next start. Nothing changes for OM2200 VMs.
+
+### Fixed
+
+- If one virtual CPU of a CM8100 VM changed program code while another one was running it, the other one could go on with the old code. This has only been seen in tests made to provoke it (TODO: the pull request in ogvm-qemu).
+
+### Before you upgrade
+
+- **Existing VMs** and clones start with the new image as they are, and existing golden images can still be cloned.
+- **Going back to 0.3.1** needs no preparation: the 0.3.1 image also starts VMs that have run with 0.3.2.
+- **If you use an asset store of your own,** for example because you run ogvm natively, without its container image, update it too: CM8100 VMs need the new QEMU build and kernels. In this version's source, `make assets` updates the per-user store, by default `~/.cache/ogvm`, and `sh container/fetch-assets.sh DIR` any other.
+- **Coming from a version before 0.3.0,** please also read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0), above all if you may want to go back.
+
 ## 0.3.1
 
 **CM8100 VMs are faster than with 0.3.0.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
