@@ -4,6 +4,30 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.3.1
+
+**CM8100 VMs are faster than with 0.3.0.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
+
+| | 0.3.0 | 0.3.1 |
+|---|---:|---:|
+| A new VM, until its first setup is complete | 2 min 52 s | 2 min 39 s |
+| A restart, until the login prompt | 60 s | 51 s |
+| Eight test commands in its shell (starting programs, a Python loop, three `ogcli` queries), together | 5.0 s | 4.1 s |
+| Of these, `ogcli get ports` alone | 2.2 s | 1.8 s |
+
+Each value is the average of two VMs. The times of 0.3.0 were measured again for this comparison, so they differ slightly from those in the notes of 0.3.0.
+
+The difference comes from a faster QEMU. Existing CM8100 VMs get it at their next start.
+
+**New OM2200 VMs with firmware 26.11.1 are ready in about half the time.** In a test on a busy host, the first setup of an OM2248-10G took 4 minutes instead of almost 9. After it, such a VM keeps one more network interface, `eth0`, which leads nowhere, until it is restarted or reboots ([#85](https://github.com/philsphicas/ogvm/pull/85)).
+
+### Before you upgrade
+
+- **Existing VMs** and clones start with the new image as they are, and existing golden images can still be cloned.
+- **Going back to 0.3.0** needs no preparation: the 0.3.0 image also starts VMs that have run with 0.3.1.
+- **If you run ogvm natively,** without its container image, update its asset store too, because CM8100 VMs need the new QEMU build. In this version's source, `make assets` updates the per-user store, by default `~/.cache/ogvm`, and `sh container/fetch-assets.sh DIR` any other.
+- **Coming from a version before 0.3.0,** please also read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0), above all if you may want to go back.
+
 ## 0.3.0
 
 **CM8100 VMs are much faster.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
