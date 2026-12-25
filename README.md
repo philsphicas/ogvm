@@ -545,6 +545,10 @@ The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they ne
 provisioning, and a restart about 50 seconds until the login prompt. On a busy host, both
 take longer. Give the container at least as many CPUs as the guest.
 
+If the host has at least four CPUs to spare, `OGVM_CPUS=4` makes a restart faster: on the
+same host, the login prompt came about 8 seconds sooner. Commands in the guest didn't get
+faster, and the restart used about 16% more CPU time in total.
+
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
 limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it
 then logs `timeout for action carrier-up` and, for example, never installs a port's
