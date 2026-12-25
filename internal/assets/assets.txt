@@ -8,7 +8,7 @@
 #   manifest lists the SHA256 of every file. Each platform names its build;
 #   they can be the same: then only one of the lines has the URL and SHA256s.
 qemu om2200 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
-qemu cm8100 10.0.16-1440634c9e90 https://github.com/philsphicas/ogvm-qemu/releases/download/v5/ogvm-qemu-10.0.16-1440634c9e90-linux-x86_64.tar.gz f2da5b4992a7c847ee6853499c459580d88074adb4a20efe64ccd6494c0cac64 09f3d8efb85769993968ad5523ddcac68481ca6379fb975c7310f32740078d06
+qemu cm8100 10.0.16-c7a83a8a9b1a https://github.com/philsphicas/ogvm-qemu/releases/download/v6/ogvm-qemu-10.0.16-c7a83a8a9b1a-linux-x86_64.tar.gz df1f33a1f170754b33d718c23f3eed8905c63acf5a32edf8dadb8a2e700205d4 3d8563bc405b4dc14986d65deaf7f72a9b607363378ef18f9fb5023d50cd9b4d
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
@@ -25,7 +25,7 @@ bios seabios-vpd-v0.2.0-normalized-smbios https://github.com/philsphicas/seabios
 #   Linux at the firmware kernel's release RELEASE, installed as
 #   kernels/SHA256.zImage. Each boot takes the last line for the firmware
 #   kernel's release.
-kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.6.84-og.zImage d9a3472f63a55fbb7d0888e9c605fca44c1232a9c50c58fcf0d14213064d2383
-kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.18.33-og.zImage 127e9abbca85a55745adb6be457be8169a77605ba7f3f6ac4531c7c711e536ff
-kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.6.142-og.zImage 08752ad6a1dee68082d8b5d286c253c0e92e7e78cea586b8153bdf6609c2d019
-kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v4/cm8100-6.18.57-og.zImage b884c3e73f509caa083b7ecab8d4a0b3ebf5bf2676524b9e211bf9fd516b2bd3
+kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.6.84-og.zImage aa91843d775220477e69c191da9235432f45df6eba949555784eb2d35ca9032e
+kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.18.33-og.zImage 27a8475b406b3a96c4265bb8433565c485b88ae377c1e16c8d35e47c9c522ab4
+kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.6.142-og.zImage 316ba6f14077dac75e79a9a0ee70b3d36b008fb132f4c43d7c6e552c0b126ea0
+kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.18.57-og.zImage cfca5b632ce13c7e3e969ab6d04fae8b4f0830d3a610f7b4ef8d7d9b82eee4fa
