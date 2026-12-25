@@ -6,18 +6,18 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 ## 0.3.1
 
-<!-- TODO: the times from the release measurement, in the table below and in README.md under "CM8100". The release workflow stops as long as this comment is here. -->
-
 **CM8100 VMs are faster than with 0.3.0.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
 
 | | 0.3.0 | 0.3.1 |
 |---|---:|---:|
-| A new VM, until its first setup is complete | TODO | TODO |
-| A restart, until the login prompt | TODO | TODO |
-| Eight test commands in its shell (starting programs, a Python loop, three `ogcli` queries), together | TODO | TODO |
-| Of these, `ogcli get ports` alone | TODO | TODO |
+| A new VM, until its first setup is complete | 2 min 52 s | 2 min 39 s |
+| A restart, until the login prompt | 60 s | 51 s |
+| Eight test commands in its shell (starting programs, a Python loop, three `ogcli` queries), together | 5.0 s | 4.1 s |
+| Of these, `ogcli get ports` alone | 2.2 s | 1.8 s |
 
-This comes from a faster QEMU. Existing CM8100 VMs get it at their next start.
+Each value is the average of two VMs. The times of 0.3.0 were measured again for this comparison, so they differ slightly from those in the notes of 0.3.0.
+
+The difference comes from a faster QEMU. Existing CM8100 VMs get it at their next start.
 
 **New OM2200 VMs with firmware 26.11.1 are ready in about half the time.** In a test on a busy host, the first setup of an OM2248-10G took 4 minutes instead of almost 9. After it, such a VM keeps one more network interface, `eth0`, which leads nowhere, until it is restarted or reboots ([#85](https://github.com/philsphicas/ogvm/pull/85)).
 
@@ -25,7 +25,7 @@ This comes from a faster QEMU. Existing CM8100 VMs get it at their next start.
 
 - **Existing VMs** and clones start with the new image as they are, and existing golden images can still be cloned.
 - **Going back to 0.3.0** needs no preparation: the 0.3.0 image also starts VMs that have run with 0.3.1.
-- **If you run ogvm natively,** without its container image, also run `make assets` from this version's source: CM8100 VMs need the new QEMU build in the asset store.
+- **If you run ogvm natively,** without its container image, update its asset store too, because CM8100 VMs need the new QEMU build. In this version's source, `make assets` updates the per-user store, by default `~/.cache/ogvm`, and `sh container/fetch-assets.sh DIR` any other.
 - **Coming from a version before 0.3.0,** please also read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0), above all if you may want to go back.
 
 ## 0.3.0
