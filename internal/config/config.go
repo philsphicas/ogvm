@@ -4,6 +4,7 @@ package config
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -88,8 +89,6 @@ type Settings struct {
 	Ports map[int]Port
 	// addressing is what is wrong with OGVM_NETn_ADDR and _GATEWAY.
 	addressing error
-	// addressingSet: one of them is set.
-	addressingSet bool
 }
 
 // Environ turns os.Environ-style entries into a map; the first entry of a
@@ -108,11 +107,10 @@ func Environ(entries []string) map[string]string {
 	return env
 }
 
-// Parse reads the settings from env. It returns warnings for variables that
-// ogvm does not use, and for links in a container, which are ignored there.
+// Parse reads the settings from env, warning about variables ogvm does not use.
 // It does not check the provisioning settings, which matter only until
 // first-boot provisioning is done: see CheckProvisioning.
-func Parse(env map[string]string, inContainer bool) (Settings, []string, error) {
+func Parse(env map[string]string) (Settings, []string, error) {
 	var s Settings
 	warnings := Check(env)
 	s.Model = env[EnvModel]
@@ -158,11 +156,10 @@ func Parse(env map[string]string, inContainer bool) (Settings, []string, error) 
 	if s.MemoryMiB, err = positive(env, EnvMemory); err != nil {
 		return s, warnings, err
 	}
-	netWarnings, err := s.parseNetwork(env, inContainer)
-	if err == nil && s.GoldenMake && s.addressingSet {
+	if err = s.parseNetwork(env); err == nil && s.GoldenMake && s.AddressingSet() {
 		err = fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset OGVM_NETn_ADDR and _GATEWAY (its clones use them)", EnvGoldenMake)
 	}
-	return s, append(warnings, netWarnings...), err
+	return s, warnings, err
 }
 
 func positive(env map[string]string, name string) (int, error) {
@@ -298,7 +295,7 @@ func Check(env map[string]string) []string {
 		}
 		suggestion := closest(name)
 		if m := netVariable.FindStringSubmatch(name); m != nil {
-			if isNetSuffix(m[2]) {
+			if slices.Contains(netSuffixes, m[2]) {
 				// Parse reports a malformed port number.
 				continue
 			}
@@ -361,36 +358,9 @@ var hostnamePattern = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z
 // Opengear accepts as its hostname.
 func ValidHostname(name string) bool { return hostnamePattern.MatchString(name) }
 
-// ContainerMarker exists only in ogvm's container image.
-const ContainerMarker = "/etc/ogvm/container"
-
-// InContainer reports whether ogvm runs in its container image.
-func InContainer() bool {
-	_, err := os.Lstat(ContainerMarker)
-	return err == nil
-}
-
-// ContainerDir is the VM directory in a container.
-const ContainerDir = "/data"
-
-// Dir resolves the VM directory: arg if given, else OGVM_DIR, else /data in
-// a container, else the current directory. It returns an absolute path.
-func Dir(arg string, env map[string]string, inContainer bool) (string, error) {
-	dir := arg
-	switch {
-	case dir != "":
-	case env[EnvDir] != "":
-		dir = env[EnvDir]
-	case inContainer:
-		dir = ContainerDir
-	default:
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		dir = wd
-	}
-	abs, err := filepath.Abs(dir)
+// Dir returns the absolute path of the VM directory: arg, OGVM_DIR or /data.
+func Dir(arg string, env map[string]string) (string, error) {
+	abs, err := filepath.Abs(cmp.Or(arg, env[EnvDir], "/data"))
 	if err != nil {
 		return "", err
 	}
@@ -404,18 +374,14 @@ func Dir(arg string, env map[string]string, inContainer bool) (string, error) {
 // node's name (its clab-node-name label).
 const clabNodeName = "CLAB_LABEL_CLAB_NODE_NAME"
 
-// NodeName returns the node name: containerlab's node name, or the
-// container's hostname, in a container; DIR's base name natively. It names
-// a directory (/consoles/NODE), so it must be a plain file name.
-func NodeName(env map[string]string, inContainer bool, dir string) (string, error) {
-	name := filepath.Base(dir)
-	if inContainer {
-		name = env[clabNodeName]
-		if name == "" {
-			var err error
-			if name, err = os.Hostname(); err != nil {
-				return "", err
-			}
+// NodeName returns containerlab's node name or the container's hostname.
+// It names a directory (/consoles/NODE), so it must be a plain file name.
+func NodeName(env map[string]string) (string, error) {
+	name := env[clabNodeName]
+	if name == "" {
+		var err error
+		if name, err = os.Hostname(); err != nil {
+			return "", err
 		}
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\x00") {

@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -60,46 +59,15 @@ type Machine struct {
 	Backends []Backend
 }
 
-// Backend is what a network port's NIC is joined to: a TAP, QEMU's
-// user-mode router (NAT), or, with neither, nothing.
+// Backend is what a network port's NIC is joined to: a TAP or nothing.
 type Backend struct {
 	TAP string
-	NAT *NAT
 }
 
-// NAT is QEMU's user-mode router on a port: the guest gets an address in
-// Subnet by DHCP, and its traffic leaves through QEMU's own sockets.
-type NAT struct {
-	// Subnet is the port's own network; the router is its .2, the DNS
-	// server its .3, and the guest gets .15 onwards.
-	Subnet netip.Prefix
-	// Forwards are the TCP connections to the host's loopback address
-	// that are passed on to the guest.
-	Forwards []Forward
-}
-
-// Forward passes TCP connections to 127.0.0.1:Host on to the guest's
-// port Guest.
-type Forward struct{ Host, Guest int }
-
-// NATSubnet is the subnet of network port i (0 for net1) on NAT: net1 has
-// QEMU's default, 10.0.2.0/24, net2 10.0.3.0/24, and so on, so that the
-// guest can tell its NAT ports apart.
-func NATSubnet(i int) netip.Prefix {
-	return netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, byte(2 + i), 0}), 24)
-}
-
-// host returns the address n in subnet, a /24.
-func host(subnet netip.Prefix, n byte) string {
-	a := subnet.Addr().As4()
-	a[3] = n
-	return netip.AddrFrom4(a).String()
-}
-
-// ValidTAP reports whether name is a valid interface name (1-15 bytes,
+// validTAP reports whether name is a valid interface name (1-15 bytes,
 // not . or .., without /, : or whitespace) that QEMU's options can carry
 // (without a comma).
-func ValidTAP(name string) bool {
+func validTAP(name string) bool {
 	if len(name) < 1 || len(name) > 15 || name == "." || name == ".." {
 		return false
 	}
@@ -113,28 +81,11 @@ func ValidTAP(name string) bool {
 
 // netdev returns the -netdev option of port i's backend.
 func (b Backend) netdev(id string, i int) (string, error) {
-	switch {
-	case b.TAP != "" && b.NAT != nil:
-		return "", fmt.Errorf("%s has both a TAP and NAT", id)
-	case b.TAP != "":
-		if !ValidTAP(b.TAP) {
+	if b.TAP != "" {
+		if !validTAP(b.TAP) {
 			return "", fmt.Errorf("invalid TAP name %q", b.TAP)
 		}
 		return fmt.Sprintf("tap,id=%s,ifname=%s,script=no,downscript=no", id, b.TAP), nil
-	case b.NAT != nil:
-		subnet := b.NAT.Subnet
-		if !subnet.Addr().Is4() || subnet.Bits() != 24 || subnet.Masked() != subnet {
-			return "", fmt.Errorf("invalid NAT subnet %s", subnet)
-		}
-		netdev := fmt.Sprintf("user,id=%s,net=%s,host=%s,dns=%s,dhcpstart=%s,ipv6=off",
-			id, subnet, host(subnet, 2), host(subnet, 3), host(subnet, 15))
-		for _, f := range b.NAT.Forwards {
-			if f.Host < 1 || f.Host > 65535 || f.Guest < 1 || f.Guest > 65535 {
-				return "", fmt.Errorf("invalid forward %d to %d", f.Host, f.Guest)
-			}
-			netdev += fmt.Sprintf(",hostfwd=tcp:127.0.0.1:%d-:%d", f.Host, f.Guest)
-		}
-		return netdev, nil
 	}
 	// An empty hub leads nowhere.
 	return fmt.Sprintf("hubport,id=%s,hubid=%d", id, i), nil
@@ -244,8 +195,7 @@ func (m Machine) Args() ([]string, error) {
 	return append(args, network...), nil
 }
 
-// uplinkSubnet is the subnet of the uplink's user-mode network, apart from
-// the ports' (NATSubnet).
+// uplinkSubnet is the subnet of the uplink's user-mode network.
 const uplinkSubnet = "10.0.15.0/24"
 
 // cm8100DiskMMIO is the virtio-mmio transport of the CM8100's disk.

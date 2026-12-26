@@ -49,14 +49,11 @@ const (
 
 // Wiring modes of the network ports in the status snapshot.
 const (
-	// WiringFixed: natively, the ports' links (OGVM_NETn_LINK) are set for
-	// the run.
+	// WiringFixed: older versions could set links for the whole run.
 	WiringFixed = "fixed"
-	// WiringFollowed: in a container, the ports' links are followed as they
-	// come and go.
+	// WiringFollowed: the ports' links are followed as they come and go.
 	WiringFollowed = "followed"
-	// WiringLost: in a container, the links are no longer followed: the
-	// ports' link states are as last seen.
+	// WiringLost: the links are no longer followed: their states are as last seen.
 	WiringLost = "lost"
 )
 
@@ -139,12 +136,10 @@ type PortStatus struct {
 	// Link describes what the port is linked to, for people; empty for
 	// nothing.
 	Link string `json:"link,omitempty"`
-	// Linked: the port's link is up: natively, it has one; in a container,
-	// the interface is there, wired to the VM, and its peer is up.
+	// Linked: the port's link is up.
 	Linked bool `json:"linked"`
-	// Present, Wired and MTU are, in a container, whether the interface
-	// named after the port is there, whether it is wired to the VM, and its
-	// MTU.
+	// Present, Wired and MTU describe the container's interface named after
+	// the port: whether it is there, whether it is wired to the VM, and its MTU.
 	Present bool `json:"present,omitempty"`
 	Wired   bool `json:"wired,omitempty"`
 	MTU     int  `json:"mtu,omitempty"`

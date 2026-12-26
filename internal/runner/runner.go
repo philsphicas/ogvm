@@ -47,8 +47,6 @@ type Options struct {
 	Dir string
 	// Env is the environment.
 	Env map[string]string
-	// InContainer is true in ogvm's container image.
-	InContainer bool
 	// Version is ogvm's version.
 	Version string
 	// Log receives ogvm's messages.
@@ -56,19 +54,18 @@ type Options struct {
 }
 
 type runner struct {
-	dir         string
-	env         map[string]string
-	inContainer bool
-	version     string
-	log         io.Writer
-	settings    config.Settings
+	dir      string
+	env      map[string]string
+	version  string
+	log      io.Writer
+	settings config.Settings
 	// golden is a clone's hold on its golden image (vmdir.LockShared),
 	// which the clone's children inherit.
 	golden *os.File
 	store  assets.Store
 	node   string
-	// links is the connection to the privileged supervisor, in a
-	// container, until the ports are wired.
+	// links is the connection to the privileged supervisor, if any,
+	// until the ports are wired.
 	links *net.UnixConn
 	// prepared is the startup config that prepare checked against the
 	// bundle, if it prepared the VM: the one first boot applies.
@@ -168,7 +165,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	// that started them exits, so start them all from this thread.
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	r := &runner{dir: o.Dir, env: o.Env, inContainer: o.InContainer, version: o.Version, log: o.Log}
+	r := &runner{dir: o.Dir, env: o.Env, version: o.Version, log: o.Log}
 	// Before any child is started, which would inherit it.
 	if r.links, err = netwire.Take(); err != nil {
 		return err
@@ -179,7 +176,7 @@ func Run(ctx context.Context, o Options) (err error) {
 		}
 	}()
 	var warnings []string
-	r.settings, warnings, err = config.Parse(o.Env, o.InContainer)
+	r.settings, warnings, err = config.Parse(o.Env)
 	for _, w := range warnings {
 		r.logf("warning: %s", w)
 	}
@@ -189,7 +186,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	if r.store, err = assets.Locate(o.Env[config.EnvAssets]); err != nil {
 		return err
 	}
-	if r.node, err = config.NodeName(o.Env, o.InContainer, o.Dir); err != nil {
+	if r.node, err = config.NodeName(o.Env); err != nil {
 		return err
 	}
 	consoles, servePorts, err := r.consoleDir()
@@ -573,28 +570,23 @@ func orNone(text string) string {
 }
 
 // consoleDir is where the console socket goes, as an absolute path:
-// OGVM_CONSOLES, else /consoles/NODE when a container has /consoles (a
-// mount), else DIR/consoles. ports reports whether the
-// serial ports listen there too: everywhere but a container's
-// DIR/consoles, which nothing outside the container reaches; there they
-// are empty jacks.
+// OGVM_CONSOLES, else /consoles/NODE when /consoles is mounted, else
+// DIR/consoles. Only the first two serve the serial ports too.
 func (r *runner) consoleDir() (dir string, ports bool, err error) {
 	if dir := r.env[config.EnvConsoles]; dir != "" {
 		dir, err := filepath.Abs(dir)
 		return dir, true, err
 	}
-	if r.inContainer {
-		// The image has no /consoles: it exists only if the lab's consoles
-		// directory, or a node's directory in it, is mounted there.
-		info, err := os.Stat(containerConsoles)
-		if err == nil && info.IsDir() {
-			return filepath.Join(containerConsoles, r.node), true, nil
-		}
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false, err
-		}
+	// The image has no /consoles: it exists only if the lab's consoles
+	// directory, or a node's directory in it, is mounted there.
+	info, err := os.Stat(containerConsoles)
+	if err == nil && info.IsDir() {
+		return filepath.Join(containerConsoles, r.node), true, nil
 	}
-	return filepath.Join(r.dir, vmdir.ConsolesDir), !r.inContainer, nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", false, err
+	}
+	return filepath.Join(r.dir, vmdir.ConsolesDir), false, nil
 }
 
 // containerConsoles is where a lab's consoles directory is mounted in a
@@ -734,17 +726,15 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.wire(m); err != nil {
 		return err
 	}
-	if m.links != nil {
-		defer func() {
-			// As after a guest's poweroff: the last snapshot says if
-			// the links were no longer followed. A stop may end the
-			// supervisor's connection too.
-			if ctx.Err() == nil {
-				r.linksEnded(m)
-			}
-			m.links.Close()
-		}()
-	}
+	defer func() {
+		// As after a guest's poweroff: the last snapshot says if
+		// the links were no longer followed. A stop may end the
+		// supervisor's connection too.
+		if ctx.Err() == nil {
+			r.linksEnded(m)
+		}
+		m.links.Close()
+	}()
 	// Any QEMU build runs the VM: its machine type fixes the hardware the
 	// guest sees. The BIOS is the VM's own, which the firmware's disk keys
 	// are sealed against.
@@ -769,12 +759,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	if m.spec.KVM() {
 		if err := syscall.Access("/dev/kvm", 6); err != nil {
-			hint := ""
-			if r.inContainer {
-				hint = " (docker run --device /dev/kvm)"
-				if info, statErr := os.Stat("/dev/kvm"); statErr == nil {
-					hint = fmt.Sprintf(" (with docker run --user, also --group-add %d)", info.Sys().(*syscall.Stat_t).Gid)
-				}
+			hint := " (docker run --device /dev/kvm)"
+			if info, statErr := os.Stat("/dev/kvm"); statErr == nil {
+				hint = fmt.Sprintf(" (with docker run --user, also --group-add %d)", info.Sys().(*syscall.Stat_t).Gid)
 			}
 			return fmt.Errorf("%s needs read/write access to /dev/kvm%s: %w", m.model.Name, hint, err)
 		}
@@ -848,7 +835,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		return fmt.Errorf("console: %w", err)
 	}
 	defer m.broker.Close()
-	portsDir, portsNote := "", "empty jacks"
+	portsDir, portsNote := "", "empty jacks (mount /consoles to serve them)"
 	if servePorts && m.model.SerialPorts > 0 {
 		// The ports call Change on a goroutine of their own, never holding
 		// up a port, and never once they have closed, which they do before
@@ -861,8 +848,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		defer m.serialPorts.Close()
 		portsDir = consoles
 		portsNote = fmt.Sprintf("%s-%s", serial.Socket(1), serial.Socket(m.model.SerialPorts))
-	} else if r.inContainer {
-		portsNote += " (mount /consoles to serve them)"
 	}
 	// The container's links as they are now, if they are known yet.
 	r.updateLinks(m)
@@ -874,15 +859,6 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
-	}
-	// A container's links are reported as they are followed.
-	for _, p := range m.ports {
-		if p.linked && m.links == nil {
-			r.logf("%s: %s", p.name, p.link)
-			if m.carrierHeld(p.name) {
-				r.logf("%s: no carrier until first-boot provisioning has replaced its factory address", p.name)
-			}
-		}
 	}
 	failures := 0
 	for boot := 1; ; boot++ {
@@ -1007,12 +983,10 @@ func (r *runner) planProvisioning(m *machine) error {
 	return nil
 }
 
-// lostLinks records that the container's links are no longer followed:
-// the supervisor's connection ended.
 // linksEnded takes the links' end, if the supervisor's connection has
 // ended: their last states, then the loss.
 func (r *runner) linksEnded(m *machine) {
-	if m.links == nil || m.linksLost {
+	if m.linksLost {
 		return
 	}
 	select {
@@ -1525,7 +1499,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 
 	reason := ""
 	var linksChanged, linksDone <-chan struct{}
-	if m.links != nil && !m.linksLost {
+	if !m.linksLost {
 		linksChanged, linksDone = m.links.Changed(), m.links.Done()
 	}
 	// follow applies the links' latest states, and their carrier. Its

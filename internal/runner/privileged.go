@@ -72,13 +72,13 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err := own(dir, true, 0); err != nil {
 		return 1, err
 	}
-	node, err := config.NodeName(env, true, dir)
+	node, err := config.NodeName(env)
 	if err != nil {
 		return 1, err
 	}
 	// The same console directory the runner chooses; one inside the VM
 	// directory is the runner's to create.
-	consoles, _, err := (&runner{dir: dir, env: env, inContainer: true, node: node}).consoleDir()
+	consoles, _, err := (&runner{dir: dir, env: env, node: node}).consoleDir()
 	if err != nil {
 		return 1, err
 	}

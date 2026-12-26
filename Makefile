@@ -16,7 +16,7 @@ help:
 	@echo 'make firmware-image BUNDLE=x.raucb [BASE=image]'
 	@echo '              Build a local firmware image from a bundle, on BASE (by default IMAGE);'
 	@echo '              it is not pushed.'
-	@echo 'make assets   Install the pinned assets into ~/.cache/ogvm, to run ogvm natively.'
+	@echo 'make assets   Install the pinned assets into ~/.cache/ogvm for development.'
 	@echo 'make clean    Remove build/.'
 
 build:

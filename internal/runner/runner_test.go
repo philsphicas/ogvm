@@ -39,7 +39,7 @@ import (
 
 func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 	t.Helper()
-	settings, _, err := config.Parse(env, false)
+	settings, _, err := config.Parse(env)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,13 +119,6 @@ func TestCheckIdentity(t *testing.T) {
 
 func TestConsoleDir(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
-	if got, ports, _ := r.consoleDir(); got != filepath.Join(r.dir, "consoles") || !ports {
-		t.Fatal(got, ports)
-	}
-	// In a container, /consoles/NODE if there is a /consoles, which only a
-	// mount makes; else DIR/consoles, where the serial ports are empty
-	// jacks: nothing outside could reach them.
-	r.inContainer = true
 	saved := containerConsoles
 	t.Cleanup(func() { containerConsoles = saved })
 	containerConsoles = filepath.Join(t.TempDir(), "consoles")
@@ -139,7 +132,6 @@ func TestConsoleDir(t *testing.T) {
 		t.Fatal(got, ports, err)
 	}
 	r, _ = testRunner(t, map[string]string{config.EnvConsoles: "/somewhere"})
-	r.inContainer = true
 	if got, ports, _ := r.consoleDir(); got != "/somewhere" || !ports {
 		t.Fatal(got, ports)
 	}
@@ -1083,7 +1075,7 @@ func TestProvisioningOutcomesArePublished(t *testing.T) {
 		vm := testVM()
 		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear2", Complete: c.complete, StartupConfig: strings.Repeat("a", 64),
 			StartupConfigApplied: !c.partial, StartupConfigPartial: c.partial}
-		m := &machine{vm: vm, hold: "net3", ports: []port{{name: "net3", link: "TAP tap0", linked: true}}}
+		m := &machine{vm: vm, hold: "net3", ports: []port{{name: "net3", linked: true}}}
 		guestEnd, _ := net.Pipe()
 		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
 		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
@@ -1396,13 +1388,13 @@ func TestLostLinksArePublished(t *testing.T) {
 
 func TestPortStatus(t *testing.T) {
 	m := &machine{hold: "net3", ports: []port{
-		{name: "net1", link: "TAP tap0", linked: true, carrier: true},
+		{name: "net1", link: "the container's net1, MTU 9500", linked: true, carrier: true, state: netwire.State{Port: "net1", Present: true, Wired: true, Carrier: true, MTU: 9500}},
 		{name: "net2"},
 		{name: "net3", link: "the container's net3, MTU 1500", linked: true, state: netwire.State{Port: "net3", Present: true, Wired: true, Carrier: true, MTU: 1500}},
 	}}
 	got := m.portStatus()
 	want := []vmdir.PortStatus{
-		{Name: "net1", Link: "TAP tap0", Linked: true, Carrier: true},
+		{Name: "net1", Link: "the container's net1, MTU 9500", Linked: true, Present: true, Wired: true, MTU: 9500, Carrier: true},
 		{Name: "net2"},
 		{Name: "net3", Link: "the container's net3, MTU 1500", Linked: true, Present: true, Wired: true, MTU: 1500, Held: true},
 	}
@@ -1517,7 +1509,7 @@ func TestBootRefusesLostTPMStateBeforeTouchingTheDisk(t *testing.T) {
 	before := snapshot(t, r.dir)
 	// The state went between boots: no disk, tools or QEMU are needed to
 	// refuse it.
-	if _, _, err := r.boot(context.Background(), &machine{vm: vm}, 2); err == nil || !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
+	if _, _, err := r.boot(context.Background(), &machine{vm: vm, links: &netwire.Client{}}, 2); err == nil || !strings.Contains(err.Error(), "Restore the TPM state that matches the disk") {
 		t.Fatalf("got %v", err)
 	}
 	if after := snapshot(t, r.dir); !maps.Equal(before, after) {
