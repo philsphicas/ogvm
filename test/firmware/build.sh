@@ -65,6 +65,18 @@ openssl genrsa -out key.pem 2048
 openssl req -new -key key.pem -x509 -days 1 -subj /CN=fixture -out cert.pem
 openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1 >/out/pin
 
+# The clone test makes real keys and certificates, but runs no servers.
+identity_tools() {
+	local root=$1
+	mkdir -p "$root/lib" "$root/libexec/openssh"
+	cp /usr/bin/{ssh-keygen,openssl} "$root/bin"
+	ldd /usr/bin/{ssh-keygen,openssl} | awk '$3 ~ /^\// {print $3} $1 ~ /^\/lib/ {print $1}' |
+		sort -u | xargs cp -Lt "$root/lib"
+	ln -s /usr/bin/identity "$root/libexec/openssh/sshd_check_keys"
+	ln -s identity "$root/bin/systemctl"
+	ln -s identity "$root/bin/systemd-machine-id-setup"
+}
+
 bundle() {
 	local arch=$1 version=$2 dir=$1-$2 options="quiet panic=1 fixture.version=$2"
 	mkdir "$dir"
@@ -72,6 +84,11 @@ bundle() {
 	cp -r /src/guest "$dir-root"
 	chmod 755 "$dir-root"/bin/*
 	echo "$version" >"$dir-root/version"
+	if [ "$arch" = x86 ]; then
+		identity_tools "$dir-root"
+	else
+		rm "$dir-root/bin/identity"
+	fi
 	if [ "$dir" = x86-1.0.0 ]; then
 		# The only update the guest can install is this run's other bundle.
 		(cd /out && sha256sum x86-2.0.0.raucb) >"$dir-root/upgrade.sha256"

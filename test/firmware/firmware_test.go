@@ -64,7 +64,7 @@ func refused(t *testing.T, reason string, args ...string) {
 	id := run(t, args...)
 	exit := docker(t, "wait", id)
 	if exit == "0" || !strings.Contains(docker(t, "logs", id), reason) {
-		t.Fatalf("normal image: exit %s, want refusal: %s", exit, reason)
+		t.Fatalf("exit %s, want refusal: %s", exit, reason)
 	}
 }
 
@@ -178,7 +178,9 @@ func (g guest) wire(t *testing.T, port, peer, address string) {
 	t.Helper()
 	pid := docker(t, "inspect", "-f", "{{.State.Pid}}", g.id)
 	host(t, "ip", "link", "add", peer, "mtu", "9500", "type", "veth", "peer", "name", port, "mtu", "9500", "netns", pid)
-	host(t, "ip", "addr", "add", address, "dev", peer)
+	if address != "" {
+		host(t, "ip", "addr", "add", address, "dev", peer)
+	}
 	host(t, "ip", "link", "set", peer, "up")
 }
 

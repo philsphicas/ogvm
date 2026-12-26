@@ -54,6 +54,17 @@ in the initramfs before mounting its root, and just before marking it good.
 An incomplete install leaves the slot bad; an interrupted trial must fall back
 to the old slot. Each interrupted VM then has to upgrade successfully. This
 exercises ogvm's boot selection and recovery, not the vendor's installer.
+
+The [golden image test](../e2e/golden.sh) powers off an OM2248-10G at its
+first prompt, checks that it cannot run again and starts two clones from it
+on one private bridge. They have different CPU counts, serial numbers, MACs,
+machine IDs, SSH CAs, host keys and TLS certificates. The guest generates
+real keys but runs no SSH or web server. The key check and reload that ogvm
+requests load the public key and certificate into temporary files; the test
+compares those with the files on disk. The clones must reach one another,
+keep their identities across a restart and an upgrade of one clone, and
+leave the golden image's disk, TPM state and metadata unchanged.
+
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 
 ## Sources and licences
@@ -69,8 +80,10 @@ toolchain. Its packages carry individual notices in `/usr/share/doc/*/copyright`
 | x86 kernel and `gen_init_cpio` | [Linux 6.6.142](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.142.tar.xz), GPL-2.0-only with Linux-syscall-note |
 | ARM kernel, already in the normal image | [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels), Linux under the same licence; the last `kernel` in [assets.txt](../../internal/assets/assets.txt) |
 | Static guest tools and shell | [BusyBox 1.37.0](https://busybox.net/downloads/busybox-1.37.0.tar.bz2), GPL-2.0-only |
-| C library and compiler runtime linked into BusyBox | [glibc](https://sourceware.org/glibc/), LGPL-2.1-or-later; [libgcc](https://gcc.gnu.org/), GPL-3.0-or-later with GCC Runtime Library Exception |
-| Bundle creation and signing | [RAUC](https://github.com/rauc/rauc), LGPL-2.1-or-later; [SquashFS tools](https://github.com/plougher/squashfs-tools), GPL-2.0-or-later; [OpenSSL 3](https://openssl-library.org/), Apache-2.0 |
+| Guest C library, loader and compiler runtime | [glibc](https://sourceware.org/glibc/), LGPL-2.1-or-later; [libgcc](https://gcc.gnu.org/), GPL-3.0-or-later with GCC Runtime Library Exception |
+| x86 `ssh-keygen` and its additional libraries (Ubuntu 24.04) | [OpenSSH portable](https://www.openssh.com/portable.html), BSD and other permissive licences; [libselinux](https://github.com/SELinuxProject/selinux/tree/main/libselinux), public domain; [PCRE2](https://github.com/PCRE2Project/pcre2), BSD-3-Clause with library exception |
+| Signing and x86 guest certificates | [OpenSSL 3](https://openssl-library.org/) (`openssl`, `libcrypto`, `libssl` from Ubuntu 24.04), Apache-2.0 |
+| Bundle creation | [RAUC](https://github.com/rauc/rauc), LGPL-2.1-or-later; [SquashFS tools](https://github.com/plougher/squashfs-tools), GPL-2.0-or-later |
 | Build tools | [GCC](https://gcc.gnu.org/), [GNU Make](https://www.gnu.org/software/make/), [Bison](https://www.gnu.org/software/bison/), [ccache](https://ccache.dev/), GPL-3.0-or-later; [Flex](https://github.com/westes/flex), BSD-style |
 | Build utilities | [curl](https://curl.se/), curl licence; [bzip2](https://sourceware.org/bzip2/), BSD-style; [XZ Utils](https://tukaani.org/xz/), public domain and GPL components; [gzip](https://www.gnu.org/software/gzip/), GPL-3.0-or-later; [elfutils](https://sourceware.org/elfutils/), GPL/LGPL |
 | Unchanged [image](../../container/Dockerfile) | [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu), GPL-2.0; [SeaBIOS VPD](https://github.com/philsphicas/seabios-vpd/blob/main/NOTICE), MIT, LGPL-3.0, GPL-3.0 and permissive components; [swtpm](https://github.com/stefanberger/swtpm), BSD-3-Clause; [Microsoft Go](https://github.com/microsoft/go), BSD-3-Clause with dependency licences in the image |

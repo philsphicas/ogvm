@@ -871,8 +871,10 @@ CI builds [small test bundles](test/firmware) from source and boots a CM8148-10G
 and an OM2248-10G in the image it just built. It checks first-boot provisioning, all
 48 serial ports by loopback, and a restart with the same VM. On the OM2248-10G it
 also checks an upgrade, interruptions during download, install and first boot, and
-fallback to the old slot. Only the `ogvm` executable
-is replaced, with one that trusts this run's signer and recognizes the test platforms.
+fallback to the old slot. It makes a golden image, starts two clones with their own
+identities and upgrades one without changing the other or the golden image.
+Only the `ogvm` executable is replaced, with one that trusts this run's signer
+and recognizes the test platforms.
 The normal image must refuse the bundles and the VMs they made. Neither the bundles nor
 the test executable are published.
 
