@@ -15,19 +15,19 @@ while :; do
 	[ -n "$user" ] || continue
 	stty -echo
 	secret Password
-	if [ "$user" != root ]; then
+	if [ "$user" != root ] && [ "$user" != operator ]; then
 		echo 'Login incorrect'
 		continue
 	fi
 	if [ -s /etc/shadow ]; then
-		hash=$(cut -d: -f2 </etc/shadow)
+		hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
 		salt=$(printf %s "$hash" | cut -d'$' -f3)
-		if [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
+		if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
 			echo 'Login incorrect'
 			continue
 		fi
 	else
-		if [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
+		if [ "$user" != root ] || [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
 		secret 'Current password'
 		if [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
 		secret 'New password'
@@ -40,6 +40,10 @@ while :; do
 		sync
 	fi
 	unset answer new hash salt
+	if [ "$user" = operator ]; then
+		echo 'Fixture: operator authenticated'
+		continue
+	fi
 	stty echo
 	PS1="root@$(hostname):~# " sh -i || echo 'Shell exited unsuccessfully'
 done

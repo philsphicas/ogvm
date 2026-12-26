@@ -872,12 +872,14 @@ and an OM2248-10G in the image it just built. It checks first-boot provisioning,
 48 serial ports by loopback, a restart with the same VM and an upgrade. On the
 CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
 On the OM2248-10G it also checks interruptions during download, install and first
-boot, and fallback to the old slot. It makes a golden image, starts two clones with their own
-identities and upgrades one without changing the other or the golden image.
+boot, and fallback to the old slot. It makes a golden image, starts two clones with
+their own identities and upgrades one without changing the other or the golden image.
+It checks that a refused startup config can be corrected and an interrupted import
+is undone and retried.
+
 Only the `ogvm` executable is replaced, with one that trusts this run's signer
-and recognizes the test platforms.
-The normal image must refuse the bundles and the VMs they made. Neither the bundles nor
-the test executable are published.
+and recognizes the test platforms. The normal image must refuse the bundles and
+the VMs they made. Neither the bundles nor the test executable are published.
 
 **Before every release, run the tests below with real firmware.** The test guests
 exercise ogvm, not the hardware firmware's boot, disk encryption, services or command

@@ -4,6 +4,7 @@ umask 077
 if [ ! -s /etc/hostname ]; then
 	echo fixture >/etc/hostname
 	echo '192.168.0.1 255.255.255.0' >/etc/net3
+	echo false >/etc/lldp
 fi
 hostname -F /etc/hostname
 if [ -x /usr/bin/identity ]; then

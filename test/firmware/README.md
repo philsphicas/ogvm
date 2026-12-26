@@ -1,7 +1,7 @@
 # Disposable guests for CI
 
 From the repository root on x86-64 Linux with local Docker, `sudo`, `unshare`,
-`ip` (iproute2), `/dev/net/tun` and `/dev/kvm`:
+`ip` (iproute2), `ping` (iputils), `/dev/net/tun` and `/dev/kvm`:
 
 ```sh
 make image
@@ -72,6 +72,16 @@ compares those with the files on disk. The clones must reach one another,
 keep their identities across a restart and an upgrade of one clone, and
 leave the golden image's disk, TPM state and metadata unchanged.
 
+The [startup config test](../e2e/startup-config.sh) uses the repository's
+[example](../../examples/containerlab/startup-config.cfg). On one OM2248-10G
+it checks refusal of a bad setting, then interrupts the corrected import
+after the address on `net1` answers a ping. The next run must restore the
+saved settings before retrying: adding the address twice would fail.
+The test checks both users on the console, the addresses, gateway, LLDP
+setting and config digest, then restarts and recreates the container with
+a changed file that ogvm must ignore. The guest reads only the example's
+fields as data. It does not execute the file or run an LLDP service.
+
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 
 ## Sources and licences
@@ -86,6 +96,7 @@ toolchain. Its packages carry individual notices in `/usr/share/doc/*/copyright`
 | --- | --- |
 | x86 kernel and `gen_init_cpio` | [Linux 6.6.142](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.142.tar.xz), GPL-2.0-only with Linux-syscall-note |
 | ARM kernels, already in the normal image | [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels), Linux under the same licence; the last two distinct `kernel` releases in [assets.txt](../../internal/assets/assets.txt) |
+| Host network peers | [iproute2](https://www.kernel.org/pub/linux/utils/net/iproute2/), GPL-2.0-only; [iputils](https://github.com/iputils/iputils) `ping`, BSD-3-Clause |
 | Static guest tools and shell | [BusyBox 1.37.0](https://busybox.net/downloads/busybox-1.37.0.tar.bz2), GPL-2.0-only |
 | Guest C library, loader and compiler runtime | [glibc](https://sourceware.org/glibc/), LGPL-2.1-or-later; [libgcc](https://gcc.gnu.org/), GPL-3.0-or-later with GCC Runtime Library Exception |
 | x86 `ssh-keygen` and its additional libraries (Ubuntu 24.04) | [OpenSSH portable](https://www.openssh.com/portable.html), BSD and other permissive licences; [libselinux](https://github.com/SELinuxProject/selinux/tree/main/libselinux), public domain; [PCRE2](https://github.com/PCRE2Project/pcre2), BSD-3-Clause with library exception |

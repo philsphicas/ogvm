@@ -1,0 +1,36 @@
+#!/bin/sh
+# Read just the fields in examples/containerlab/startup-config.cfg as data.
+# Never source the file or execute commands in it.
+set -eu
+config=$1
+field() {
+	awk -F'"' -v key="  $1=" '$1 == key {print $2; n++} END {exit n != 1}' "$config"
+}
+
+enabled=$(sed -n 's/^  enabled=//p' "$config")
+case "$enabled" in
+	true|false) ;;
+	*) echo 'Error detected during IMPORT operation: expected a boolean'; exit 1 ;;
+esac
+for i in 0 1; do
+	name=$(field "users[$i].username")
+	hash=$(field "users[$i].hashed_password")
+	case "$i:$name" in 0:root|1:operator) ;; *) exit 1 ;; esac
+	printf '%s:%s:1:0:99999:7:::\n' "$name" "$hash"
+done >/etc/shadow.new
+port=$(field 'conns[0].physif')
+test "$port" = net1
+address=$(field 'conns[0].ipv4_static_settings.address')
+mask=$(field 'conns[0].ipv4_static_settings.netmask')
+ogcli create conn mode=\"static\" "physif=\"$port\"" \
+	"ipv4_static_settings.address=\"$address\"" "ipv4_static_settings.netmask=\"$mask\""
+if grep -q '^# fixture: interrupt$' "$config" && [ ! -f /tmp/restored ]; then
+	# A second create will fail unless ogvm restores the saved configuration.
+	sync
+	echo 'Fixture: first address imported' >/dev/console
+	sleep 90
+	exit 1
+fi
+echo "$enabled" >/etc/lldp
+mv /etc/shadow.new /etc/shadow
+sync

@@ -1,0 +1,116 @@
+package firmware_test
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"testing"
+
+	"github.com/philsphicas/ogvm/internal/vmdir"
+)
+
+func TestStartupConfig(t *testing.T) {
+	if *fixtures == "" {
+		t.Skip("use test/firmware/run.sh")
+	}
+	t.Parallel()
+	b, err := os.ReadFile("examples/containerlab/startup-config.cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	good := regexp.MustCompile(`(?m)^VERSION=.*$`).ReplaceAllString(string(b), `VERSION="1.0.0"`) + "\n# fixture: interrupt\n"
+	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(good)))
+	path := filepath.Join(t.TempDir(), "startup.cfg")
+	data := t.TempDir()
+	launch := func(config string) guest {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(config), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		args := append(firmware("x86", "1.0.0"), "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
+			"-v", path+":/startup.cfg:ro", "-e", "OGVM_STARTUP_CONFIG=/startup.cfg",
+			"-e", "OGVM_NET3_ADDR=10.0.1.2/30", "-e", "OGVM_NET3_GATEWAY=10.0.1.1")
+		return start(t, data, args...)
+	}
+
+	// A refusal must release the console and leave the VM ready for a
+	// corrected file, without repeating the earlier provisioning steps.
+	g := launch(strings.Replace(good, "  enabled=true", "  enabled=maybe", 1))
+	refusal := g.wait(t, "", "an import refusal", func(s *vmdir.Status) bool {
+		return s.ProvisioningState == vmdir.ProvisioningFailed
+	})
+	vm := g.metadata(t)
+	if !strings.Contains(refusal.Provisioning, "the firmware refused the startup config") || !strings.Contains(refusal.Provisioning, "expected a boolean") ||
+		vm.Provisioning.Complete || vm.Provisioning.StartupConfig != "" || vm.Provisioning.RootPassword == "" ||
+		!vm.Provisioning.AddressesDone || vm.Provisioning.Hostname != "fixture-lab" ||
+		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "pending: root password set") {
+		t.Fatalf("unexpected import refusal: %s", refusal.Provisioning)
+	}
+	command(t, g.login(t, password), `test ! -e /etc/net1 && test ! -e /etc/ogvm-before-startup-config`)
+	g.stop(t)
+
+	g = launch(good)
+	g.wire(t, "net1", "startup1", "10.1.1.1/24")
+	partial := g.waitSerial(t, refusal.RunID, "Fixture: first address imported")
+	ping(t, "startup1", "10.1.1.2")
+	g.kill(t)
+	p := g.metadata(t).Provisioning
+	if p.StartupConfig != sum || p.StartupConfigApplied || p.Complete {
+		t.Fatalf("missed the interruption: config %q, applied %t", p.StartupConfig, p.StartupConfigApplied)
+	}
+	docker(t, "start", g.id)
+	g.wire(t, "net1", "startup1", "10.1.1.1/24")
+	resumed := g.ready(t, partial.RunID)
+	p = g.metadata(t).Provisioning
+	if p.StartupConfig != sum || !p.StartupConfigApplied || resumed.StartupConfigPartial ||
+		!strings.Contains(docker(t, "logs", g.id), "the import of the startup config (sha256 "+sum+") was interrupted; restoring the configuration from before it") {
+		t.Fatal("did not restore and reapply the interrupted config")
+	}
+	if !strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "startup config applied (sha256 "+sum+")") {
+		t.Fatal("show did not report the applied startup config")
+	}
+	check := func(g guest) net.Conn {
+		t.Helper()
+		c := g.login(t, "LabRoot-2026")
+		out := command(t, c, `ogcli get conns && ogcli get services/lldp && ip -4 addr show dev net1 && ip -4 addr show dev net3 && `+
+			`ip -4 route show default && test ! -e /etc/ogvm-before-startup-config && test ! -e /tmp/ogvm-startup`)
+		if strings.Count(out, `address="10.1.1.2"`) != 1 || !strings.Contains(out, "inet 10.1.1.2/24") || !strings.Contains(out, "enabled=true") ||
+			!strings.Contains(out, "inet 10.0.1.2/30") || !strings.Contains(out, "via 10.0.1.1 dev net3") || g.metadata(t).ID != vm.ID {
+			t.Fatalf("unexpected VM or startup config:\n%s", out)
+		}
+		return c
+	}
+	c := check(g)
+	ping(t, "startup1", "10.1.1.2")
+	exchange(t, c, "exit", "fixture-lab login: ")
+	exchange(t, c, "root", "Password: ")
+	if !strings.Contains(exchange(t, c, password, "fixture-lab login: "), "Login incorrect") {
+		t.Fatal("the old password was not refused")
+	}
+	exchange(t, c, "operator", "Password: ")
+	if !strings.Contains(exchange(t, c, "Operator-2026", "fixture-lab login: "), "operator authenticated") {
+		t.Fatal("the imported user could not log in")
+	}
+
+	g.stop(t)
+	log := docker(t, "logs", g.id)
+	docker(t, "start", g.id)
+	restarted := g.ready(t, resumed.RunID)
+	check(g)
+	if strings.Contains(strings.TrimPrefix(docker(t, "logs", g.id), log), "first boot:") {
+		t.Fatal("restart repeated provisioning")
+	}
+	g.stop(t)
+	g = launch(strings.Replace(good, "  enabled=true", "  enabled=false", 1))
+	g.ready(t, restarted.RunID)
+	check(g)
+	log = docker(t, "logs", g.id)
+	if !strings.Contains(log, "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done and applied the startup config sha256 "+sum) ||
+		strings.Contains(log, "first boot:") || g.metadata(t).Provisioning.StartupConfig != sum {
+		t.Fatal("a changed config was not ignored on the provisioned VM")
+	}
+}
