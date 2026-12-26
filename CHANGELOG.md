@@ -4,6 +4,45 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.3.2
+
+**Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, restart much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, it took especially long until such a VM could be reached over SSH from another network, because the firmware's connection manager kept exceeding its own time limits. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:
+
+| | 0.3.1 | 0.3.2 |
+|---|---:|---:|
+| A restart of four VMs at the same moment on four CPUs, until the login prompt | 152 s | 90 s |
+| The same restart, until a login over SSH works from the same network | 138 s | 68 s |
+| Eight test commands in the shell of each VM (starting programs, a Python loop, three `ogcli` queries), while all four run them | 7.3 s | 4.6 s |
+| A restart of one VM on a single CPU, until a login over SSH works from the same network | 163 s | 60 s |
+| The eight test commands in that VM | 12.9 s | 4.6 s |
+
+The times of the four VMs are averages of eight starts with each version, and those of the single VM are averages of two. The 12.9 seconds come from only one of the two starts with 0.3.1: in the other one, the VM was still busy starting after 20 minutes, and the commands took between 40 and 121 seconds.
+
+**With enough CPUs, a CM8100 VM is a little faster too,** above all when it starts programs. These are the times of one CM8148-10G:
+
+| | 0.3.1 | 0.3.2 |
+|---|---:|---:|
+| A restart, until the login prompt | 50.7 s | 48.5 s |
+| The eight test commands | 4.15 s | 3.83 s |
+| Of these, `ogcli get ports` alone | 1.89 s | 1.75 s |
+
+Each value is the average of two VMs. The times of 0.3.1 were measured again for this comparison, so they differ slightly from those in the notes of 0.3.1.
+
+The first setup of a new VM got about 5% faster: with six VMs being set up at the same time, it took 3 minutes 17 seconds instead of 3 minutes 27 (averages of 12 VMs with each version).
+
+All of this comes from a new QEMU and new kernels. Existing CM8100 VMs get them at their next start. Nothing changes for OM2200 VMs.
+
+### Fixed
+
+- If one virtual CPU of a CM8100 VM changed program code while another one was running it, the other one could go on with the old code. A program that writes code in one thread and runs it in another could run into this. It has only been seen in tests made to provoke it. They no longer show it, although it is still possible in very rare cases ([ogvm-qemu#19](https://github.com/philsphicas/ogvm-qemu/pull/19)).
+
+### Before you upgrade
+
+- **Existing VMs** and clones start with the new image as they are, and existing golden images can still be cloned.
+- **Going back to 0.3.1** needs no preparation: the 0.3.1 image also starts VMs that have run with 0.3.2.
+- **If you use an asset store of your own,** for example because you run ogvm natively, without its container image, update it too: CM8100 VMs need the new QEMU build and kernels. In this version's source, `make assets` updates the per-user store, by default `~/.cache/ogvm`, and `sh container/fetch-assets.sh DIR` any other.
+- **Coming from a version before 0.3.0,** please also read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0), above all if you may want to go back.
+
 ## 0.3.1
 
 **CM8100 VMs are faster than with 0.3.0.** These are the times of a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs, with both versions on the same host:
