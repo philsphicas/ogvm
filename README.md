@@ -1,7 +1,7 @@
 # ogvm
 
 Run Opengear console servers as VMs from unmodified, signed firmware. One container is
-one Opengear; the same binary also runs natively on Linux.
+one Opengear.
 
 This repository never contains Opengear firmware; you supply your own bundle (`.raucb`).
 
@@ -12,8 +12,8 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
 models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models). Their
 network ports are linked to the container's interfaces `net1`-`netN` (such as containerlab
-links), or natively to host TAPs or QEMU's user-mode NAT. Their serial ports listen on Unix
-sockets, which a patch panel cables to other consoles (see [Serial ports](#serial-ports)).
+links). Their serial ports listen on Unix sockets, which a patch panel cables to other
+consoles (see [Serial ports](#serial-ports)).
 Their firmware upgrades itself as on hardware (see [Firmware upgrades](#firmware-upgrades)).
 
 ## Models
@@ -94,7 +94,6 @@ the releases it has when a bundle's kernel isn't one of them.
 1. **A bundle on disk** (the default). Put the bundle where the host can read it, fetched
    from wherever you keep it (such as a storage account), bind-mount it into the container
    and name it with `OGVM_FIRMWARE`, as in the [quick start](#quick-start-container).
-   Natively, `OGVM_FIRMWARE` names the file.
 2. **A local firmware image**: an ogvm image with the bundle in it.
 
    ```sh
@@ -144,8 +143,9 @@ and give the node `image: REGISTRY.azurecr.io/ogvm-cm8100:26.11.1-ogvmVERSION`, 
 
 ## Commands
 
-A VM is a directory. Every command takes it as an optional argument, `DIR`, which
-defaults to `OGVM_DIR`, else `/data` in the container, else the current directory.
+The container starts with `ogvm run`. Use `docker exec` for the other commands, as in
+the [quick start](#quick-start-container). Each takes the VM directory as an optional
+argument, `DIR`, which defaults to `OGVM_DIR`, else `/data`.
 
 | Command | |
 |---|---|
@@ -166,16 +166,15 @@ with a suggestion when one is a likely typo.
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
-| `OGVM_HOSTNAME` | The hostname first boot sets; default the node name: the containerlab node name, else the container's hostname, else (natively) `DIR`'s name. |
+| `OGVM_HOSTNAME` | The hostname first boot sets; default the containerlab node name, else the container's hostname. |
 | `OGVM_STARTUP_CONFIG` | A startup config, in the format of `ogcli export`, that first boot applies last: the path of a file, or, if the value has a line break, the config itself; see [Startup config](#startup-config). |
 | `OGVM_CPUS` | vCPUs for this run; default those the VM was created with, and at creation the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). See below for VMs where they are fixed. |
 | `OGVM_MEMORY` | Memory in MiB for this run; default that the VM was created with, and at creation the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
-| `OGVM_NETn_LINK` | Natively, what network port `netn` is linked to: unset for no link, `tap:NAME` or `nat[:ssh=PORT,https=PORT]`; see [Links natively](#links-natively). Ignored, with a warning, in the container, whose links are its interfaces `netn`. |
 | `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
 | `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model and firmware (`OGVM_MODEL` and `OGVM_FIRMWARE` may only repeat them; in a firmware image, it must be of the image's bundle), starts with its CPUs and memory, and has its own instance ID, so its own MAC addresses and serial number; a clone of an OM2200 golden image on the legacy BIOS keeps its serial number, CPUs and memory, which its disk encryption keys are sealed to (see [Golden images](#golden-images)). First-boot provisioning is as for any VM, and also gives the clone its own SSH keys, HTTPS certificate and machine ID; with provisioning opted out, it keeps the golden image's. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
-| `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm` if it exists, else `~/.cache/ogvm`. |
+| `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm`. |
 
 First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
 `OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY`, `OGVM_HOSTNAME` and `OGVM_STARTUP_CONFIG` values are
@@ -280,22 +279,6 @@ In containerlab, with the node as in [In containerlab](#in-containerlab):
     - endpoints: ["og1:net3", "host1:eth1"]
 ```
 
-### Links natively
-
-Natively, `OGVM_NETn_LINK` links port `netn` to:
-
-| Value | |
-|---|---|
-| unset | Nothing: no carrier. |
-| `tap:NAME` | An existing TAP that belongs to the user running ogvm, such as one made with `sudo ip tuntap add NAME mode tap user $USER && sudo ip link set NAME up`. Add it to a bridge, or route it, as you like. |
-| `nat` | QEMU's user-mode NAT, which needs no privileges. The guest, whose factory configuration runs DHCP on every port, gets an address in the port's own subnet (`net1` 10.0.2.0/24, `net2` 10.0.3.0/24, `net3` 10.0.4.0/24, `net4` 10.0.5.0/24), with the router at `.2`, and reaches out through ogvm's own sockets. IPv4 only. |
-| `nat:ssh=PORT,https=PORT` | NAT, also forwarding `127.0.0.1:PORT` on the host to the guest's SSH (22) or HTTPS (443); either may be left out. A host port can be forwarded only once. |
-
-```sh
-OGVM_NET1_LINK=nat:ssh=2222,https=8443 ogvm run og1
-ssh -p 2222 root@127.0.0.1
-```
-
 ### How the firmware uses its ports
 
 Observed on an OM2248-10G with firmware 25.11.9; on a CM8148-10G with firmware 26.11.0,
@@ -311,20 +294,6 @@ per port, selected by firewall mark.
 
 **Reachability.** SSH (22) and HTTPS (443) answer on every port, in both firewall zones,
 at static and DHCP addresses alike; HTTP (80) does not.
-
-| Model | Port | Zone | Direct: SSH, HTTPS | `nat` forwards: SSH, HTTPS |
-|---|---|---|---|---|
-| OM2248-10G | `net1` | `wan` | yes, yes | yes, yes |
-| OM2248-10G | `net2` | `lan` | yes, yes | yes, yes |
-| OM2248-10G | `net3` | `wan` | yes, yes | yes, yes |
-| CM8148-10G | `net1` | `wan` | yes, yes | yes, yes |
-| CM8148-10G | `net2` | `lan` | yes, yes | yes, yes |
-| CM8148-10G | `net3` | `wan` | yes, yes | yes, yes |
-| CM8148-10G | `net4` | `lan` | yes, yes | yes, yes |
-
-On `nat`, the guest also reaches out (DNS and HTTPS through QEMU). Keep static addresses
-out of the `nat` subnets (10.0.2.0/24 to 10.0.5.0/24): an address that overlaps another
-port's `nat` subnet sends that port's replies out of the wrong port.
 
 **LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
 enabled=true` turns it on). LLDP frames pass the container's links both ways.
@@ -448,7 +417,7 @@ provisioning.
 | `vm.json` | The VM's identity (model, firmware, instance ID, which sets the serial number and MAC addresses), its CPUs and memory at creation, its BIOS (OM2200), the QEMU build and CM8100 kernels it last used, and first-boot provisioning progress. Written by ogvm; not configuration. |
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state, which belong together: the firmware seals its disk keys to the TPM. Once the TPM has made its state (recorded in `vm.json`), ogvm refuses to run the VM without it, before touching the disk. To back up or restore a VM, stop it and copy the whole directory; for a clone, whose disk is an overlay on its golden image's, keep the golden image too, at the same path and with its disk's modification time (as `cp -a` does). |
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
-| `consoles/` | The console, `console.sock`, and natively the serial ports, `port01.sock` to `port48.sock`, unless consoles live elsewhere. |
+| `consoles/` | The console, `console.sock`, unless consoles live elsewhere (see [Serial ports](#serial-ports)). |
 | `status.json` | The runner's last published status, which `ogvm show` reads. |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. A CM8100's unpacked initramfs stays in `tmp/`: a boot by the same ogvm uses it again if its SHA256, and that of the signed kernel it came from, are still those recorded with it. |
 
@@ -478,8 +447,8 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |
 | `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
 | `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
-| `wiring` | `fixed` (natively: each port's `OGVM_NETn_LINK` is set for the run), `followed` (in a container: links are followed as they come and go), or `lost` (in a container: the links are no longer followed, so the ports' link states are as last seen). |
-| `ports` | Each network port: `name`; `linked` (natively, it has a link; in a container, the interface named after it is there, wired to the VM, and its peer is up); in a container, `present`, `wired` and `mtu`; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
+| `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
+| `ports` | Each network port: `name`; `linked` (the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 
 `provisioning`, `boot_note` and each port's `link` describe the same things for people.
@@ -519,9 +488,8 @@ or by hand with `socat UNIX-CONNECT:port01.sock UNIX-CONNECT:/path/to/device.soc
   guest isn't running, input is discarded.
 - There's no flow control: up to 1 MiB waits for a side that isn't taking data, and
   beyond that it's dropped, so one side never holds up the other.
-- Natively, and in a container with a `/consoles` (a mount) or `OGVM_CONSOLES` set, the
-  ports listen. In a container without either, nothing outside could reach them, so they
-  are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
+- The ports listen with `/consoles` mounted or `OGVM_CONSOLES` set. Without either,
+  they are empty jacks. Mount the lab's consoles directory, or this node's own directory in it:
   mounting only another node's leaves this node's sockets inside the container.
 - If a port with a client can't reach the guest's side, for example if the connection to
   QEMU fails, it keeps trying, backing off up to five seconds, for as long as that
@@ -689,9 +657,8 @@ og1:
     - golden:/golden:ro
 ```
 
-Natively, `OGVM_GOLDEN=/abs/path/to/golden ogvm run DIR`. The clone's disk is a qcow2
-overlay whose backing file is the golden image's disk, by that absolute path; its TPM state
-is a copy. So the golden image must stay at that path (in a container, the path inside it),
+The clone's disk is a qcow2 overlay whose backing file is the golden image's disk, and
+its TPM state is a copy. So the golden image must stay at the same path in the container,
 unchanged, for as long as its clones exist. ogvm checks the golden image's SHA256s when it
 creates a clone, and its size and modification time each time a clone starts. Each running
 clone holds the golden image's lock shared. A clone stores only what it writes: about
@@ -846,22 +813,11 @@ mkdir -p clab-serial/consoles/ceos1 clab-serial/og1/data clab-serial/og2/data
 containerlab deploy -t serial.clab.yml
 ```
 
-## Running natively
-
-ogvm needs Linux (with KVM for an OM2200), `swtpm`, `e2fsprogs`, `fdisk` (`sfdisk`) and
-`squashfs-tools`, and an asset store. Built with
-[Microsoft Go](https://github.com/microsoft/go), as in the image, it uses the system's
-OpenSSL for its cryptography, so it also needs glibc and OpenSSL 3 (`libcrypto.so.3`).
-Built with upstream Go, it is a static binary.
-
-```sh
-make build assets              # build/ogvm, and the assets in ~/.cache/ogvm
-mkdir og1 && cd og1
-OGVM_MODEL=OM2248-10G OGVM_FIRMWARE=/path/to/bundle.raucb ../build/ogvm run
-../build/ogvm console          # from another terminal, in og1
-```
-
 ## Development
+
+On Linux, `make build assets` builds `build/ogvm` and installs the assets in
+`~/.cache/ogvm`. For debugging, with the image's tools installed, you can run
+`build/ogvm run DIR` as an ordinary user with the same settings as in the container.
 
 `make test` runs `go vet` and the tests, `make lint` runs golangci-lint. The test of the
 container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a
@@ -954,11 +910,11 @@ that image's bundle.
 ## Releases
 
 A release tag, `vX.Y.Z`, publishes a candidate: the image `ghcr.io/philsphicas/ogvm:X.Y.Z`
-and a GitHub release, marked as a pre-release, with the image's `ogvm` binary (x86-64 Linux
-with glibc and OpenSSL 3), its license notices, links to the source of the image's
-assets, the image's reference by digest, and the list of its OS packages as built (they
-are resolved when the image is built). `ogvm version` reports the version and the commit
-it was built from. `candidate` names the newest release's image. The image is built for x86-64 only,
+and a GitHub release, marked as a pre-release, with links to the source of the image's
+assets, the image's reference by digest, the list of its OS packages as built, and
+`SHA256SUMS` for both files. The image includes license notices in `/usr/share/doc/ogvm`.
+`ogvm version` reports the version and the commit it was built from. `candidate` names
+the newest release's image. The image is built for x86-64 only,
 as its assets are. A version is published once: its release is never changed. The release notes
 start with the version's section of [`CHANGELOG.md`](CHANGELOG.md); a tag `vX.Y.Z` without one
 publishes nothing.

@@ -9,7 +9,7 @@ import (
 )
 
 func TestParseDefaults(t *testing.T) {
-	s, warnings, err := Parse(map[string]string{}, false)
+	s, warnings, err := Parse(map[string]string{})
 	if err != nil || len(warnings) != 0 {
 		t.Fatal(err, warnings)
 	}
@@ -20,7 +20,7 @@ func TestParseDefaults(t *testing.T) {
 
 func TestParse(t *testing.T) {
 	s, _, err := Parse(map[string]string{EnvModel: "OM2248-10G", EnvFirmware: "/fw.raucb", EnvRootPassword: "Secret123",
-		EnvHostname: "lab-og1", EnvCPUs: "2", EnvMemory: "4096"}, false)
+		EnvHostname: "lab-og1", EnvCPUs: "2", EnvMemory: "4096"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -31,7 +31,7 @@ func TestParse(t *testing.T) {
 }
 
 func TestEmptyPasswordOptsOut(t *testing.T) {
-	s, _, err := Parse(map[string]string{EnvRootPassword: ""}, false)
+	s, _, err := Parse(map[string]string{EnvRootPassword: ""})
 	if err != nil || !s.OptOut || s.RootPassword != "" {
 		t.Fatalf("%+v, %v", s, err)
 	}
@@ -39,7 +39,7 @@ func TestEmptyPasswordOptsOut(t *testing.T) {
 
 func TestGoldenMake(t *testing.T) {
 	for _, env := range []map[string]string{{EnvGoldenMake: "1"}, {EnvGoldenMake: "1", EnvRootPassword: ""}} {
-		s, _, err := Parse(env, false)
+		s, _, err := Parse(env)
 		if err != nil || !s.GoldenMake || !s.OptOut || s.RootPassword != "" {
 			t.Fatalf("%v: %+v, %v", env, s, err)
 		}
@@ -53,14 +53,14 @@ func TestGoldenMake(t *testing.T) {
 		"address":        {EnvGoldenMake: "1", "OGVM_NET1_ADDR": "10.0.1.2/24"},
 		"gateway":        {EnvGoldenMake: "1", "OGVM_NET1_GATEWAY": "10.0.1.1"},
 	} {
-		if _, _, err := Parse(env, false); err == nil || !strings.Contains(err.Error(), EnvGoldenMake) {
+		if _, _, err := Parse(env); err == nil || !strings.Contains(err.Error(), EnvGoldenMake) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
 }
 
 func TestGolden(t *testing.T) {
-	if s, _, err := Parse(map[string]string{EnvGolden: "/golden/"}, false); err != nil || s.Golden != "/golden" {
+	if s, _, err := Parse(map[string]string{EnvGolden: "/golden/"}); err != nil || s.Golden != "/golden" {
 		t.Fatalf("%+v, %v", s, err)
 	}
 	for name, env := range map[string]map[string]string{
@@ -68,7 +68,7 @@ func TestGolden(t *testing.T) {
 		"dot dot":     {EnvGolden: "/lab/current/../golden"},
 		"golden make": {EnvGolden: "/golden", EnvGoldenMake: "1"},
 	} {
-		if _, _, err := Parse(env, false); err == nil || !strings.Contains(err.Error(), EnvGolden) {
+		if _, _, err := Parse(env); err == nil || !strings.Contains(err.Error(), EnvGolden) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
@@ -81,7 +81,7 @@ func TestCheckProvisioning(t *testing.T) {
 		"bad hostname":      {EnvHostname: "-og1"},
 		"dotted hostname":   {EnvHostname: "og1.lab"},
 	} {
-		s, _, err := Parse(env, false)
+		s, _, err := Parse(env)
 		if err != nil {
 			t.Fatalf("%s: Parse: %v", name, err)
 		}
@@ -91,7 +91,7 @@ func TestCheckProvisioning(t *testing.T) {
 	}
 	for _, env := range []map[string]string{{}, {EnvRootPassword: ""}, {EnvHostname: ""}, {EnvHostname: "og-1"},
 		{EnvRootPassword: "", EnvHostname: "og1.lab"}} {
-		s, _, _ := Parse(env, false)
+		s, _, _ := Parse(env)
 		if err := s.CheckProvisioning(); err != nil {
 			t.Errorf("%v: %v", env, err)
 		}
@@ -104,8 +104,10 @@ func TestParseRejects(t *testing.T) {
 		"CPUs not a number": {EnvCPUs: "two"},
 		"memory with unit":  {EnvMemory: "4G"},
 		"leading zero":      {EnvMemory: "04096"},
+		"port zero":         {"OGVM_NET0_ADDR": "10.0.0.1/24"},
+		"port leading zero": {"OGVM_NET01_ADDR": "10.0.0.1/24"},
 	} {
-		if _, _, err := Parse(env, false); err == nil {
+		if _, _, err := Parse(env); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
@@ -113,13 +115,14 @@ func TestParseRejects(t *testing.T) {
 
 func TestCheckWarnings(t *testing.T) {
 	warnings := Check(map[string]string{
-		EnvModel: "x", "OGVM_MOD": "x", "OGVM_INITIAL_ROOT_PASSWORD": "x", "OGVM_NET1_LINK": "x", "OGVM_NET2_LNK": "x",
+		EnvModel: "x", "OGVM_MOD": "x", "OGVM_INITIAL_ROOT_PASSWORD": "x", "OGVM_NET1_LINK": "x", "OGVM_NET2_ADR": "x",
 		"OGVM_SOMETHING_ELSE": "x", "PATH": "/bin",
 	})
 	want := []string{
 		"OGVM_INITIAL_ROOT_PASSWORD is not used: use OGVM_ROOT_PASSWORD",
 		"OGVM_MOD is not an ogvm variable; did you mean OGVM_MODEL?",
-		"OGVM_NET2_LNK is not an ogvm variable; did you mean OGVM_NET2_LINK?",
+		"OGVM_NET1_LINK is not an ogvm variable",
+		"OGVM_NET2_ADR is not an ogvm variable; did you mean OGVM_NET2_ADDR?",
 		"OGVM_SOMETHING_ELSE is not an ogvm variable",
 	}
 	if strings.Join(warnings, "\n") != strings.Join(want, "\n") {
@@ -130,37 +133,36 @@ func TestCheckWarnings(t *testing.T) {
 func TestDir(t *testing.T) {
 	wd, _ := os.Getwd()
 	for _, tc := range []struct {
-		arg         string
-		env         map[string]string
-		inContainer bool
-		want        string
+		arg  string
+		env  map[string]string
+		want string
 	}{
-		{"/vm/a", map[string]string{EnvDir: "/vm/b"}, true, "/vm/a"},
-		{"", map[string]string{EnvDir: "/vm/b"}, true, "/vm/b"},
-		{"", nil, true, "/data"},
-		{"", nil, false, wd},
-		{"rel", nil, false, filepath.Join(wd, "rel")},
+		{"/vm/a", map[string]string{EnvDir: "/vm/b"}, "/vm/a"},
+		{"", map[string]string{EnvDir: "/vm/b"}, "/vm/b"},
+		{"", nil, "/data"},
+		{"rel", nil, filepath.Join(wd, "rel")},
 	} {
-		got, err := Dir(tc.arg, tc.env, tc.inContainer)
+		got, err := Dir(tc.arg, tc.env)
 		if err != nil || got != tc.want {
-			t.Errorf("Dir(%q, %v, %v) = %q, %v; want %q", tc.arg, tc.env, tc.inContainer, got, err, tc.want)
+			t.Errorf("Dir(%q, %v) = %q, %v; want %q", tc.arg, tc.env, got, err, tc.want)
 		}
 	}
-	if _, err := Dir("/", nil, false); err == nil {
+	if _, err := Dir("/", nil); err == nil {
 		t.Error("/ accepted")
 	}
 }
 
 func TestNodeAndGuestHostname(t *testing.T) {
-	name, _ := NodeName(map[string]string{clabNodeName: "og1"}, true, "/data")
+	name, _ := NodeName(map[string]string{clabNodeName: "og1"})
 	if name != "og1" {
 		t.Fatalf("containerlab node name: %q", name)
 	}
-	if name, _ := NodeName(nil, false, "/labs/og2"); name != "og2" {
-		t.Fatalf("native node name: %q", name)
+	host, _ := os.Hostname()
+	if name, err := NodeName(nil); err != nil || name != host {
+		t.Fatalf("container hostname: %q, %v", name, err)
 	}
 	for _, bad := range []string{"..", "../etc", "a/b"} {
-		if _, err := NodeName(map[string]string{clabNodeName: bad}, true, "/data"); err == nil {
+		if _, err := NodeName(map[string]string{clabNodeName: bad}); err == nil {
 			t.Errorf("node name %q accepted", bad)
 		}
 	}

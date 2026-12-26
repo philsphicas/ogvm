@@ -5,88 +5,40 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 
 	"github.com/philsphicas/ogvm/internal/model"
-	"github.com/philsphicas/ogvm/internal/qemu"
 )
 
-// The per-port variables, OGVM_NETn_LINK, OGVM_NETn_ADDR and
-// OGVM_NETn_GATEWAY, for port netN.
+// The per-port variables, OGVM_NETn_ADDR and OGVM_NETn_GATEWAY.
 const (
-	suffixLink    = "LINK"
 	suffixAddr    = "ADDR"
 	suffixGateway = "GATEWAY"
 )
 
-// EnvNet returns the name of port n's variable with suffix LINK, ADDR or
-// GATEWAY.
+// EnvNet returns the name of port n's variable with suffix ADDR or GATEWAY.
 func EnvNet(n int, suffix string) string { return fmt.Sprintf("OGVM_NET%d_%s", n, suffix) }
 
 // netVariable matches a per-port variable; the first group is the port
 // number, the second the suffix.
 var netVariable = regexp.MustCompile(`^OGVM_NET([0-9]+)_([A-Z0-9_]+)$`)
 
-var netSuffixes = []string{suffixLink, suffixAddr, suffixGateway}
-
-// LinkKind is what a port plugs into natively.
-type LinkKind int
-
-const (
-	// LinkNone is no link: the port has no carrier.
-	LinkNone LinkKind = iota
-	// LinkTAP is an existing host TAP.
-	LinkTAP
-	// LinkNAT is QEMU's user-mode router.
-	LinkNAT
-)
-
-// Link is OGVM_NETn_LINK.
-type Link struct {
-	Kind LinkKind
-	// TAP is the TAP's name, for LinkTAP.
-	TAP string
-	// SSH and HTTPS are the host ports forwarded to the guest's SSH and
-	// HTTPS, for LinkNAT; 0 for none.
-	SSH, HTTPS int
-}
-
-func (l Link) String() string {
-	switch l.Kind {
-	case LinkTAP:
-		return "tap:" + l.TAP
-	case LinkNAT:
-		var forwards []string
-		if l.SSH != 0 {
-			forwards = append(forwards, fmt.Sprintf("ssh=%d", l.SSH))
-		}
-		if l.HTTPS != 0 {
-			forwards = append(forwards, fmt.Sprintf("https=%d", l.HTTPS))
-		}
-		if len(forwards) == 0 {
-			return "nat"
-		}
-		return "nat:" + strings.Join(forwards, ",")
-	}
-	return ""
-}
+var netSuffixes = []string{suffixAddr, suffixGateway}
 
 // Port is the settings of one network port.
 type Port struct {
-	// Link is OGVM_NETn_LINK, natively.
-	Link Link
 	// Addr is OGVM_NETn_ADDR, if valid.
 	Addr netip.Prefix
 	// Gateway is OGVM_NETn_GATEWAY, if valid.
 	Gateway netip.Addr
 }
 
-// parseNetwork reads the per-port variables into s.Ports. In a container,
-// links are ignored with a warning. Errors in the addresses are kept for
+// parseNetwork reads the per-port variables into s.Ports. Address errors are kept for
 // CheckAddressing, since they matter only until provisioning is done.
-func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]string, error) {
+func (s *Settings) parseNetwork(env map[string]string) error {
 	var names []string
 	for name := range env {
 		if netVariable.MatchString(name) {
@@ -94,18 +46,17 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		}
 	}
 	sort.Strings(names)
-	var warnings []string
 	var addrErrs []error
 	for _, name := range names {
 		m := netVariable.FindStringSubmatch(name)
 		suffix := m[2]
-		if !isNetSuffix(suffix) {
+		if !slices.Contains(netSuffixes, suffix) {
 			// Check reports it.
 			continue
 		}
 		n, err := strconv.Atoi(m[1])
 		if err != nil || n < 1 || strconv.Itoa(n) != m[1] {
-			return warnings, fmt.Errorf("%s: ports are numbered from 1, without leading zeros, as in OGVM_NET1_%s", name, suffix)
+			return fmt.Errorf("%s: ports are numbered from 1, without leading zeros, as in OGVM_NET1_%s", name, suffix)
 		}
 		value := env[name]
 		if s.Ports == nil {
@@ -113,110 +64,18 @@ func (s *Settings) parseNetwork(env map[string]string, inContainer bool) ([]stri
 		}
 		port := s.Ports[n]
 		switch suffix {
-		case suffixLink:
-			if inContainer {
-				// The port number is still checked against the model.
-				warnings = append(warnings, fmt.Sprintf("%s is ignored in a container: link the container's interface net%d instead", name, n))
-				s.Ports[n] = port
-				continue
-			}
-			if port.Link, err = parseLink(value); err != nil {
-				return warnings, fmt.Errorf("%s=%q: %w", name, value, err)
-			}
 		case suffixAddr:
-			s.addressingSet = true
-			if port.Addr, err = parseAddr(value); err != nil {
-				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
-			}
+			port.Addr, err = parseAddr(value)
 		case suffixGateway:
-			s.addressingSet = true
-			if port.Gateway, err = parseGateway(value); err != nil {
-				addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
-			}
+			port.Gateway, err = parseGateway(value)
+		}
+		if err != nil {
+			addrErrs = append(addrErrs, fmt.Errorf("%s=%q: %w", name, value, err))
 		}
 		s.Ports[n] = port
 	}
-	if err := checkLinks(s.Ports); err != nil {
-		return warnings, err
-	}
 	addrErrs = append(addrErrs, checkGateways(env, s.Ports)...)
 	s.addressing = errors.Join(addrErrs...)
-	return warnings, nil
-}
-
-func isNetSuffix(suffix string) bool {
-	for _, known := range netSuffixes {
-		if suffix == known {
-			return true
-		}
-	}
-	return false
-}
-
-// parseLink parses OGVM_NETn_LINK: empty (no link), tap:NAME, or
-// nat[:ssh=PORT,https=PORT].
-func parseLink(value string) (Link, error) {
-	kind, rest, hasRest := strings.Cut(value, ":")
-	switch {
-	case value == "":
-		return Link{}, nil
-	case kind == "tap" && hasRest:
-		if !qemu.ValidTAP(rest) {
-			return Link{}, errors.New("a TAP name has 1-15 printable characters, without / : , or spaces")
-		}
-		return Link{Kind: LinkTAP, TAP: rest}, nil
-	case kind == "nat":
-		link := Link{Kind: LinkNAT}
-		if !hasRest {
-			return link, nil
-		}
-		for _, forward := range strings.Split(rest, ",") {
-			key, port, _ := strings.Cut(forward, "=")
-			n, err := strconv.Atoi(port)
-			if err != nil || n < 1 || n > 65535 || strconv.Itoa(n) != port {
-				return Link{}, fmt.Errorf("%q: forward a host port, 1-65535, as in nat:ssh=2222,https=8443", forward)
-			}
-			var target *int
-			switch key {
-			case "ssh":
-				target = &link.SSH
-			case "https":
-				target = &link.HTTPS
-			default:
-				return Link{}, fmt.Errorf("%q: nat forwards only ssh and https, as in nat:ssh=2222,https=8443", forward)
-			}
-			if *target != 0 {
-				return Link{}, fmt.Errorf("%s is forwarded twice", key)
-			}
-			*target = n
-		}
-		return link, nil
-	}
-	return Link{}, errors.New("use tap:NAME, nat or nat:ssh=PORT,https=PORT, or leave it unset for no link")
-}
-
-// checkLinks rejects two ports on one TAP, and a host port forwarded twice.
-func checkLinks(ports map[int]Port) error {
-	taps := map[string]int{}
-	forwards := map[int]string{}
-	for _, n := range sortedPorts(ports) {
-		link := ports[n].Link
-		if link.Kind == LinkTAP {
-			if other, ok := taps[link.TAP]; ok {
-				return fmt.Errorf("%s and %s both use the TAP %s", EnvNet(other, suffixLink), EnvNet(n, suffixLink), link.TAP)
-			}
-			taps[link.TAP] = n
-		}
-		for _, port := range []int{link.SSH, link.HTTPS} {
-			if port == 0 {
-				continue
-			}
-			if other, ok := forwards[port]; ok {
-				return fmt.Errorf("host port %d is forwarded by both %s and %s", port, other, EnvNet(n, suffixLink))
-			}
-			forwards[port] = EnvNet(n, suffixLink)
-		}
-	}
 	return nil
 }
 
@@ -346,7 +205,7 @@ func (s Settings) CheckPorts(m model.Model) error {
 
 // AddressingSet reports whether any OGVM_NETn_ADDR or OGVM_NETn_GATEWAY is
 // set, valid or not.
-func (s Settings) AddressingSet() bool { return s.addressingSet }
+func (s Settings) AddressingSet() bool { return len(s.Ports) != 0 }
 
 // CheckAddressing checks OGVM_NETn_ADDR and OGVM_NETn_GATEWAY.
 func (s Settings) CheckAddressing() error { return s.addressing }

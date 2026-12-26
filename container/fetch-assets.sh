@@ -4,9 +4,8 @@
 #   DEST/qemu/BUILD/...        ogvm's QEMU build for each platform
 #   DEST/bios/SHA256.bin       the OM2200 BIOS
 #   DEST/kernels/SHA256.zImage the CM8100 ogvm kernels
-# make assets runs it for ~/.cache/ogvm, the store a native ogvm uses by
-# default (OGVM_ASSETS names another); a container image's store is
-# /usr/share/ogvm.
+# The image's store is /usr/share/ogvm. For development, make assets
+# installs into ~/.cache/ogvm.
 set -eu
 # The store is for every user: whatever the caller's umask, what is
 # installed is readable by all.

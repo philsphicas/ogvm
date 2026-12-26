@@ -21,72 +21,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
-func TestWire(t *testing.T) {
-	m, _ := model.Lookup("OM2248-10G")
-	r, _ := testRunner(t, map[string]string{"OGVM_NET3_LINK": "nat"})
-	mach := &machine{model: m}
-	if err := r.wire(mach); err != nil {
-		t.Fatal(err)
-	}
-	if len(mach.ports) != 3 || mach.ports[0].linked || !mach.ports[2].linked || mach.ports[2].backend.NAT == nil ||
-		mach.ports[2].backend.NAT.Subnet.String() != "10.0.4.0/24" || mach.ports[2].link != "NAT 10.0.4.0/24" {
-		t.Fatalf("%+v", mach.ports)
-	}
-	r, _ = testRunner(t, map[string]string{"OGVM_NET4_LINK": "nat"})
-	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), "net1-net3") {
-		t.Fatal(err)
-	}
-	r, _ = testRunner(t, map[string]string{"OGVM_NET1_LINK": "tap:ogvm-missing0"})
-	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), "there is no interface ogvm-missing0") {
-		t.Fatal(err)
-	}
-	r, _ = testRunner(t, map[string]string{"OGVM_NET1_LINK": "tap:lo"})
-	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), "lo is not a TAP") {
-		t.Fatal(err)
-	}
-}
-
-func TestWireForwardInUse(t *testing.T) {
-	l, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Skip(err)
-	}
-	defer func() { _ = l.Close() }()
-	port := l.Addr().(*net.TCPAddr).Port
-	m, _ := model.Lookup("OM2248-10G")
-	r, _ := testRunner(t, map[string]string{"OGVM_NET1_LINK": fmt.Sprintf("nat:ssh=%d", port)})
-	if err := r.wire(&machine{model: m}); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("cannot forward host port %d", port)) {
-		t.Fatal(err)
-	}
-}
-
-func TestTAPAccess(t *testing.T) {
-	for _, tc := range []struct {
-		owner, group int64
-		want         bool
-	}{
-		{-1, -1, true},   // anyone
-		{1000, -1, true}, // the owner
-		{1001, -1, false},
-		{-1, 50, true}, // a member of the group
-		{-1, 51, false},
-		{1000, 50, true}, // both must match
-		{1000, 51, false},
-		{1001, 50, false},
-	} {
-		if got := tapAccess(tc.owner, tc.group, 1000, 100, []int{50}); got != tc.want {
-			t.Errorf("owner %d, group %d: %v", tc.owner, tc.group, got)
-		}
-	}
-}
-
 func TestSetCarrier(t *testing.T) {
-	m, _ := model.Lookup("OM2248-10G")
-	r, _ := testRunner(t, map[string]string{"OGVM_NET1_LINK": "nat", "OGVM_NET3_LINK": "nat"})
-	mach := &machine{model: m, vm: testVM()}
-	if err := r.wire(mach); err != nil {
-		t.Fatal(err)
-	}
+	r, _ := testRunner(t, nil)
+	mach := &machine{ports: []port{{name: "net1", linked: true}, {name: "net2"}, {name: "net3", linked: true}}}
 	links := map[string]bool{}
 	call := func(command string, arguments any) (json.RawMessage, error) {
 		args := arguments.(map[string]any)
@@ -136,19 +73,10 @@ func TestSetCarrier(t *testing.T) {
 	}
 }
 
-func TestShellQuote(t *testing.T) {
-	for in, want := range map[string]string{"tap0": "tap0", "lab+1": "lab+1", "t;echo${IFS}X;#": `'t;echo${IFS}X;#'`, "a'b": `'a'\''b'`} {
-		if got := shellQuote(in); got != want {
-			t.Errorf("%q: %s", in, got)
-		}
-	}
-}
-
 func TestApplyLinks(t *testing.T) {
 	m, _ := model.Lookup("OM2248-10G")
 	r, log := testRunner(t, map[string]string{})
 	mach := &machine{model: m, vm: testVM()}
-	r.inContainer = true
 	mach.ports = []port{{name: "net1"}, {name: "net2"}, {name: "net3"}}
 	states := func(s ...netwire.State) []netwire.State {
 		all := []netwire.State{{Port: "net1"}, {Port: "net2"}, {Port: "net3"}}
@@ -243,10 +171,10 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		env   map[string]string
 		hello bool
 	}{
-		{making, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
-		{noTPM, map[string]string{"OGVM_NET3_LINK": "nat"}, false},
-		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_LINK": "nat"}, true},
-		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_LINK": "nat"}, false},
+		{making, nil, false},
+		{noTPM, nil, false},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_ADDR": "10.0.0.2/30"}, true},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_ADDR": "10.0.0.2/30"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},

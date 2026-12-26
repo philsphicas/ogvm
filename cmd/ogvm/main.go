@@ -46,8 +46,7 @@ Usage:
                        Print the runner's status snapshot, status.json.
   ogvm version         Print ogvm's version.
 
-DIR is OGVM_DIR if set, else /data in ogvm's container image, else the
-current directory.
+DIR is OGVM_DIR if set, else /data.
 
 Environment:
   OGVM_MODEL          The model, needed to prepare a VM (see Models).
@@ -61,8 +60,6 @@ Environment:
                       created with (at creation, the model's); ogvm show
                       says if they are fixed.
   OGVM_MEMORY         Memory in MiB, likewise.
-  OGVM_NETn_LINK      Natively, what port netn is linked to: unset (no link),
-                      tap:NAME, or nat[:ssh=PORT,https=PORT].
   OGVM_NETn_ADDR      A static IPv4 address first boot gives port netn,
                       such as 10.0.1.2/30.
   OGVM_NETn_GATEWAY   A gateway for it, such as 10.0.1.1; one port at most.
@@ -136,12 +133,11 @@ func run(args []string) int {
 		arg = rest[0]
 	}
 	env := config.Environ(os.Environ())
-	inContainer := config.InContainer()
-	dir, err := config.Dir(arg, env, inContainer)
+	dir, err := config.Dir(arg, env)
 	if err == nil {
 		switch command {
 		case "run":
-			return runVM(dir, env, inContainer, args)
+			return runVM(dir, env, args)
 		case "console":
 			err = attach(dir)
 		case "show":
@@ -159,10 +155,11 @@ func run(args []string) int {
 	return 0
 }
 
-func runVM(dir string, env map[string]string, inContainer bool, args []string) int {
+func runVM(dir string, env map[string]string, args []string) int {
 	if os.Geteuid() == 0 {
-		if !inContainer {
-			fmt.Fprintln(os.Stderr, "ogvm: run ogvm as an ordinary user, not root")
+		// Don't take ownership of directories or wire a developer's host interfaces.
+		if _, err := os.Stat("/etc/ogvm/container"); err != nil {
+			fmt.Fprintf(os.Stderr, "ogvm: run as root only in the ogvm image: %v\n", err)
 			return 1
 		}
 		code, err := runner.Supervise(dir, env, args)
@@ -173,7 +170,7 @@ func runVM(dir string, env map[string]string, inContainer bool, args []string) i
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), stopSignals()...)
 	defer stop()
-	err := runner.Run(ctx, runner.Options{Dir: dir, Env: env, InContainer: inContainer, Version: version, Log: os.Stderr})
+	err := runner.Run(ctx, runner.Options{Dir: dir, Env: env, Version: version, Log: os.Stderr})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ogvm: %v\n", err)
 		return 1

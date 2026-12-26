@@ -394,8 +394,9 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Setenv("OGVM_FAKE_EXE", exe)
 	wrapper := func(fake string) []byte {
-		return fmt.Appendf(nil, "#!/bin/sh\nOGVM_FAKE=%s exec %s \"$@\"\n", fake, shellQuote(exe))
+		return fmt.Appendf(nil, "#!/bin/sh\nOGVM_FAKE=%s exec \"$OGVM_FAKE_EXE\" \"$@\"\n", fake)
 	}
 	store, pins := testStoreWith(t, model.OM2200, map[string][]byte{"qemu-system-x86_64": wrapper("qemu")})
 	bin := t.TempDir()
