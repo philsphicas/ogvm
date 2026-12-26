@@ -149,7 +149,7 @@ jobs:
         with:
           path: ~/.cache/ogvm-testfw
           key: testfw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('test/firmware/Dockerfile', 'test/firmware/build.sh', 'test/firmware/*.config') }}
-      - name: First boot, restart, upgrades, fallback, clones and startup configs
+      - name: First boot, restart, links, upgrades, fallback, clones and startup configs
         run: |
           sudo chmod 0666 /dev/kvm
           IMAGE=ogvm:ci bash test/firmware/run.sh

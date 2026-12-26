@@ -39,6 +39,17 @@ checks that the normal image also refuses the saved VM without a bundle.
 It restarts the container and logs in with the changed password to read the
 hostname, slot, version, addresses and default route from the guest itself.
 
+The [link checks](../e2e/network.sh) use those same two VMs before the
+container restart. Each starts with peers on `net1` and `net3`. Only
+`net3` must wait for carrier while provisioning replaces its factory
+address. The test connects `net2` after boot, takes its peer down and up,
+then removes and replaces `net3`. It compares `status.json` with the
+guest driver's carrier, pings both ways and checks all three links again
+after a guest reboot. The peers are veth pairs, not a containerlab
+deployment. The [netwire tests](../../internal/netwire/netwire_test.go)
+check that LLDP frames reach the TAP; SSH and LLDP neighbor discovery
+still need the real firmware.
+
 The [upgrade tests](../e2e/upgrade.sh) start a fresh VM per scenario: a
 successful upgrade on both platforms, plus five interruptions on the
 OM2248-10G. The peer on `net3` serves the second bundle for that platform
