@@ -63,12 +63,18 @@ openssl req -new -key key.pem -x509 -days 1 -subj /CN=fixture -out cert.pem
 openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1 >/out/pin
 
 bundle() {
-	local arch=$1 version=$2 dir=$1-$2 options="quiet panic=1"
+	local arch=$1 version=$2 dir=$1-$2 options="quiet panic=1 fixture.version=$2"
 	mkdir "$dir"
 	cp "$arch/kernel.img" "$dir/"
 	cp -r /src/guest "$dir-root"
 	chmod 755 "$dir-root"/bin/*
 	echo "$version" >"$dir-root/version"
+	if [ "$dir" = x86-1.0.0 ]; then
+		# The only update the guest can install is this run's other bundle.
+		(cd /out && sha256sum x86-2.0.0.raucb) >"$dir-root/upgrade.sha256"
+	else
+		rm "$dir-root/bin/stage-update"
+	fi
 	mksquashfs "$dir-root" "$dir/rootfs.squashfs" -all-root -noappend -quiet -no-progress
 	openssl dgst -sha256 -sign key.pem -out "$dir/kernel.sig.img" "$dir/kernel.img"
 	printf %s "$options" | openssl dgst -sha256 -sign key.pem -out "$dir/cmdline.sig.img"
@@ -97,4 +103,5 @@ EOF
 }
 
 bundle arm 1.0.0
+bundle x86 2.0.0
 bundle x86 1.0.0

@@ -33,6 +33,11 @@ for tty in /sys/class/tty/ttyS*; do
 done
 
 # A successful boot clears the trial ogvm recorded before starting QEMU.
+if [ "$slot" = platypus_1 ] && [ -f /boot/hold-trial ]; then
+	echo 'Fixture: waiting before marking the new slot good'
+	sleep 90
+	exit 1
+fi
 sed -i -e "s/^${slot}_TRY=1$/${slot}_TRY=0/" \
 	-e "s/^${slot}_BOOTED=0$/${slot}_BOOTED=1/" /boot/grub/grubenv
 sync

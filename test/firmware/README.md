@@ -1,6 +1,7 @@
 # Disposable guests for CI
 
-From the repository root on x86-64 Linux with Docker, `sudo` and `/dev/kvm`:
+From the repository root on x86-64 Linux with local Docker, `sudo`, `unshare`,
+`ip` (iproute2), `/dev/net/tun` and `/dev/kvm`:
 
 ```sh
 make image
@@ -36,6 +37,21 @@ the VM with the test executable, checks the serial sockets, stops it and
 checks that the normal image also refuses the saved VM without a bundle.
 It restarts the container and logs in with the changed password to read the
 hostname, slot, version, addresses and default route from the guest itself.
+
+The six [upgrade scenarios](../e2e/upgrade.sh) each start a fresh OM2248-10G.
+The peer on `net3` serves the second x86 bundle over HTTP. The peers run in a
+private network namespace with no external links, with at most three tests at
+once. Only the first x86 guest includes `stage-update`. It checks the exact
+bundle digest pinned at build time before writing the inactive root, kernel,
+signatures and boot entry. ogvm checks the signed kernel and command line
+as usual on every boot. The tests compare the guest's running slot and
+version with `status.json` and `ogvm show`.
+
+A stalled transfer, a partial write and a pause before marking the new slot
+good let the tests interrupt the VM without guessing how long an update takes.
+An incomplete install leaves the slot bad; an interrupted trial must fall back
+to the old slot. Each interrupted VM then has to upgrade successfully. This
+exercises ogvm's boot selection and recovery, not the vendor's installer.
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 
 ## Sources and licences
