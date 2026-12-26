@@ -17,9 +17,10 @@ kernel, command line and plain RAUC bundles, and discards the key. Only verified
 source archives and compiler objects are cached (`$XDG_CACHE_HOME/ogvm-testfw`,
 by default `~/.cache/ogvm-testfw`). No guest, test binary or key is published.
 
-* `ogvm-test-arm` has no executable ARM kernel. It carries a Linux release
-  string and a `newc` initramfs in gzip. ogvm extracts them and boots the
-  matching pinned kernel from the image on QEMU's emulated `virt` machine.
+* `ogvm-test-arm` has no executable ARM kernel. Each version carries a
+  Linux release string and a `newc` initramfs in gzip. ogvm extracts them
+  and boots the matching pinned kernel from the image on QEMU's emulated
+  `virt` machine.
 * `ogvm-test-x86` carries a small x86-64 Linux kernel with its initramfs,
   built for the image's Q35 VM under KVM. It uses the image's SeaBIOS.
 
@@ -38,15 +39,21 @@ checks that the normal image also refuses the saved VM without a bundle.
 It restarts the container and logs in with the changed password to read the
 hostname, slot, version, addresses and default route from the guest itself.
 
-The six [upgrade scenarios](../e2e/upgrade.sh) each start a fresh OM2248-10G.
-The peer on `net3` serves the second x86 bundle over HTTP. The peers run in a
-private network namespace with no external links, with at most three tests at
-once. Only the first x86 guest includes `stage-update`. It checks the exact
-bundle digest pinned at build time before writing the inactive root, kernel,
-signatures and boot entry. ogvm checks the signed kernel and command line
-as usual on every boot. The two kernels have different release suffixes.
+The [upgrade tests](../e2e/upgrade.sh) start a fresh VM per scenario: a
+successful upgrade on both platforms, plus five interruptions on the
+OM2248-10G. The peer on `net3` serves the second bundle for that platform
+over HTTP. The peers run in a private network namespace with no external
+links, with at most three tests at once. Only the first version includes
+`stage-update`. It checks the exact bundle digest pinned at build time
+before writing the inactive root, kernel, signatures and boot entry. ogvm
+checks the signed kernel and command line as usual on every boot.
+
 The tests compare the running slot, root filesystem version, `uname -r`
-and command line with `status.json` and `ogvm show`.
+and command line with `status.json` and `ogvm show`. The x86 kernels have
+different release suffixes. On the CM8148-10G the two carriers name
+different pinned releases. The running kernel and the hash in `vm.json`
+must match the right pin before the upgrade, on the new slot's first boot,
+after a guest reboot and after a container restart.
 
 The tests stop an active transfer after the guest has received a partial file,
 interrupt a partial write, and stop the new slot at two separate checkpoints:
@@ -78,7 +85,7 @@ toolchain. Its packages carry individual notices in `/usr/share/doc/*/copyright`
 | Component | Source and licence |
 | --- | --- |
 | x86 kernel and `gen_init_cpio` | [Linux 6.6.142](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.142.tar.xz), GPL-2.0-only with Linux-syscall-note |
-| ARM kernel, already in the normal image | [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels), Linux under the same licence; the last `kernel` in [assets.txt](../../internal/assets/assets.txt) |
+| ARM kernels, already in the normal image | [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels), Linux under the same licence; the last two distinct `kernel` releases in [assets.txt](../../internal/assets/assets.txt) |
 | Static guest tools and shell | [BusyBox 1.37.0](https://busybox.net/downloads/busybox-1.37.0.tar.bz2), GPL-2.0-only |
 | Guest C library, loader and compiler runtime | [glibc](https://sourceware.org/glibc/), LGPL-2.1-or-later; [libgcc](https://gcc.gnu.org/), GPL-3.0-or-later with GCC Runtime Library Exception |
 | x86 `ssh-keygen` and its additional libraries (Ubuntu 24.04) | [OpenSSH portable](https://www.openssh.com/portable.html), BSD and other permissive licences; [libselinux](https://github.com/SELinuxProject/selinux/tree/main/libselinux), public domain; [PCRE2](https://github.com/PCRE2Project/pcre2), BSD-3-Clause with library exception |

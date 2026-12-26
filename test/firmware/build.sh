@@ -51,15 +51,22 @@ for version in 1.0.0 2.0.0; do
 done
 ccache -s
 
-# ogvm extracts the archive and boots its pinned ARM kernel, never this
-# carrier. It is deliberately not an executable ARM image.
-release=$(awk '$1 == "kernel" {release=$2} END {print release}' /assets.txt)
-test -n "$release"
+# Use the last two distinct releases in the image's pins. Neither carrier
+# is executable: ogvm supplies the ARM kernel on every boot.
+mapfile -t releases < <(awk '$1 == "kernel" && !seen[$2]++ {print $2}' /assets.txt | tail -n 2)
+if [ "${#releases[@]}" != 2 ]; then
+	echo "the CM upgrade needs two different pinned kernel releases" >&2
+	exit 1
+fi
 ramfs arm >initramfs.list
-{
-	printf 'Linux version %s (fixture)\n' "$release"
-	linux-6.6.142/usr/gen_init_cpio initramfs.list
-} | gzip -n >arm/kernel-1.0.0.img
+carrier() {
+	{
+		printf 'Linux version %s (fixture)\n' "$2"
+		linux-6.6.142/usr/gen_init_cpio initramfs.list
+	} | gzip -n >"arm/kernel-$1.img"
+}
+carrier 1.0.0 "${releases[0]}"
+carrier 2.0.0 "${releases[1]}"
 
 openssl genrsa -out key.pem 2048
 openssl req -new -key key.pem -x509 -days 1 -subj /CN=fixture -out cert.pem
@@ -89,9 +96,9 @@ bundle() {
 	else
 		rm "$dir-root/bin/identity"
 	fi
-	if [ "$dir" = x86-1.0.0 ]; then
-		# The only update the guest can install is this run's other bundle.
-		(cd /out && sha256sum x86-2.0.0.raucb) >"$dir-root/upgrade.sha256"
+	if [ "$version" = 1.0.0 ]; then
+		# Pin this run's update for this platform only.
+		(cd /out && sha256sum "$arch-2.0.0.raucb") >"$dir-root/upgrade.sha256"
 	else
 		rm "$dir-root/bin/stage-update"
 	fi
@@ -122,6 +129,7 @@ EOF
 	du -h "/out/$dir.raucb"
 }
 
-bundle arm 1.0.0
-bundle x86 2.0.0
-bundle x86 1.0.0
+for arch in arm x86; do
+	bundle "$arch" 2.0.0
+	bundle "$arch" 1.0.0
+done
