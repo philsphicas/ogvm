@@ -78,9 +78,10 @@ it checks refusal of a bad setting, then interrupts the corrected import
 after the address on `net1` answers a ping. The next run must restore the
 saved settings before retrying: adding the address twice would fail.
 The test checks both users on the console, the addresses, gateway, LLDP
-setting and config digest, then restarts and recreates the container with
-a changed file that ogvm must ignore. The guest reads only the example's
-fields as data. It does not execute the file or run an LLDP service.
+setting and config digest. It checks both logins and the settings again
+after a restart and after recreating the container with a changed file
+that ogvm must ignore. The guest reads only the example's fields as data.
+It does not execute the file or run an LLDP service.
 
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 

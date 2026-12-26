@@ -14,8 +14,11 @@ case "$1 $2" in
 		tar -cf "$3" shadow net[1-4] lldp ;;
 	'--no-color restore')
 		cd /etc
-		rm -f net1 shadow.new
-		ifconfig net1 0.0.0.0
+		rm -f shadow.new
+		for port in net[1-4]; do
+			ifconfig "$port" 0.0.0.0
+			rm -f "$port"
+		done
 		tar -xf "$3"
 		for port in net[1-4]; do apply-address "$port"; done
 		sync

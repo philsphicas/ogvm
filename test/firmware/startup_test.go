@@ -3,7 +3,6 @@ package firmware_test
 import (
 	"crypto/sha256"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -73,7 +72,7 @@ func TestStartupConfig(t *testing.T) {
 	if !strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "startup config applied (sha256 "+sum+")") {
 		t.Fatal("show did not report the applied startup config")
 	}
-	check := func(g guest) net.Conn {
+	check := func(g guest) {
 		t.Helper()
 		c := g.login(t, "LabRoot-2026")
 		out := command(t, c, `ogcli get conns && ogcli get services/lldp && ip -4 addr show dev net1 && ip -4 addr show dev net3 && `+
@@ -82,19 +81,18 @@ func TestStartupConfig(t *testing.T) {
 			!strings.Contains(out, "inet 10.0.1.2/30") || !strings.Contains(out, "via 10.0.1.1 dev net3") || g.metadata(t).ID != vm.ID {
 			t.Fatalf("unexpected VM or startup config:\n%s", out)
 		}
-		return c
+		exchange(t, c, "exit", "fixture-lab login: ")
+		exchange(t, c, "root", "Password: ")
+		if !strings.Contains(exchange(t, c, password, "fixture-lab login: "), "Login incorrect") {
+			t.Fatal("the old password was not refused")
+		}
+		exchange(t, c, "operator", "Password: ")
+		if !strings.Contains(exchange(t, c, "Operator-2026", "fixture-lab login: "), "operator authenticated") {
+			t.Fatal("the imported user could not log in")
+		}
 	}
-	c := check(g)
+	check(g)
 	ping(t, "startup1", "10.1.1.2")
-	exchange(t, c, "exit", "fixture-lab login: ")
-	exchange(t, c, "root", "Password: ")
-	if !strings.Contains(exchange(t, c, password, "fixture-lab login: "), "Login incorrect") {
-		t.Fatal("the old password was not refused")
-	}
-	exchange(t, c, "operator", "Password: ")
-	if !strings.Contains(exchange(t, c, "Operator-2026", "fixture-lab login: "), "operator authenticated") {
-		t.Fatal("the imported user could not log in")
-	}
 
 	g.stop(t)
 	log := docker(t, "logs", g.id)

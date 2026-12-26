@@ -16,13 +16,18 @@ for i in 0 1; do
 	name=$(field "users[$i].username")
 	hash=$(field "users[$i].hashed_password")
 	case "$i:$name" in 0:root|1:operator) ;; *) exit 1 ;; esac
+	if ! grep -Fqx "  users[$i].enabled=true" "$config"; then
+		echo "Expected an enabled $name account" >&2
+		exit 1
+	fi
 	printf '%s:%s:1:0:99999:7:::\n' "$name" "$hash"
 done >/etc/shadow.new
 port=$(field 'conns[0].physif')
 test "$port" = net1
+mode=$(field 'conns[0].mode')
 address=$(field 'conns[0].ipv4_static_settings.address')
 mask=$(field 'conns[0].ipv4_static_settings.netmask')
-ogcli create conn mode=\"static\" "physif=\"$port\"" \
+ogcli create conn "mode=\"$mode\"" "physif=\"$port\"" \
 	"ipv4_static_settings.address=\"$address\"" "ipv4_static_settings.netmask=\"$mask\""
 if grep -q '^# fixture: interrupt$' "$config" && [ ! -f /tmp/restored ]; then
 	# A second create will fail unless ogvm restores the saved configuration.
