@@ -267,19 +267,20 @@ To try the Opengear, put `-p 8443:443 -p 2222:22` before the image name in `dock
 Watch `docker logs -f og1` for the line with the container ports and login, or run
 `docker exec og1 ogvm show`. Open [https://localhost:8443](https://localhost:8443)
 (expect a warning about the Opengear's own certificate) or run `ssh -p 2222 root@localhost`.
-The user is `root` and the initial password is `Opengear1` unless you changed it.
+Sign in as `root`. First-boot provisioning sets the password to `Opengear1` unless
+you set another password with `OGVM_ROOT_PASSWORD` or in a startup config.
 
-Docker publishes those ports on all host interfaces. To publish only on localhost, use
+ogvm waits for provisioning to finish before opening the ports. **`OGVM_ROOT_PASSWORD=`
+skips provisioning and opens the ports from the start.** On a fresh VM that leaves
+the factory password, `default`, in effect. Making a golden image opens neither port.
+
+Only give people you trust access to these ports. Docker publishes them on all host
+interfaces by default. To publish only on localhost, use
 `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Other containers on the same
 Docker network can still connect directly to ports 443 and 22, even without `-p`.
 With `--network host`, ogvm tries to open the host's own ports 443 and 22, which must
-be free and available to unprivileged processes.
-
-ogvm opens the ports only after first-boot provisioning, so nobody can use the factory
-password this way. **`OGVM_ROOT_PASSWORD=` skips provisioning and opens the ports from
-the start**, with the factory password still in effect. Making a golden image opens
-neither port. If a port is already in use, ogvm logs why it couldn't open it and the VM
-still runs. Up to 64 connections can be open at once across the two ports.
+be free and available to unprivileged processes. If ogvm can't open a port, it logs
+why and the VM still runs.
 
 ogvm connects the model's last port (`net2`, `net3` or `net4`) to a private network
 and forwards HTTPS and SSH to its DHCP address. The other ports have no link. The
@@ -291,7 +292,8 @@ A static address set with `OGVM_NETn_ADDR` leaves DHCP on. ogvm picks a private 
 that avoids those addresses and their gateways. If you set addresses in the Opengear
 or a [startup config](#startup-config), leave that network clear (`ogvm show` lists it).
 
-The Opengear sees everyone who connects this way as one address. **Three wrong passwords
+HTTPS and SSH share a limit of 64 connections, which one client can use up. The
+Opengear sees everyone who connects this way as one address. **Three wrong passwords
 in a minute lock everyone using these ports out for a minute.**
 
 If the container can [wire links](#links-in-the-container), as with `--privileged`,
@@ -1031,12 +1033,23 @@ exercise ogvm, not the hardware firmware's boot, disk encryption, services or co
 output. They cannot show what a change in that firmware breaks. The real-firmware tests
 run only on your machine, with bundles you supply.
 
+[`test/e2e/access.sh`](test/e2e/access.sh) mounts the bundle, lets ogvm pick the
+model and publishes ports 443 and 22 on localhost. It checks that neither port
+is open during provisioning and that the web GUI and SSH
+answer afterwards and again after a guest reboot. It needs Docker, `jq`, `curl`,
+`ssh` and `sshpass`, and `/dev/kvm` for an OM2200:
+
+```sh
+make image
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/access.sh
+IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.1-production-signed.raucb test/e2e/access.sh
+```
+
 [`test/e2e/network.sh`](test/e2e/network.sh) runs an OM2248-10G in containerlab with Linux
 peers and checks static addresses, ping, SSH and LLDP through its links, a link added after
 boot, a peer going down and up, and a link removed and added again:
 
 ```sh
-make image
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/network.sh
 ```
 
