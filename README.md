@@ -272,6 +272,7 @@ The user is `root` and the initial password is `Opengear1` unless you changed it
 Docker publishes those ports on all host interfaces. To publish only on localhost, use
 `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Other containers on the same
 Docker network can still connect directly to ports 443 and 22, even without `-p`.
+With `--network host`, ogvm listens on the host's own ports 443 and 22 if they're free.
 
 ogvm opens the ports only after first-boot provisioning, so nobody can use the factory
 password this way. **`OGVM_ROOT_PASSWORD=` skips provisioning and opens the ports from
@@ -305,9 +306,10 @@ link has no carrier. Port numbers are checked against the model.
 | OM2248-10G | `net1`, `net2`: 10G SFP+; `net3`: 1G copper |
 | CM8116-10G, CM8132-10G, CM8148-10G | `net1`, `net2`: 10G SFP+ (switch ports); `net3`, `net4`: 1G copper |
 
-Linked ports get carrier as the guest starts. The one exception: when `OGVM_NETn_ADDR`
+The private link for the [web GUI and SSH](#web-gui-and-ssh) gets carrier once first-boot
+provisioning is done. Lab links get carrier as the guest starts, except when `OGVM_NETn_ADDR`
 replaces the factory static address (192.168.0.1/24 on `net3`, or `net1` on models without
-`net3`), that port gets carrier only once first-boot provisioning is done, so the factory
+`net3`). That port too waits until first-boot provisioning is done, so the factory
 address never appears on its link. The firmware accepts configuration on a port without
 carrier and applies its addresses once carrier comes up. A port with carrier during
 provisioning may drop its connection for a few seconds as the firmware reloads its
@@ -605,7 +607,7 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
 | `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
-| `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
+| `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning, for the private link or to replace the factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
 | `access` | When ogvm sets up [web GUI and SSH](#web-gui-and-ssh) access: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for ogvm's public default, `initial_password`. These are the listeners, not a check that the guest's services have started. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 

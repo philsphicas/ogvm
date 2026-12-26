@@ -148,7 +148,7 @@ func (a Access) String() string {
 	if a.InitialPassword != "" {
 		login += " (initial password: " + a.InitialPassword + ")"
 	}
-	return strings.Join(services, " and ") + " via " + a.Via + "; " + login
+	return strings.Join(services, " and ") + " via " + a.Via + "; " + login + "; after a restart, allow a minute for the Opengear to boot"
 }
 
 // SlotStatus is a boot slot.
@@ -173,8 +173,7 @@ type PortStatus struct {
 	Present bool `json:"present,omitempty"`
 	Wired   bool `json:"wired,omitempty"`
 	MTU     int  `json:"mtu,omitempty"`
-	// Held: the port's carrier waits for first-boot provisioning to
-	// replace its factory address.
+	// Held: the port's carrier waits for first-boot provisioning.
 	Held bool `json:"held,omitempty"`
 	// Carrier is the carrier the guest was last given: on while QEMU runs
 	// for a linked port that is not held.

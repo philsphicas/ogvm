@@ -9,7 +9,6 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -259,13 +258,21 @@ func (m *machine) portStatus() []vmdir.PortStatus {
 }
 
 // carrierHold returns the port whose carrier waits for first-boot
-// provisioning p, given its plan: the factory-static port, if provisioning
-// is still to give it an address, replacing the factory's (192.168.0.1),
-// so that the factory address never appears on a link; otherwise none.
-func carrierHold(p vmdir.Provisioning, plan provision.Plan, factory string) string {
-	if p.Complete || p.AddressesDone {
+// provisioning. Leave the private link down until it's needed, so DHCP
+// and network setup don't compete with provisioning. In a lab, keep the
+// factory address (192.168.0.1) off the wire if it's to be replaced.
+func (m *machine) carrierHold() string {
+	p := m.vm.Provisioning
+	if p.Complete {
 		return ""
 	}
+	if m.accessPort != "" {
+		return m.accessPort
+	}
+	if p.AddressesDone {
+		return ""
+	}
+	factory := m.model.FactoryStatic
 	if p.Addresses != nil {
 		for _, a := range p.Addresses {
 			if a.Port == factory && !a.Applied {
@@ -274,7 +281,7 @@ func carrierHold(p vmdir.Provisioning, plan provision.Plan, factory string) stri
 		}
 		return ""
 	}
-	for _, a := range plan.Addresses {
+	for _, a := range m.plan.Addresses {
 		if a.Port == factory {
 			return factory
 		}

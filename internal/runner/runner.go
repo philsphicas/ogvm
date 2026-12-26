@@ -720,10 +720,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	r.publish(func(s *vmdir.Status) {
 		s.ProvisioningState, s.StartupConfigPartial = provisioningState(p), p.StartupConfigPartial
 	})
-	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	if err := r.wire(m); err != nil {
 		return err
 	}
+	m.hold = m.carrierHold()
 	defer func() {
 		// As after a guest's poweroff: the last snapshot says if
 		// the links were no longer followed. A stop may end the
@@ -855,7 +855,8 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		s.QEMU = m.qemuBuild.ID
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
-	if !m.making && m.links.TAPs != nil && !slices.ContainsFunc(m.ports, func(p port) bool { return p.state.Present }) {
+	if !m.making && m.links.TAPs != nil && r.env[config.EnvClabNodeName] == "" &&
+		!slices.ContainsFunc(m.ports, func(p port) bool { return p.state.Present }) {
 		r.logf("this container can take network links, so ogvm leaves all ports for them and does not listen on 443 or 22; to use docker run -p, omit --privileged and --cap-add NET_ADMIN")
 	}
 	if m.model.Cellular && !vm.Provisioning.Complete {
@@ -1411,7 +1412,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
-	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
+	m.hold = m.carrierHold()
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
 		return fail(err)

@@ -157,11 +157,19 @@ func TestPrivateNetwork(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		m := &machine{model: mod, making: tc.making}
+		m := &machine{model: mod, vm: &vmdir.VM{}, making: tc.making}
 		if err := r.wire(m); err != nil {
 			t.Fatal(err)
 		}
 		m.links.Close()
+		m.vm.Provisioning.AddressesDone = true
+		if got := m.carrierHold(); got != tc.via {
+			t.Fatalf("%s during setup: held %q, want %q", tc.model, got, tc.via)
+		}
+		m.vm.Provisioning.Complete = true
+		if got := m.carrierHold(); got != "" {
+			t.Fatalf("%s after setup: still holding %q", tc.model, got)
+		}
 		// A container link appearing later cannot displace the private network.
 		states := make([]netwire.State, len(m.ports))
 		for i, p := range m.ports {
@@ -557,7 +565,8 @@ func TestCarrierHold(t *testing.T) {
 		{"addresses done", vmdir.Provisioning{Addresses: recorded("net3"), AddressesDone: true}, provision.Plan{}, ""},
 		{"complete", vmdir.Provisioning{Complete: true}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
 	} {
-		if got := carrierHold(tc.p, tc.plan, "net3"); got != tc.want {
+		m := &machine{vm: &vmdir.VM{Provisioning: tc.p}, model: model.Model{FactoryStatic: "net3"}, plan: tc.plan}
+		if got := m.carrierHold(); got != tc.want {
 			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
