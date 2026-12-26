@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -138,6 +139,111 @@ func TestContainerBackendsFollowTheTAP(t *testing.T) {
 	// gone: no backend.
 	if got[0].TAP != "ogvm-net1" || got[1].TAP != "lo" || got[2].TAP != "" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+func TestPrivateNetwork(t *testing.T) {
+	for _, tc := range []struct {
+		model, via string
+		making     bool
+	}{
+		{"OM2248", "net2", false},
+		{"OM2248-10G", "net3", false},
+		{"CM8148-10G", "net4", false},
+		{"OM2248-10G", "", true},
+	} {
+		r, log := testRunner(t, nil)
+		mod, err := model.Lookup(tc.model)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m := &machine{model: mod, making: tc.making}
+		if err := r.wire(m); err != nil {
+			t.Fatal(err)
+		}
+		m.links.Close()
+		// A container link appearing later cannot displace the private network.
+		states := make([]netwire.State, len(m.ports))
+		for i, p := range m.ports {
+			states[i] = netwire.State{Port: p.name, Present: true, Carrier: true}
+		}
+		r.applyLinks(m, states, false, m.links.Unwired)
+		if m.accessPort != tc.via || tc.via != "" && !strings.Contains(log.String(), "link "+tc.via+", but it cannot be wired") {
+			t.Fatalf("%+v: access via %q, log %q", tc, m.accessPort, log)
+		}
+		for _, p := range m.ports {
+			want := p.name == tc.via
+			if p.backend.Private != want || p.linked != want || p.backend.TAP != "" {
+				t.Fatalf("%+v: %+v", tc, p)
+			}
+		}
+	}
+}
+
+func TestServeAccess(t *testing.T) {
+	r, log := testRunner(t, nil)
+	m := &machine{vm: testVM(), accessPort: "net3", provisioned: true}
+	m.vm.Provisioning.DefaultPassword = true
+	loopback := func() net.Listener {
+		l, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { l.Close() })
+		return l
+	}
+	front, guest := loopback(), loopback()
+	saved := listenAccess
+	t.Cleanup(func() { listenAccess = saved })
+	listenAccess = func(port int) (net.Listener, error) {
+		if port == 443 {
+			return front, nil
+		}
+		return saved(port) // SSH is already in use.
+	}
+	call := func(command string, arguments any) (json.RawMessage, error) {
+		if arguments.(map[string]string)["command-line"] == "info usernet" {
+			return json.Marshal(fmt.Sprintf("TCP[HOST_FORWARD] 42 127.0.0.1 %d 10.0.2.15 443 0 0", guest.Addr().(*net.TCPAddr).Port))
+		}
+		return json.Marshal("")
+	}
+	stop := r.serveAccess(t.Context(), m, call)
+	want := vmdir.Access{Via: "net3", HTTPS: 443, User: "root", InitialPassword: config.DefaultRootPassword}
+	if a := r.status.Access; a == nil || *a != want || !strings.Contains(log.String(), "cannot listen on container port 22") ||
+		!strings.Contains(log.String(), want.String()) {
+		t.Fatalf("access %+v, log %q", a, log)
+	}
+	client, err := net.DialTimeout("tcp4", front.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	until := time.Now().Add(5 * time.Second)
+	client.SetDeadline(until)
+	_ = guest.(*net.TCPListener).SetDeadline(until)
+	server, err := guest.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	server.SetDeadline(until)
+	// Half-closing a request must not lose its reply.
+	io.WriteString(client, "request")
+	if err := client.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(server); err != nil || string(got) != "request" {
+		t.Fatalf("request %q, %v", got, err)
+	}
+	io.WriteString(server, "reply")
+	reply := make([]byte, 5)
+	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != "reply" {
+		t.Fatalf("reply %q, %v", reply, err)
+	}
+	// A reboot tears down even a connection still waiting for the guest.
+	stop()
+	if _, err := client.Read(reply); !errors.Is(err, io.EOF) || r.status.Access != nil {
+		t.Fatalf("after stop: %v, access %+v", err, r.status.Access)
 	}
 }
 
@@ -373,9 +479,17 @@ func TestProgressRecords(t *testing.T) {
 	if got := recorded(p, progress); !got.IdentityRegenerated || !progressOf(got).IdentityRegenerated {
 		t.Fatalf("%+v", got)
 	}
-	// Once complete, only the password goes.
+	// Keep only whether the initial password is known to be the public default.
 	progress.Complete = true
-	if got := recorded(p, progress); !got.Complete || got.RootPassword != "" || len(got.Addresses) != 2 {
+	if got := recorded(p, progress); !got.Complete || got.RootPassword != "" || !got.DefaultPassword || len(got.Addresses) != 2 {
+		t.Fatalf("%+v", got)
+	}
+	progress.StartupConfig = strings.Repeat("a", 64)
+	if got := recorded(p, progress); got.DefaultPassword {
+		t.Fatal("a startup config could have replaced the password")
+	}
+	progress.StartupConfig, progress.RootPassword = "", "Another1"
+	if got := recorded(p, progress); got.DefaultPassword || got.RootPassword != "" {
 		t.Fatalf("%+v", got)
 	}
 }

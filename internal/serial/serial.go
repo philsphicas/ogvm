@@ -241,7 +241,7 @@ func (p *Ports) Listen(dir string, count int, mode os.FileMode) error {
 	p.notices, p.changes, p.stop = make(chan func(), maxNotices), make(chan struct{}, 1), make(chan struct{})
 	p.notifier.Go(p.notify)
 	for _, port := range ports {
-		go port.l.Serve(port.admit)
+		go listener.Serve(port.l, port.admit)
 	}
 	return nil
 }

@@ -325,10 +325,10 @@ func newClient(conn *net.UnixConn, ports []string) (*Client, error) {
 }
 
 // Watch reports ports' interfaces without wiring them, for a runner
-// without a supervisor; unwired says why they cannot be wired.
+// without a supervisor or access to /dev/net/tun.
 func Watch(ports []string, unwired string, logf func(string, ...any)) *Client {
 	ctx, cancel := context.WithCancel(context.Background())
-	c := &Client{Unwired: unwired, stop: cancel, changed: make(chan struct{}, 1), done: make(chan struct{})}
+	c := &Client{Unwired: unwired, Unprivileged: true, stop: cancel, changed: make(chan struct{}, 1), done: make(chan struct{})}
 	go func() {
 		defer close(c.done)
 		New(ports, nil, logf).Run(ctx, c.update)

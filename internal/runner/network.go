@@ -84,9 +84,9 @@ func (r *runner) hello() {
 const privileges = "--cap-add NET_ADMIN and --device /dev/net/tun"
 
 // wire gives each port the TAP that the privileged supervisor
-// joins to the container's interface named after the port. Without the
-// supervisor, or its privileges, the ports have no backend, and a link
-// that appears is reported.
+// joins to the container's interface named after the port. Only when the
+// container lacks the privileges to wire links can we use a port ourselves:
+// containerlab may add any of the links later.
 func (r *runner) wire(m *machine) error {
 	m.ports = make([]port, len(m.model.Ports))
 	names := make([]string, len(m.model.Ports))
@@ -94,11 +94,30 @@ func (r *runner) wire(m *machine) error {
 		m.ports[i].name = p.Name
 		names[i] = p.Name
 	}
+	links, err := r.requestLinks(names)
+	if err != nil {
+		return err
+	}
+	m.links = links
+	if links.TAPs != nil {
+		for i, p := range m.ports {
+			m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
+			m.ports[i].tapIndex = links.TAPs[p.name]
+		}
+	} else if links.Unprivileged && !m.making {
+		last := &m.ports[len(m.ports)-1]
+		last.backend.Private = true
+		last.link, last.linked = "private network for HTTPS and SSH", true
+		m.accessPort = last.name
+	}
+	return nil
+}
+
+func (r *runner) requestLinks(names []string) (*netwire.Client, error) {
 	conn := r.links
 	r.links = nil
 	if conn == nil {
-		m.links = netwire.Watch(names, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf)
-		return nil
+		return netwire.Watch(names, "ogvm run started without root (docker run --user); recreate the container without --user, with "+privileges, r.logf), nil
 	}
 	// QEMU, as this user, opens the TAPs through /dev/net/tun.
 	tun, err := os.OpenFile("/dev/net/tun", os.O_RDWR, 0)
@@ -108,26 +127,17 @@ func (r *runner) wire(m *machine) error {
 		if errors.Is(err, os.ErrNotExist) {
 			reason = "the container has no /dev/net/tun; recreate the container with " + privileges
 		}
-		m.links = netwire.Watch(names, reason, r.logf)
-		return nil
+		return netwire.Watch(names, reason, r.logf), nil
 	}
 	_ = tun.Close()
 	client, err := netwire.Request(conn, names)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	m.links = client
-	if client.TAPs == nil {
-		if client.Unprivileged {
-			client.Unwired = fmt.Sprintf("%s; recreate the container with %s", client.Unwired, privileges)
-		}
-		return nil
+	if client.Unprivileged {
+		client.Unwired = fmt.Sprintf("%s; recreate the container with %s", client.Unwired, privileges)
 	}
-	for i, p := range m.ports {
-		m.ports[i].backend = qemu.Backend{TAP: netwire.TAPName(p.name)}
-		m.ports[i].tapIndex = client.TAPs[p.name]
-	}
-	return nil
+	return client, nil
 }
 
 // updateLinks takes the latest states of the container's links, and
@@ -172,6 +182,13 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 		if st == old {
 			continue
 		}
+		changed = true
+		if !wired && st.Present && !old.Present {
+			r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s", p.name, unwired)
+		}
+		if p.backend.Private {
+			continue
+		}
 		pending := ""
 		if m.carrierHeld(p.name) {
 			pending = "; carrier once first-boot provisioning is done"
@@ -184,9 +201,6 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 			}
 		case !wired:
 			p.link = fmt.Sprintf("the container's %s, not wired", p.name)
-			if !old.Present {
-				r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s", p.name, unwired)
-			}
 		case !st.Wired:
 			p.link = fmt.Sprintf("the container's %s, not wired", p.name)
 			if st.Error != old.Error {
@@ -210,7 +224,6 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 			}
 		}
 		p.linked = st.Up()
-		changed = true
 	}
 	return changed
 }

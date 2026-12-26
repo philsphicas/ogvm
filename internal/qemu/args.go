@@ -59,9 +59,10 @@ type Machine struct {
 	Backends []Backend
 }
 
-// Backend is what a network port's NIC is joined to: a TAP or nothing.
+// Backend joins a network port's NIC to a TAP, a private network, or nothing.
 type Backend struct {
-	TAP string
+	TAP     string
+	Private bool
 }
 
 // validTAP reports whether name is a valid interface name (1-15 bytes,
@@ -86,6 +87,11 @@ func (b Backend) netdev(id string, i int) (string, error) {
 			return "", fmt.Errorf("invalid TAP name %q", b.TAP)
 		}
 		return fmt.Sprintf("tap,id=%s,ifname=%s,script=no,downscript=no", id, b.TAP), nil
+	}
+	if b.Private {
+		// DHCP, but no gateway, DNS or outbound access. Forward adds
+		// inbound connections only after first-boot provisioning.
+		return "user,id=" + id + ",restrict=on,ipv6=off", nil
 	}
 	// An empty hub leads nowhere.
 	return fmt.Sprintf("hubport,id=%s,hubid=%d", id, i), nil

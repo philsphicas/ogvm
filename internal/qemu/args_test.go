@@ -169,6 +169,12 @@ func TestArgsBackends(t *testing.T) {
 	if got := option(args, "-netdev"); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("netdevs\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
+	// In particular, no hostfwd before the factory password is changed.
+	m.Backends[2] = Backend{Private: true}
+	args, err = m.Args()
+	if err != nil || option(args, "-netdev")[2] != "user,id=net3,restrict=on,ipv6=off" {
+		t.Fatalf("private network: %v, %v", option(args, "-netdev"), err)
+	}
 	for _, bad := range [][]Backend{
 		{{TAP: "a,b"}, {}, {}},
 		{{}, {}},

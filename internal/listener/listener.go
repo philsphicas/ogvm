@@ -139,7 +139,7 @@ func (l *Listener) Close() error {
 
 // Serve accepts connections until the listener closes, passing each to
 // admit. It retries after errors such as EMFILE, backing off.
-func (l *Listener) Serve(admit func(net.Conn)) {
+func Serve(l net.Listener, admit func(net.Conn)) {
 	delay := 10 * time.Millisecond
 	for {
 		conn, err := l.Accept()

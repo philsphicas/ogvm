@@ -1,0 +1,89 @@
+package runner
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/listener"
+	"github.com/philsphicas/ogvm/internal/qemu"
+	"github.com/philsphicas/ogvm/internal/vmdir"
+)
+
+// Tests must not open the host's HTTPS and SSH ports.
+var listenAccess = func(port int) (net.Listener, error) {
+	return net.Listen("tcp", ":"+strconv.Itoa(port))
+}
+
+// serveAccess listens for this boot only. If QEMU accepted the connections
+// itself it would pass on the client's address, often 172.17.0.1, which is
+// also the Opengear's own docker0. Coming from loopback instead, every
+// connection appears to come from the private network.
+func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, any) (json.RawMessage, error)) func() {
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	serve := func(port int) int {
+		l, err := listenAccess(port)
+		if err != nil {
+			r.logf("warning: cannot listen on container port %d: %v", port, err)
+			return 0
+		}
+		addr, err := qemu.Forward(call, m.accessPort, port)
+		if err != nil {
+			l.Close()
+			r.logf("warning: cannot forward container port %d: %v", port, err)
+			return 0
+		}
+		context.AfterFunc(ctx, func() { l.Close() })
+		wg.Go(func() {
+			listener.Serve(l, func(c net.Conn) {
+				wg.Go(func() { r.proxy(ctx, c, addr) })
+			})
+		})
+		return port
+	}
+	a := &vmdir.Access{Via: m.accessPort, HTTPS: serve(443), SSH: serve(22), User: "root"}
+	if m.vm.Provisioning.DefaultPassword {
+		a.InitialPassword = config.DefaultRootPassword
+	}
+	r.publish(func(s *vmdir.Status) { s.Access = a })
+	r.logf("%s", a)
+	return func() {
+		cancel()
+		wg.Wait()
+		r.publish(func(s *vmdir.Status) { s.Access = nil })
+	}
+}
+
+func (r *runner) proxy(ctx context.Context, client net.Conn, addr string) {
+	d := net.Dialer{Timeout: 3 * time.Second}
+	guest, err := d.DialContext(ctx, "tcp4", addr)
+	if err != nil {
+		client.Close()
+		if ctx.Err() == nil {
+			r.logf("warning: connecting to QEMU for %s: %v", client.LocalAddr(), err)
+		}
+		return
+	}
+	closeBoth := func() { client.Close(); guest.Close() }
+	defer closeBoth()
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	// A client that finished sending can still have a reply to read.
+	relay := func(dst, src net.Conn) {
+		if _, err := io.Copy(dst, src); err != nil {
+			closeBoth()
+			return
+		}
+		_ = dst.(*net.TCPConn).CloseWrite()
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { relay(guest, client) })
+	relay(client, guest)
+	wg.Wait()
+}

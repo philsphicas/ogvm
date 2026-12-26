@@ -416,6 +416,9 @@ func show(out io.Writer, dir string) error {
 	if status.Provisioning != "" {
 		row("This run", "provisioning %s", status.Provisioning)
 	}
+	if status.Access != nil {
+		row("Access", "%s%s", label, status.Access)
+	}
 	if status.Console != "" {
 		row("Console", "%s", status.Console)
 	}

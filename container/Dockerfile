@@ -62,6 +62,7 @@ COPY --from=assets /out/ogvm /usr/share/ogvm
 COPY --from=build /out/ogvm /usr/local/bin/ogvm
 COPY LICENSE /usr/share/doc/ogvm/LICENSE
 COPY --from=build /out/licenses /usr/share/doc/ogvm/licenses
+EXPOSE 443 22
 # ogvm run starts as root to give /data (and a console directory under a
 # mounted /consoles) to UID 1000 and to find the group of /dev/kvm; it then
 # runs the VM as 1000:1000 with that group. The root process stays to wire

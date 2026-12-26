@@ -663,6 +663,8 @@ type machine struct {
 	held *console.Session
 	// ports are the network ports' wiring.
 	ports []port
+	// accessPort is the port on the private network, if any.
+	accessPort string
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
@@ -853,6 +855,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		s.QEMU = m.qemuBuild.ID
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
+	if !m.making && m.links.TAPs != nil && !slices.ContainsFunc(m.ports, func(p port) bool { return p.state.Present }) {
+		r.logf("this container can take network links, so ogvm leaves all ports for them and does not listen on 443 or 22; to use docker run -p, omit --privileged and --cap-add NET_ADMIN")
+	}
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
@@ -1550,7 +1555,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}()
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
+	var stopAccess func()
 	for {
+		// Only after the factory password is gone, or the user explicitly
+		// opted out. A reboot starts a new QEMU with new loopback ports.
+		if m.accessPort != "" && m.provisioned && stopAccess == nil {
+			stopAccess = r.serveAccess(ctx, m, call)
+			defer stopAccess()
+		}
 		// linkErr: setting the carrier failed, which ends the boot.
 		var linkErr error
 		select {
@@ -2042,6 +2054,7 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	}
 	p.Complete = progress.Complete
 	if progress.Complete {
+		p.DefaultPassword = p.RootPassword == config.DefaultRootPassword && p.StartupConfig == ""
 		// The password is needed only to resume provisioning.
 		p.RootPassword, p.PendingRootPassword = "", ""
 	}

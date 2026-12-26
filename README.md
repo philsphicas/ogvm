@@ -10,9 +10,10 @@ Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owne
 ## Status
 
 Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
-models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models). Their
-network ports are linked to the container's interfaces `net1`-`netN` (such as containerlab
-links). Their serial ports listen on Unix sockets, which a patch panel cables to other
+models (32-bit ARM, emulated; see [CM8100](#cm8100)), as listed in [Models](#models).
+Use `docker run -p` for the [web GUI and SSH](#web-gui-and-ssh), or wire the Opengear's
+[network ports](#network-ports) to the container's interfaces `net1`-`netN` in a lab.
+The serial ports listen on Unix sockets, which a patch panel cables to other
 consoles (see [Serial ports](#serial-ports)).
 Their firmware upgrades itself as on hardware (see [Firmware upgrades](#firmware-upgrades)).
 
@@ -260,6 +261,39 @@ version has written. v0.2.0, which reads it, required the exact QEMU build and C
 kernels recorded in `vm.json`: once this version has booted a VM on others, v0.2.0 refuses
 it unless its asset store has them ("this VM needs an ogvm whose asset store has it").
 
+## Web GUI and SSH
+
+To try the Opengear, put `-p 8443:443 -p 2222:22` before the image name in `docker run`.
+Watch `docker logs -f og1` for the line with the container ports and login, or run
+`docker exec og1 ogvm show`. Open [https://localhost:8443](https://localhost:8443)
+(expect a warning about the Opengear's own certificate) or run `ssh -p 2222 root@localhost`.
+The user is `root` and the initial password is `Opengear1` unless you changed it.
+
+Docker publishes those ports on all host interfaces. To publish only on localhost, use
+`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Other containers on the same
+Docker network can still connect directly to ports 443 and 22, even without `-p`.
+
+ogvm opens the ports only after first-boot provisioning, so nobody can use the factory
+password this way. **`OGVM_ROOT_PASSWORD=` skips provisioning and opens the ports from
+the start**, with the factory password still in effect. Making a golden image opens
+neither port. If a port is already in use, ogvm logs why it couldn't open it and the VM
+still runs.
+
+ogvm connects the model's last port (`net2`, `net3` or `net4`) to a private network
+and forwards HTTPS and SSH to its DHCP address. The other ports have no link. The
+private network gives the Opengear no gateway, DNS or way out to the host, other
+containers or the internet. Keep that port and DHCP enabled in the Opengear: turning
+either off leaves only the [console](#the-console). A static address set with
+`OGVM_NETn_ADDR` leaves DHCP on.
+
+The Opengear sees everyone who connects this way as one address. **Three wrong passwords
+in a minute lock everyone using these ports out for a minute.**
+
+If the container can [wire links](#links-in-the-container), as with `--privileged`,
+ogvm leaves **every** port for the lab, even before the first link arrives. It doesn't
+listen on 443 or 22, so `-p` won't work. Use the Opengear's addresses on those links
+instead, or omit `--privileged` and `--cap-add NET_ADMIN` to try it with `-p`.
+
 ## Network ports
 
 Every port of the model always exists in the VM, as on the hardware. A port without a
@@ -319,8 +353,9 @@ connected to the VM. Other interfaces are reported as not connected.
 
 Wiring needs `--cap-add NET_ADMIN` and `--device /dev/net/tun`, and `ogvm run` starting as
 root (the image's default): its root process stays to wire links as they come and go,
-while the VM runs unprivileged. Without them, the VM still runs, its ports unlinked, and a
-link that appears is reported as needing the container to be recreated with them.
+while the VM runs unprivileged. Without either, or with a non-root `--user`, ogvm uses
+the last port for the [web GUI and SSH](#web-gui-and-ssh) instead. If a link appears,
+ogvm tells you how to recreate the container to wire it.
 
 In containerlab, with the node as in [In containerlab](#in-containerlab):
 
@@ -570,7 +605,8 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
 | `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
-| `ports` | Each network port: `name`; `linked` (the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
+| `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning to replace its factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
+| `access` | When ogvm sets up [web GUI and SSH](#web-gui-and-ssh) access: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for ogvm's public default, `initial_password`. These are the listeners, not a check that the guest's services have started. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 
 `provisioning`, `boot_note` and each port's `link` describe the same things for people.
