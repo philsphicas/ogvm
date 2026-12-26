@@ -1,0 +1,42 @@
+#!/bin/sh
+# The names ogvm invokes when it personalizes a clone. No network services:
+# load the public side of each identity into a volatile file instead.
+set -eu
+umask 077
+ca=/etc/ssh/ssh_ca
+key=/etc/ssh/ssh_host_ed25519_key
+tls=/etc/config/cert/default
+case "${0##*/}" in
+	identity)
+		scripts=/etc/scripts/initialboot
+		ssh=$scripts/initialboot-post-config-overlay.75.mk_ssh_files
+		https=$scripts/initialboot-post-config-overlay.71.mk_ssl_certs
+		if [ ! -s /etc/passwd ]; then
+			echo 'root:x:0:0::/root:/bin/sh' >/etc/passwd
+			mkdir -p /etc/ssh /etc/config/cert "$scripts"
+			ln -sf /usr/bin/identity "$ssh"
+			ln -sf /usr/bin/identity "$https"
+		fi
+		"$ssh"
+		/usr/libexec/openssh/sshd_check_keys
+		"$https"
+		systemd-machine-id-setup
+		systemctl reload-or-restart nginx ;;
+	*.mk_ssh_files)
+		[ -s "$ca" ] || ssh-keygen -q -t ed25519 -N '' -C fixture -f "$ca"
+		[ -s "$key" ] || ssh-keygen -q -t ed25519 -N '' -C fixture -f "$key"
+		[ -s "$key-cert.pub" ] || ssh-keygen -q -s "$ca" -h -I fixture "$key.pub" ;;
+	sshd_check_keys)
+		ssh-keygen -y -f "$key" >/tmp/active.pub
+		ssh-keygen -L -f "$key-cert.pub" >/dev/null ;;
+	*.mk_ssl_certs)
+		[ ! -s "$tls.cert.pem" ] || exit 0
+		openssl genpkey -algorithm ED25519 -out "$tls.key.pem"
+		openssl req -config /dev/null -new -x509 -key "$tls.key.pem" -days 1 -subj /CN=fixture -out "$tls.cert.pem" ;;
+	systemctl)
+		test "$*" = 'reload-or-restart nginx'
+		openssl x509 -in "$tls.cert.pem" -out /tmp/active.cert ;;
+	systemd-machine-id-setup)
+		[ -s /etc/machine-id ] || tr -d '-' </proc/sys/kernel/random/uuid >/etc/machine-id ;;
+	*) exit 1 ;;
+esac
