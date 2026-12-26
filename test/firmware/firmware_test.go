@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/vmdir"
+	"golang.org/x/sys/unix"
 )
 
 var (
@@ -44,6 +45,14 @@ func host(t *testing.T, name string, args ...string) string {
 func docker(t *testing.T, args ...string) string {
 	t.Helper()
 	return host(t, "docker", args...)
+}
+
+// mountIDs reports whether the kernel, which containers share, gives mount
+// IDs (Linux 5.8 and later); without them, ogvm does not say where a VM is
+// kept.
+func mountIDs() bool {
+	var st unix.Statx_t
+	return unix.Statx(unix.AT_FDCWD, "/", 0, unix.STATX_MNT_ID, &st) == nil && st.Mask&unix.STATX_MNT_ID != 0
 }
 
 func run(t *testing.T, args ...string) string {
@@ -339,7 +348,7 @@ func TestBoot(t *testing.T) {
 			log := docker(t, "logs", g.id)
 			// A bind of a host folder in a tmpfs, such as /tmp on some
 			// hosts, is a tmpfs too.
-			if !strings.Contains(log, "/data is on a mount, so this VM is kept outside the container") && !strings.Contains(log, "/data is in a tmpfs") {
+			if mountIDs() && !strings.Contains(log, "/data is on a mount, so this VM is kept outside the container") && !strings.Contains(log, "/data is in a tmpfs") {
 				t.Fatal("ogvm did not say the VM is kept in the mount")
 			}
 			docker(t, "start", g.id)
@@ -361,26 +370,31 @@ func TestBoot(t *testing.T) {
 	}
 }
 
-// With nothing mounted at /data, the VM is kept in its container: it lasts
+// As in the README's quick start: the bundle mounted at /firmware.raucb, no
+// model, and nothing at /data. ogvm finds the bundle, creates the largest
+// model of its platform, and keeps the VM in its container: it lasts
 // through a stop and a start, and removing the container deletes it.
-func TestKeptInContainer(t *testing.T) {
+func TestQuickStart(t *testing.T) {
 	if *fixtures == "" {
 		t.Skip("use test/firmware/run.sh")
 	}
 	t.Parallel()
-	g := start(t, "", firmware("x86", "1.0.0")...)
+	g := start(t, "", "--device", "/dev/kvm", "-v", filepath.Join(*fixtures, "x86-1.0.0.raucb")+":/firmware.raucb:ro")
 	first := g.ready(t, "")
 	vm := g.metadata(t)
 	log := docker(t, "logs", g.id)
-	if !strings.Contains(log, "/data is not a mount, so this VM is kept in the container") {
+	if vm.Model != "OM2248-10G" || !strings.Contains(log, "OGVM_MODEL is not set, so the model is OM2248-10G") {
+		t.Fatalf("ogvm did not create the largest model for the bundle: %s", vm.Model)
+	}
+	if mountIDs() && !strings.Contains(log, "/data is not a mount, so this VM is kept in the container") {
 		t.Fatal("ogvm did not say the VM is kept in the container")
 	}
-	if out := docker(t, "exec", g.id, "ogvm", "show"); !strings.Contains(out, "/data (in the container, so removing the container deletes this VM)") {
+	if out := docker(t, "exec", g.id, "ogvm", "show"); mountIDs() && !strings.Contains(out, "/data (in the container, so removing the container deletes this VM)") {
 		t.Fatalf("ogvm show does not say where the VM is kept:\n%s", out)
 	}
 	// Nothing at /data either, such as a volume the image declares, which
 	// would outlive the container.
-	if mounts := docker(t, "inspect", "-f", "{{range .Mounts}}{{.Destination}} {{end}}", g.id); strings.Contains(" "+mounts, " /data ") {
+	if mounts := docker(t, "inspect", "-f", "{{range .Mounts}}{{.Destination}} {{end}}", g.id); strings.Contains(" "+mounts+" ", " /data ") {
 		t.Fatalf("the container has a mount at /data: %s", mounts)
 	}
 	g.stop(t)

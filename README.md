@@ -47,15 +47,15 @@ make image                     # builds ogvm:dev
 docker run -d --name og1 --hostname og1 \
   --device /dev/kvm -v og1-data:/data \
   -v /path/to/OM22xx-25.11.9-production-signed.raucb:/firmware.raucb:ro \
-  -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/firmware.raucb \
   ogvm:dev
 docker logs -f og1             # preparation, boot and first-boot provisioning
 docker exec -it og1 ogvm console   # the Opengear's console; Ctrl+] detaches
 docker exec og1 ogvm show
 ```
 
-A CM8148-10G needs no `/dev/kvm`: use a CM81xx bundle and `-e OGVM_MODEL=CM8148-10G`
-instead. See [CM8100](#cm8100) for boot times and CPU requirements.
+ogvm finds the bundle at `/firmware.raucb` and, without `OGVM_MODEL`, creates the largest
+model for it: here an OM2248-10G. For a CM8148-10G, mount a CM81xx bundle instead; it
+needs no `/dev/kvm`. See [CM8100](#cm8100) for boot times and CPU requirements.
 
 On its first start the container verifies the bundle, builds the VM's disk in `/data`
 and boots it. First-boot provisioning then logs in on the console, does the firmware's
@@ -78,11 +78,11 @@ powering the guest off ends the container (exit status 0); `docker stop` stops Q
 
 ## Firmware
 
-ogvm never contains firmware: you supply an Opengear bundle (`.raucb`), signed by
-Opengear, in one of three ways. Whichever you use, ogvm verifies the bundle (its pinned
-signer, its platform and, on CM8100, that it has the ogvm kernel for the firmware's kernel)
-when it creates a VM, the only time it needs it, and fails clearly if it can't use it. One
-bundle serves every model of its platform.
+ogvm never contains firmware: you supply an Opengear firmware bundle (`.raucb`), from
+Opengear's customer portal (which needs a login). One bundle serves
+every model of its platform. ogvm verifies the bundle (its pinned signer, its platform and,
+on CM8100, that it has the ogvm kernel for the firmware's kernel) when it creates a VM, the
+only time it needs it, and fails clearly if it can't use it.
 
 | Platform | Firmware | Kernel |
 |---|---|---|
@@ -93,45 +93,86 @@ An OM2200 boots the firmware's own kernel, so other versions should work too. A 
 needs an ogvm kernel for the firmware kernel's release (see [CM8100](#cm8100)); ogvm names
 the releases it has when a bundle's kernel isn't one of them.
 
-1. **A bundle on disk** (the default). Put the bundle where the host can read it, fetched
-   from wherever you keep it (such as a storage account), bind-mount it into the container
-   and name it with `OGVM_FIRMWARE`, as in the [quick start](#quick-start-container).
-2. **A local firmware image**: an ogvm image with the bundle in it.
-
-   ```sh
-   make firmware-image BUNDLE=/path/to/CM81xx-26.11.1-production-signed.raucb \
-     BASE=ghcr.io/philsphicas/ogvm:VERSION      # BASE defaults to ogvm:dev (make image)
-   ```
-
-   builds `ogvm-cm8100:26.11.1-ogvmVERSION` (and `ogvm-cm8100:26.11.1`), and pushes
-   nothing.
-3. **A firmware image built in a pipeline** and pushed to a private registry. Nothing from
-   this repository is needed: a firmware image is the ogvm image with the bundle at
-   `/usr/share/ogvm-firmware/firmware.raucb`, readable by all. With the bundle beside it,
-   this Dockerfile is the whole build, for plain `docker build`, `az acr build`, Azure
-   Pipelines' Docker task or `docker/build-push-action`:
-
-   ```dockerfile
-   FROM ghcr.io/philsphicas/ogvm:VERSION
-   COPY --chmod=0444 CM81xx-26.11.1-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
-   ```
-
-   Name it `ogvm-PLATFORM:FIRMWARE-ogvmVERSION`, as `make firmware-image` does, with the
-   platform (`om2200` or `cm8100`) and the firmware's version from the bundle's manifest
-   (`unsquashfs -cat BUNDLE manifest.raucm`). The examples in
-   [`examples/pipelines/`](examples/pipelines) fetch a bundle from Azure Storage, build the
-   image and push it to an Azure Container Registry, from GitHub Actions or Azure Pipelines.
-
-A VM created in a firmware image uses the image's bundle, so the first run needs only the
-model:
+The simplest way is to mount the bundle at `/firmware.raucb`:
 
 ```sh
-docker run -d --name og1 --hostname og1 -v og1-data:/data \
-  -e OGVM_MODEL=CM8148-10G ogvm-cm8100:26.11.1-ogvmVERSION
+docker run -d --name og1 --device /dev/kvm \
+  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb \
+  ghcr.io/philsphicas/ogvm:VERSION
 ```
 
-(an OM2200 also needs `--device /dev/kvm`). `OGVM_FIRMWARE`, if set, must name the same
-bundle. A firmware image holds proprietary firmware: never push it to a public registry.
+Without `OGVM_MODEL`, ogvm creates the largest model of the bundle's platform and says so
+in its log: here an OM2248-10G, and from a CM81xx bundle a CM8148-10G, which needs no
+`/dev/kvm`. Set `OGVM_MODEL` for another model (see [Models](#models)).
+
+### Where ogvm looks
+
+When it creates a VM, ogvm takes the bundle from the first of these places that is there:
+
+1. `OGVM_FIRMWARE`, a bundle or a folder holding one
+2. the image's own bundle, `/usr/share/ogvm-firmware/firmware.raucb` (see
+   [An image with the bundle in it](#an-image-with-the-bundle-in-it))
+3. `/firmware.raucb`
+4. the folder `/firmware`
+
+In a folder, ogvm takes the one `.raucb` file, also from a subfolder, and ignores hidden
+files and folders; if there is none, or more than one, it says what is there. In an image
+with its own bundle, the other places may only hold the same bundle. Once the VM exists,
+ogvm no longer needs the bundle and doesn't look for it; it only checks that
+`OGVM_FIRMWARE`, if set, names the bundle the VM was created from.
+
+ogvm runs as UID 1000, so that user must be able to read the bundle, such as after
+`chmod a+r` (`a+rx` for a folder). Where the file named with `-v` isn't there, Docker
+creates an empty folder of that name on the host, owned by root, and mounts it: ogvm then
+says that the path is probably wrong. And `-v` takes a name without a `/` for a volume:
+write `./FILE.raucb` for a file in the current folder.
+
+### An image with the bundle in it
+
+A firmware image is an ogvm image with the bundle at
+`/usr/share/ogvm-firmware/firmware.raucb`, readable by all. A container of it needs no
+mount and no variables:
+
+```sh
+docker run -d --name og1 ogvm-cm8100:26.11.1-ogvmVERSION
+```
+
+creates a CM8148-10G (an OM2200 also needs `--device /dev/kvm`). A firmware image holds
+proprietary firmware: never push it to a public registry.
+
+To build one from a bundle on disk, with this repository:
+
+```sh
+make firmware-image BUNDLE=/path/to/CM81xx-26.11.1-production-signed.raucb \
+  BASE=ghcr.io/philsphicas/ogvm:VERSION      # BASE defaults to ogvm:dev (make image)
+```
+
+builds `ogvm-cm8100:26.11.1-ogvmVERSION` (and `ogvm-cm8100:26.11.1`), and pushes nothing.
+
+Elsewhere, such as in a pipeline that pushes the image to a private registry, nothing from
+this repository is needed. With the bundle beside it, this Dockerfile is the whole build,
+for plain `docker build`, `az acr build`, Azure Pipelines' Docker task or
+`docker/build-push-action`:
+
+```dockerfile
+FROM ghcr.io/philsphicas/ogvm:VERSION
+COPY --chmod=0444 CM81xx-26.11.1-production-signed.raucb /usr/share/ogvm-firmware/firmware.raucb
+```
+
+Where the bundle comes in an image that holds nothing but the bundle, copy it from there
+(adjust `/*.raucb` to where that image keeps it; it must match exactly one file):
+
+```dockerfile
+FROM registry.example.com/firmware/cm81xx:26.11.1 AS firmware
+FROM ghcr.io/philsphicas/ogvm:VERSION
+COPY --from=firmware --chmod=0444 /*.raucb /usr/share/ogvm-firmware/firmware.raucb
+```
+
+Name the image `ogvm-PLATFORM:FIRMWARE-ogvmVERSION`, as `make firmware-image` does, with
+the platform (`om2200` or `cm8100`) and the firmware's version from the bundle's manifest
+(`unsquashfs -cat BUNDLE manifest.raucm`). The examples in
+[`examples/pipelines/`](examples/pipelines) fetch a bundle from Azure Storage, build the
+image and push it to an Azure Container Registry, from GitHub Actions or Azure Pipelines.
 
 To use an image from a private Azure Container Registry in containerlab, which pulls with
 the Docker daemon's credentials, log in first:
@@ -141,7 +182,22 @@ az acr login --name REGISTRY          # or docker login REGISTRY.azurecr.io
 ```
 
 and give the node `image: REGISTRY.azurecr.io/ogvm-cm8100:26.11.1-ogvmVERSION`, without
-`OGVM_FIRMWARE` or the bundle's bind.
+the bundle's bind.
+
+### Mounting an image directly
+
+An image that holds the bundle, readable by all users, can also be mounted at `/firmware`,
+without building anything. `docker run` doesn't pull such an image, so pull it first:
+
+```sh
+docker pull registry.example.com/firmware/cm81xx:26.11.1
+docker run -d --name og1 \
+  --mount type=image,source=registry.example.com/firmware/cm81xx:26.11.1,target=/firmware \
+  ghcr.io/philsphicas/ogvm:VERSION
+```
+
+This needs a Docker Engine that can mount images (`--mount type=image`): it worked with
+Docker Engine 29.10.2, and 27.5.1 refuses it (`mount type unknown`).
 
 ## Commands
 
@@ -151,7 +207,7 @@ argument, `DIR`, which defaults to `OGVM_DIR`, else `/data`.
 
 | Command | |
 |---|---|
-| `ogvm run [DIR]` | Runs the VM in the foreground. An empty `DIR` is first prepared from `OGVM_MODEL` and `OGVM_FIRMWARE`. |
+| `ogvm run [DIR]` | Runs the VM in the foreground. An empty `DIR` is first prepared from a firmware bundle (see [Firmware](#firmware)). |
 | `ogvm console [DIR]` | Attaches to the Opengear's console. Ctrl+] detaches. |
 | `ogvm show [DIR]` | Shows what the VM is and its last observed state. |
 | `ogvm show --json [DIR]` | Prints the runner's status snapshot, `status.json` (see [Waiting for a VM](#waiting-for-a-vm)). |
@@ -163,8 +219,8 @@ with a suggestion when one is a likely typo.
 
 | Variable | |
 |---|---|
-| `OGVM_MODEL` | The model, needed to prepare a VM, such as `OM2248-10G` or `CM8148-10G`; see [Models](#models). |
-| `OGVM_FIRMWARE` | The firmware bundle, needed to prepare a VM unless the image holds one (see [Firmware](#firmware)). Later runs check that it is the same bundle. |
+| `OGVM_MODEL` | The model of a new VM, such as `OM2248-10G` or `CM8148-10G` (see [Models](#models)); default the largest for the bundle's platform, the OM2248-10G or the CM8148-10G. |
+| `OGVM_FIRMWARE` | The firmware bundle of a new VM, or a folder holding it; default the image's own, else the one at `/firmware.raucb` or in `/firmware` (see [Where ogvm looks](#where-ogvm-looks)). Later runs check that it is the VM's bundle. |
 | `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
@@ -688,15 +744,16 @@ reached its login prompt in about 30 seconds instead of about 2.5 minutes. With 
 of a CM8148-10G (emulated) reached it in about a minute, and its first setup was complete after
 about 2 minutes instead of a little over 3. Making that golden image took about 3 minutes.
 
-**Making one.** Run ogvm on an empty directory with `OGVM_GOLDEN_MAKE=1`, the model, the
-firmware, and the CPUs and memory its clones start with. It boots the VM once and powers it
+**Making one.** Run ogvm on an empty directory with `OGVM_GOLDEN_MAKE=1`, a firmware
+bundle (see [Firmware](#firmware)), and the model, CPUs and memory its clones start with.
+It boots the VM once and powers it
 off at its first login prompt. By then the firmware has marked its slot booted and done its
 first-boot work. ogvm then records the SHA256 of the disk and TPM state in `vm.json` and
 exits 0:
 
 ```sh
 docker run --rm --device /dev/kvm -v "$PWD/golden:/data" -v "$PWD/firmware.raucb:/firmware.raucb:ro" \
-  -e OGVM_GOLDEN_MAKE=1 -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/firmware.raucb -e OGVM_MEMORY=2048 ogvm:dev
+  -e OGVM_GOLDEN_MAKE=1 -e OGVM_MODEL=OM2248-10G -e OGVM_MEMORY=2048 ogvm:dev
 ```
 
 It provisions nothing, so it refuses `OGVM_ROOT_PASSWORD` (other than empty),
@@ -737,6 +794,23 @@ may be unset or repeat them. It starts with the golden image's CPUs and memory, 
 them. This ogvm's asset store must have the golden image's BIOS, and this ogvm a kernel for
 each CM8100 kernel release the golden image booted; a clone runs on this ogvm's QEMU and
 kernels.
+
+**In an image.** A golden image can also go into an image of its own, whose containers
+then start as clones of it, with no mount and no firmware bundle (ogvm reads the golden
+image as UID 1000):
+
+```dockerfile
+FROM ghcr.io/philsphicas/ogvm:VERSION
+COPY --chown=1000:1000 golden /golden
+ENV OGVM_GOLDEN=/golden
+```
+
+In testing, its containers reached the login prompt after 47 seconds (OM2248-10G) and 51
+seconds (CM8148-10G), against 133 and 142 seconds from the bundle. A clone kept in a volume
+or folder (see [Keeping a VM](#keeping-a-vm)) runs only in images that hold the same golden
+image at the same path: one built again from the same `golden` folder does, since `COPY`
+keeps the files' modification times. The golden image holds the installed firmware, so
+never push such an image to a public registry.
 
 **What clones share.** Each clone has its own instance ID, so its own MAC addresses and
 serial number, and is provisioned on its first boot like any new VM, from its own
@@ -843,7 +917,6 @@ og1:
   cap-add: [NET_ADMIN]
   env:
     OGVM_MODEL: OM2248-10G
-    OGVM_FIRMWARE: /firmware.raucb
   binds:
     - __clabDir__/consoles:/consoles
     - firmware.raucb:/firmware.raucb:ro
@@ -859,7 +932,11 @@ xc:
       og1/port01 ceos1/console
 ```
 
-The node name (`og1`) names its console directory and is the default hostname.
+The node name (`og1`) names its console directory and is the default hostname. Set
+`OGVM_MODEL` in a lab, whose links name the model's ports anyway: without it, ogvm learns
+the ports only from the bundle, a few seconds into preparing the VM, and until then the
+container's own network stack may send a few packets on its links, such as IPv6 router
+solicitations.
 containerlab checks that bind sources exist, so create the lab's `consoles` directory, next
 to the topology file, before the first deploy: `mkdir -p clab-LAB/consoles`. To recable,
 edit `XC_CABLES` and deploy again: containerlab recreates the panel, which unplugs and

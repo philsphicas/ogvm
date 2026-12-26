@@ -61,6 +61,18 @@ func TestModels(t *testing.T) {
 	if count[OM2200] != 28 || count[CM8100] != 22 {
 		t.Fatalf("models per platform %v", count)
 	}
+	// A platform's default model is its largest: no model has more ports.
+	for _, p := range Platforms() {
+		def, err := Lookup(specs[p].DefaultModel)
+		if err != nil || def.Platform != p {
+			t.Fatalf("%s: default model %+v %v", p, def, err)
+		}
+		for _, m := range models {
+			if m.Platform == p && (m.SerialPorts > def.SerialPorts || len(m.Ports) > len(def.Ports)) {
+				t.Errorf("%s: %s is larger than the default %s", p, m.Name, def.Name)
+			}
+		}
+	}
 }
 
 func TestModelExamples(t *testing.T) {

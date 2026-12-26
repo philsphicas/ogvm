@@ -14,10 +14,12 @@ import (
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
+	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -208,6 +210,51 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		_ = supervisor.Close()
 		if got := n > 0 && strings.Contains(string(buf[:n]), `"net3"`); got != tc.hello {
 			t.Errorf("%v: hello %q", tc.env, buf[:n])
+		}
+	}
+}
+
+// Without OGVM_MODEL, the bundle's platform gives the model, its largest,
+// and hello then tells the supervisor that model's ports.
+func TestPlanDefault(t *testing.T) {
+	if err := tool.Require(disk.HostTools...); err != nil {
+		t.Skip(err)
+	}
+	for _, tc := range []struct {
+		env   map[string]string
+		hello bool
+	}{
+		{map[string]string{}, true},
+		{map[string]string{"OGVM_NET5_ADDR": "10.0.0.2/30"}, false},
+	} {
+		supervisor, theirs, err := netwire.Pair()
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.FileConn(theirs)
+		_ = theirs.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, log := testRunner(t, tc.env)
+		r.store, _ = testStore(t, model.CM8100)
+		r.links = conn.(*net.UnixConn)
+		c, err := r.planDefault(model.CM8100)
+		_ = r.links.Close()
+		buf := make([]byte, 4096)
+		n, _ := supervisor.Read(buf)
+		_ = supervisor.Close()
+		if !tc.hello {
+			if err == nil || n > 0 {
+				t.Errorf("%v: %v, hello %q", tc.env, err, buf[:n])
+			}
+			continue
+		}
+		if err != nil || c.model.Name != "CM8148-10G" || r.settings.Model != "CM8148-10G" {
+			t.Fatalf("%+v %v", c, err)
+		}
+		if !strings.Contains(log.String(), "OGVM_MODEL is not set, so the model is CM8148-10G") || !strings.Contains(string(buf[:n]), `"net4"`) {
+			t.Errorf("log %q, hello %q", log, buf[:n])
 		}
 	}
 }

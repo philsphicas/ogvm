@@ -39,7 +39,7 @@ firmware. A VM is a directory.
 
 Usage:
   ogvm run [DIR]       Run the VM in DIR in the foreground. An empty DIR is
-                       first prepared from OGVM_MODEL and OGVM_FIRMWARE.
+                       first prepared from a firmware bundle (see below).
   ogvm console [DIR]   Attach to the Opengear's console. Ctrl+] detaches.
   ogvm show [DIR]      Show what the VM is and its last observed state.
   ogvm show --json [DIR]
@@ -49,9 +49,11 @@ Usage:
 DIR is OGVM_DIR if set, else /data.
 
 Environment:
-  OGVM_MODEL          The model, needed to prepare a VM (see Models).
-  OGVM_FIRMWARE       The firmware bundle (.raucb), needed to prepare a VM
-                      unless the image holds one.
+  OGVM_MODEL          The model of a new VM (see Models); default the
+                      largest for the firmware's platform.
+  OGVM_FIRMWARE       The firmware bundle (.raucb) of a new VM, or a folder
+                      holding it; default the image's own, else the one
+                      mounted at /firmware.raucb or in /firmware.
   OGVM_ROOT_PASSWORD  The root password first boot sets (default Opengear1).
                       Set it empty to keep the factory state and provision
                       nothing.

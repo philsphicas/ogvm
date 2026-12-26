@@ -27,6 +27,9 @@ const (
 type Spec struct {
 	// Compatible is the RAUC compatible string of the platform's firmware.
 	Compatible string
+	// DefaultModel is the model created without OGVM_MODEL: the
+	// platform's largest.
+	DefaultModel string
 	// Machine, CPU and Accel are QEMU's -machine, -cpu and -accel.
 	Machine, CPU, Accel string
 	// Emulator is the QEMU system emulator's program name.
@@ -81,8 +84,8 @@ func layout(diskBytes, rootfs, config int64) []Partition {
 
 var specs = map[Platform]Spec{
 	OM2200: {
-		Compatible: "opengear-ogpuma",
-		Machine:    "pc-q35-8.2", CPU: "host", Accel: "kvm",
+		Compatible: "opengear-ogpuma", DefaultModel: "OM2248-10G",
+		Machine: "pc-q35-8.2", CPU: "host", Accel: "kvm",
 		Emulator: "qemu-system-x86_64", TPMDevice: "tpm-tis", Console: "ttyS0,115200",
 		DefaultCPUs: 4, MinCPUs: 1, MaxCPUs: 16,
 		DefaultMemory: 8192, MinMemory: 2048, MaxMemory: 32768,
@@ -94,8 +97,8 @@ var specs = map[Platform]Spec{
 	// every block the guest erases. Without highmem, a 32-bit guest has at
 	// most 3 GiB.
 	CM8100: {
-		Compatible: "opengear-ogarmada",
-		Machine:    "virt-8.2,highmem=off", CPU: "cortex-a15", Accel: "tcg,thread=multi",
+		Compatible: "opengear-ogarmada", DefaultModel: "CM8148-10G",
+		Machine: "virt-8.2,highmem=off", CPU: "cortex-a15", Accel: "tcg,thread=multi",
 		Emulator: "qemu-system-arm", TPMDevice: "tpm-tis-device", Console: "ttyAMA0,115200",
 		// The ogvm kernel has every firmware module built in, and the
 		// firmware's modules, built for its own kernel, must never load

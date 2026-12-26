@@ -1,7 +1,7 @@
 # A firmware image: an ogvm image with an Opengear firmware bundle at the
 # path where ogvm looks for one. It serves every model of the bundle's
-# platform; OGVM_MODEL picks one. ogvm verifies the bundle when it prepares
-# a VM, as it verifies one named by OGVM_FIRMWARE.
+# platform; OGVM_MODEL picks one, else the largest. ogvm verifies the bundle
+# when it prepares a VM, as it verifies a mounted one.
 #
 #   docker build -f container/firmware.Dockerfile --build-arg BASE=ghcr.io/philsphicas/ogvm:VERSION DIR
 #

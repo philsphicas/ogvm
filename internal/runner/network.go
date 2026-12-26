@@ -31,9 +31,10 @@ type port struct {
 }
 
 // hello tells the privileged supervisor, if any, the ports it expects the
-// VM to have, from vm.json, OGVM_GOLDEN's or OGVM_MODEL, before preparing it, so that it
-// can keep them quiet meanwhile. Settings that will stop the run leave
-// the container's interfaces alone.
+// VM to have, from vm.json, OGVM_GOLDEN's or OGVM_MODEL, before preparing
+// it, so that it can keep them quiet meanwhile. Without any of these,
+// prepare calls it again once the bundle has given the model. Settings
+// that will stop the run leave the container's interfaces alone.
 func (r *runner) hello() {
 	if r.links == nil {
 		return
