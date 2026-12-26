@@ -69,7 +69,7 @@ func inspect(dir string, cert *x509.Certificate) (Manifest, error) {
 		return m, err
 	}
 	update := ini["update"]
-	platform, ok := model.PlatformForCompatible(update["compatible"])
+	platform, ok := platformForCompatible(update["compatible"])
 	if !ok {
 		return m, fmt.Errorf("the bundle's compatible %q is not a platform ogvm supports", update["compatible"])
 	}

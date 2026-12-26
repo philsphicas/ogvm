@@ -54,7 +54,7 @@ func loadGolden(dir string) (*vmdir.VM, error) {
 	} else if state != vmdir.Complete {
 		return nil, fmt.Errorf("%s is not a golden image: it holds no VM", dir)
 	}
-	vm, err := vmdir.Load(dir)
+	vm, err := loadVM(dir)
 	if err != nil {
 		return nil, fmt.Errorf("the golden image: %w", err)
 	}

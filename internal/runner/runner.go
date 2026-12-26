@@ -208,7 +208,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	} else if err == nil && state == vmdir.Unrelated {
 		return unrelated(r.dir, unexpected)
 	} else if err == nil && state == vmdir.Complete {
-		vm, err := vmdir.Load(r.dir)
+		vm, err := loadVM(r.dir)
 		if err != nil {
 			return err
 		}
@@ -304,6 +304,20 @@ func unrelated(dir string, unexpected []string) error {
 	return fmt.Errorf("%s is neither empty nor an ogvm VM directory (it has %s); use an empty directory", dir, strings.Join(unexpected, ", "))
 }
 
+// loadVM checks the saved signer against this build's pins too. Otherwise
+// a VM prepared by a test build could run (or be cloned) in a release,
+// which no longer needs its bundle to boot it.
+func loadVM(dir string) (*vmdir.VM, error) {
+	vm, err := vmdir.Load(dir)
+	if err != nil {
+		return nil, err
+	}
+	if !slices.Contains(bundle.TrustedSigners, vm.Firmware.SignerSHA256) {
+		return nil, errors.New("this ogvm does not trust the VM's firmware signer")
+	}
+	return vm, nil
+}
+
 // open returns the VM in the directory, preparing it if it is empty. It
 // changes nothing in a directory it refuses.
 func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
@@ -316,7 +330,7 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	}
 	var vm *vmdir.VM
 	if state == vmdir.Complete {
-		if vm, err = vmdir.Load(r.dir); err != nil {
+		if vm, err = loadVM(r.dir); err != nil {
 			return nil, err
 		}
 		// Before anything in the directory changes.

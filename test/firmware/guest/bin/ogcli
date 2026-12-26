@@ -1,0 +1,43 @@
+#!/bin/sh
+# Just the requests and fields used in the first-boot transaction.
+set -eu
+case "$1 $2" in
+	'update system/hostname')
+		name=${3#hostname=\"}
+		hostname "${name%\"}"
+		hostname >/etc/hostname
+		printf 'hostname="%s"\n' "$(hostname)" ;;
+	'get system/hostname')
+		printf 'hostname="%s"\n' "$(hostname)" ;;
+	'get conns')
+		for file in /etc/net[1-4]; do
+			port=${file##*/}
+			read -r address mask gateway <"$file"
+			printf 'ogcli get conn %s\n  id="%s"\n  mode="static"\n  physif="%s"\n' "$port" "$port" "$port"
+			printf '  ipv4_static_settings.address="%s"\n' "$address"
+			printf '  ipv4_static_settings.netmask="%s"\n' "$mask"
+			printf '  ipv4_static_settings.gateway="%s"\n' "$gateway"
+		done ;;
+	'create conn'|'update conn')
+		verb=$1
+		shift 2
+		if [ "$verb" = update ]; then port=$1; shift; fi
+		gateway=
+		for field do
+			value=${field#*=\"}
+			value=${value%\"}
+			case "${field%%=*}" in
+				mode) test "$value" = static ;;
+				physif) port=$value ;;
+				ipv4_static_settings.address) address=$value ;;
+				ipv4_static_settings.netmask) mask=$value ;;
+				ipv4_static_settings.gateway) gateway=$value ;;
+				*) exit 1 ;;
+			esac
+		done
+		case "$port" in net[1-4]) ;; *) exit 1 ;; esac
+		if [ "$verb" = create ]; then test ! -e "/etc/$port"; else test -f "/etc/$port"; fi
+		printf '%s %s %s\n' "$address" "$mask" "$gateway" >"/etc/$port"
+		apply-address "$port" ;;
+	*) echo 'Unsupported fixture request' >&2; exit 1 ;;
+esac

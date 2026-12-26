@@ -1,0 +1,45 @@
+#!/bin/sh
+set -eu
+cd /root
+
+secret() {
+	printf '%s: ' "$1"
+	IFS= read -r answer
+	printf '\n'
+}
+
+while :; do
+	stty echo
+	printf '\n%s login: ' "$(hostname)"
+	IFS= read -r user
+	[ -n "$user" ] || continue
+	stty -echo
+	secret Password
+	if [ "$user" != root ]; then
+		echo 'Login incorrect'
+		continue
+	fi
+	if [ -s /etc/shadow ]; then
+		hash=$(cut -d: -f2 </etc/shadow)
+		salt=$(printf %s "$hash" | cut -d'$' -f3)
+		if [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
+			echo 'Login incorrect'
+			continue
+		fi
+	else
+		if [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
+		secret 'Current password'
+		if [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
+		secret 'New password'
+		new=$answer
+		secret 'Retype new password'
+		if [ -z "$new" ] || [ "$answer" != "$new" ]; then echo 'Passwords do not match'; continue; fi
+		hash=$(printf '%s\n' "$new" | cryptpw -m sha512)
+		printf 'root:%s:1:0:99999:7:::\n' "$hash" >/etc/shadow.new
+		mv /etc/shadow.new /etc/shadow
+		sync
+	fi
+	unset answer new hash salt
+	stty echo
+	PS1="root@$(hostname):~# " sh -i || echo 'Shell exited unsuccessfully'
+done
