@@ -868,9 +868,11 @@ container's link plumbing (TAPs, `tc` redirects, link events) runs only as root,
 network namespace of its own; CI runs it with `sudo`.
 
 CI builds [small test bundles](test/firmware) from source and boots a CM8148-10G
-and an OM2248-10G in the image it just built. It checks first-boot provisioning, all
-48 serial ports by loopback, a restart with the same VM and an upgrade. On the
-CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
+and an OM2248-10G in the image it just built. It checks first-boot provisioning,
+all 48 serial ports by loopback, a restart with the same VM and an upgrade.
+On both models it checks carrier and ping as links come and go and after a
+guest reboot. On the CM8148-10G the upgrade must switch to the ogvm kernel
+for the new release.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.

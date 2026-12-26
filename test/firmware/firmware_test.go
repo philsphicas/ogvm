@@ -297,14 +297,20 @@ func TestBoot(t *testing.T) {
 			args := firmware(board.arch, "1.0.0")
 			refused(t, "not signed by a certificate that ogvm trusts", args...)
 
-			args = append(args, "-e", "OGVM_NET1_ADDR=10.1.1.2/24", "-e", "OGVM_NET3_ADDR=10.0.1.2/30", "-e", "OGVM_NET3_GATEWAY=10.0.1.1")
+			args = append(args, "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
+				"-e", "OGVM_NET1_ADDR=10.2.1.2/24", "-e", "OGVM_NET2_ADDR=10.2.2.2/24",
+				"-e", "OGVM_NET3_ADDR=10.2.3.2/30", "-e", "OGVM_NET3_GATEWAY=10.2.3.1")
 			g := start(t, t.TempDir(), args...)
+			g.firstLinks(t)
 			first := g.ready(t, "")
 			vm := g.metadata(t)
 			if vm.Model != board.model || first.Boots != 1 || first.Slot != "platypus_0" || first.FirmwareVersion != "1.0.0" || !vm.Provisioning.Complete {
 				t.Fatalf("unexpected first boot: %+v", first)
 			}
 			echoPorts(t, g.ports)
+			if !t.Run("links", g.checkLinks) {
+				return
+			}
 			g.stop(t)
 			// Saved VMs don't need their original bundle. Their signer must
 			// be checked too, before the runner changes anything.
@@ -317,7 +323,7 @@ func TestBoot(t *testing.T) {
 			}
 			c := g.login(t, password)
 			out := command(t, c, `hostname && cat /usr/version && echo "$slot" && ip -4 addr show dev net1 && ip -4 addr show dev net3 && ip -4 route show default`)
-			for _, want := range []string{"fixture-lab\n1.0.0\nplatypus_0\n", "inet 10.1.1.2/24", "inet 10.0.1.2/30", "default via 10.0.1.1 dev net3"} {
+			for _, want := range []string{"fixture-lab\n1.0.0\nplatypus_0\n", "inet 10.2.1.2/24", "inet 10.2.3.2/30", "default via 10.2.3.1 dev net3"} {
 				if !strings.Contains(out, want) {
 					t.Fatalf("guest lacks %q:\n%s", want, out)
 				}
