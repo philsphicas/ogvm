@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+read -r address mask gateway <"/etc/$1"
+ifconfig "$1" "$address" netmask "$mask" up
+if [ -n "$gateway" ]; then ip route replace default via "$gateway" dev "$1"; fi

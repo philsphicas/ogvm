@@ -1,0 +1,40 @@
+#!/bin/sh
+set -eu
+umask 077
+if [ ! -s /etc/hostname ]; then
+	echo fixture >/etc/hostname
+	echo '192.168.0.1 255.255.255.0' >/etc/net3
+fi
+hostname -F /etc/hostname
+
+ip link set lo up
+for nic in /sys/class/net/*; do
+	[ -d "$nic" ] || continue
+	case "$(cat "$nic/address")" in
+		52:*:00) port=net1 ;;
+		52:*:01) port=net2 ;;
+		52:*:02) port=net3 ;;
+		52:*:03) port=net4 ;;
+		*) continue ;;
+	esac
+	ip link set "${nic##*/}" name "$port"
+	ip link set "$port" up
+	if [ -f "/etc/$port" ]; then apply-address "$port"; fi
+done
+
+# Only the three PCI serial cards, never the system console.
+for tty in /sys/class/tty/ttyS*; do
+	case "$(readlink -f "$tty")" in
+		*/0000:0[3-6]:00.0/*)
+			dev=/dev/${tty##*/}
+			stty -F "$dev" 9600 clocal raw -echo
+			cat <"$dev" >"$dev" & ;;
+	esac
+done
+
+# A successful boot clears the trial ogvm recorded before starting QEMU.
+sed -i -e "s/^${slot}_TRY=1$/${slot}_TRY=0/" \
+	-e "s/^${slot}_BOOTED=0$/${slot}_BOOTED=1/" /boot/grub/grubenv
+sync
+printf 'Fixture %s, %s\n' "$(cat /usr/version)" "$slot"
+exec console-login

@@ -1,0 +1,32 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/usr/bin:/bin
+/bin/busybox --install -s /bin
+mkdir -p /proc /sys /usr /boot /tmp /root
+mount -t devtmpfs devtmpfs /dev
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+
+# Refuse to touch any disk outside the virtual machines ogvm creates.
+case "$(uname -m)" in
+	x86_64)
+		test -d /sys/firmware/qemu_fw_cfg/by_name/opt/seabios/cert-vpd
+		grep -q '^VM-LAB-' /sys/class/dmi/id/product_serial
+		disk=/dev/sda ;;
+	armv7l)
+		test -f /sys/firmware/devicetree/base/virtio_mmio@a000a00/ogvm,disk-name
+		disk=/dev/mmcblk0p ;;
+	*) exit 1 ;;
+esac
+case " $(cat /proc/cmdline) " in
+	*" rauc.slot=platypus_0 "*) slot=platypus_0 part=2 ;;
+	*" rauc.slot=platypus_1 "*) slot=platypus_1 part=4 ;;
+	*) exit 1 ;;
+esac
+export disk slot
+until [ -b "$disk$part" ]; do sleep 1; done
+mount -t squashfs -o ro "$disk$part" /usr
+mount -t ext4 "${disk}1" /boot
+mkdir -p /boot/settings
+ln -s /boot/settings /etc
+exec /usr/bin/start

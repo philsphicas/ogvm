@@ -144,6 +144,15 @@ jobs:
           if docker run --rm -v "$PWD/fake/other.raucb:/other.raucb:ro" -e OGVM_MODEL=CM8148-10G \
             -e OGVM_FIRMWARE=/other.raucb ogvm-fake:ci 2>err.txt; then exit 1; fi
           grep 'OGVM_FIRMWARE names another bundle' err.txt
+      - name: Cache verified source archives and compiler objects, not guests or keys
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ogvm-testfw
+          key: testfw-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('test/firmware/Dockerfile', 'test/firmware/build.sh', 'test/firmware/*.config') }}
+      - name: First boot and restart on both platforms
+        run: |
+          sudo chmod 0666 /dev/kvm
+          IMAGE=ogvm:ci bash test/firmware/run.sh
       # For publish-image, which takes it by its ID: the very image that
       # passed the tests above.
       - name: Save the image

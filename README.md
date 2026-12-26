@@ -867,8 +867,18 @@ OGVM_MODEL=OM2248-10G OGVM_FIRMWARE=/path/to/bundle.raucb ../build/ogvm run
 container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a
 network namespace of its own; CI runs it with `sudo`.
 
-Tests that need firmware run only with a bundle you supply, on your machine: they are not
-part of CI.
+CI builds [two small test bundles](test/firmware) from source and boots a CM8148-10G
+and an OM2248-10G in the image it just built. It checks first-boot provisioning, all
+48 serial ports by loopback, and a restart with the same VM. Only the `ogvm` executable
+is replaced, with one that trusts this run's signer and recognizes the test platforms.
+The normal image must refuse the bundles and the VMs they made. Neither the bundles nor
+the test executable are published.
+
+**Before every release, run the tests below with real firmware.** The test guests
+exercise ogvm, not the hardware firmware's boot, disk encryption, services or command
+output. They cannot show what a change in that firmware breaks. The real-firmware tests
+run only on your machine, with bundles you supply.
+
 [`test/e2e/network.sh`](test/e2e/network.sh) runs an OM2248-10G in containerlab with Linux
 peers and checks static addresses, ping, SSH and LLDP through its links, a link added after
 boot, a peer going down and up, and a link removed and added again:

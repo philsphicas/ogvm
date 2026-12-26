@@ -411,6 +411,7 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 
 	dir = t.TempDir()
 	built, cert := disktest.SlotDisk(t, t.TempDir(), env, 0)
+	trustSigner(t, cert)
 	m, err := model.Lookup("OM2248-10G")
 	if err != nil {
 		t.Fatal(err)

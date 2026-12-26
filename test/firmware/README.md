@@ -1,0 +1,58 @@
+# Disposable guests for CI
+
+From the repository root on x86-64 Linux with Docker, `sudo` and `/dev/kvm`:
+
+```sh
+make image
+IMAGE=ogvm:dev bash test/firmware/run.sh
+```
+
+Use the image built from the same checkout. `run.sh` reuses its build stage and
+bind-mounts just `/usr/local/bin/ogvm` over the original. The `ogvm_testfw` build
+accepts two extra RAUC compatible strings and trusts **only** the certificate
+fingerprint set at link time. The normal build has neither the test pin nor a
+setting to add it. Each run makes a new key in a disposable container, signs the
+kernel, command line and plain RAUC bundles, and discards the key. Only verified
+source archives and compiler objects are cached (`$XDG_CACHE_HOME/ogvm-testfw`,
+by default `~/.cache/ogvm-testfw`). No guest, test binary or key is published.
+
+* `ogvm-test-arm` has no executable ARM kernel. It carries a Linux release
+  string and a `newc` initramfs in gzip. ogvm extracts them and boots the
+  matching pinned kernel from the image on QEMU's emulated `virt` machine.
+* `ogvm-test-x86` carries a small x86-64 Linux kernel with its initramfs,
+  built for the image's Q35 VM under KVM. It uses the image's SeaBIOS.
+
+Neither bundle has a working on-disk bootloader or a device-compatible
+manifest. Before mounting the disk, `init` requires ogvm's virtual disk
+property on ARM, or its QEMU firmware entry and VM serial number on x86.
+ogvm selects the slot from the GRUB environment. The guest mounts that
+slot's SquashFS, keeps settings on the boot partition, marks the slot good
+and starts a login prompt on the system console. `ogcli` implements just the
+requests and fields in ogvm's provisioning exchange. The serial cards echo
+bytes back on the same port; there is no terminal server.
+
+The test checks that the normal image refuses each bundle, then provisions
+the VM with the test executable, checks the serial sockets, stops it and
+checks that the normal image also refuses the saved VM without a bundle.
+It restarts the container and logs in with the changed password to read the
+hostname, slot, version, addresses and default route from the guest itself.
+This does not replace [pre-release testing with real firmware](../../README.md#development).
+
+## Sources and licences
+
+The scripts and configurations here are original to ogvm ([MIT](../../LICENSE)).
+They use only the interfaces in this repository and public open-source software.
+[build.sh](build.sh) pins and checks the upstream source downloads; the builder
+uses the [Ubuntu 24.04 archive](https://packages.ubuntu.com/noble/) for its
+toolchain. Its packages carry individual notices in `/usr/share/doc/*/copyright`.
+
+| Component | Source and licence |
+| --- | --- |
+| x86 kernel and `gen_init_cpio` | [Linux 6.6.142](https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.6.142.tar.xz), GPL-2.0-only with Linux-syscall-note |
+| ARM kernel, already in the normal image | [ogvm-kernels](https://github.com/philsphicas/ogvm-kernels), Linux under the same licence; the last `kernel` in [assets.txt](../../internal/assets/assets.txt) |
+| Static guest tools and shell | [BusyBox 1.37.0](https://busybox.net/downloads/busybox-1.37.0.tar.bz2), GPL-2.0-only |
+| C library and compiler runtime linked into BusyBox | [glibc](https://sourceware.org/glibc/), LGPL-2.1-or-later; [libgcc](https://gcc.gnu.org/), GPL-3.0-or-later with GCC Runtime Library Exception |
+| Bundle creation and signing | [RAUC](https://github.com/rauc/rauc), LGPL-2.1-or-later; [SquashFS tools](https://github.com/plougher/squashfs-tools), GPL-2.0-or-later; [OpenSSL 3](https://openssl-library.org/), Apache-2.0 |
+| Build tools | [GCC](https://gcc.gnu.org/), [GNU Make](https://www.gnu.org/software/make/), [Bison](https://www.gnu.org/software/bison/), [ccache](https://ccache.dev/), GPL-3.0-or-later; [Flex](https://github.com/westes/flex), BSD-style |
+| Build utilities | [curl](https://curl.se/), curl licence; [bzip2](https://sourceware.org/bzip2/), BSD-style; [XZ Utils](https://tukaani.org/xz/), public domain and GPL components; [gzip](https://www.gnu.org/software/gzip/), GPL-3.0-or-later; [elfutils](https://sourceware.org/elfutils/), GPL/LGPL |
+| Unchanged [image](../../container/Dockerfile) | [ogvm-qemu](https://github.com/philsphicas/ogvm-qemu), GPL-2.0; [SeaBIOS VPD](https://github.com/philsphicas/seabios-vpd/blob/main/NOTICE), MIT, LGPL-3.0, GPL-3.0 and permissive components; [swtpm](https://github.com/stefanberger/swtpm), BSD-3-Clause; [Microsoft Go](https://github.com/microsoft/go), BSD-3-Clause with dependency licences in the image |

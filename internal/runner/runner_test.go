@@ -264,7 +264,14 @@ func TestProvisioningIsCheckedBeforeBoot(t *testing.T) {
 	}
 }
 
-// testCert is a self-signed certificate (PEM) and its pin.
+func trustSigner(t *testing.T, cert *x509.Certificate) {
+	t.Helper()
+	pins := bundle.TrustedSigners
+	t.Cleanup(func() { bundle.TrustedSigners = pins })
+	bundle.TrustedSigners = append(pins, bundle.CertPin(cert))
+}
+
+// testCert is a self-signed certificate (PEM) trusted for this test, and its pin.
 func testCert(t *testing.T) (string, string) {
 	t.Helper()
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
@@ -280,6 +287,7 @@ func testCert(t *testing.T) (string, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	trustSigner(t, cert)
 	return string(bundle.EncodeCertificate(cert)), bundle.CertPin(cert)
 }
 
