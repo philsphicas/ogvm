@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/assets"
+	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/disk/disktest"
@@ -248,6 +249,29 @@ func TestPrepareClone(t *testing.T) {
 	}
 	if err := again(map[string]string{}); err == nil || !strings.Contains(err.Error(), "has changed since") {
 		t.Fatalf("a changed golden image: %v", err)
+	}
+}
+
+func TestPrepareCloneRefusesUntrustedSigner(t *testing.T) {
+	if err := tool.Require(disk.HostTools...); err != nil {
+		t.Skip(err)
+	}
+	store, pins := testStore(t, model.OM2200)
+	trusted := bundle.TrustedSigners
+	golden := testGolden(t, pins, nil)
+	// Open the valid golden image without the signer testGolden added.
+	bundle.TrustedSigners = trusted
+	r, _ := testRunner(t, map[string]string{config.EnvGolden: golden})
+	r.store = store
+	_, err := r.prepareClone(context.Background())
+	if r.golden != nil {
+		r.golden.Close()
+	}
+	if err == nil || !strings.Contains(err.Error(), "does not trust the VM's firmware signer") {
+		t.Fatalf("untrusted golden image: %v", err)
+	}
+	if entries, err := os.ReadDir(r.dir); err != nil || len(entries) != 0 {
+		t.Fatalf("clone directory: %v, %v; want empty", entries, err)
 	}
 }
 
