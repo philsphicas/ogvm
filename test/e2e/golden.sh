@@ -182,7 +182,6 @@ clone() {
       cap-add: [NET_ADMIN]
       binds:
         - $golden:/golden:ro
-        - __clabNodeDir__/data:/data
       env:
         OGVM_GOLDEN: /golden
         OGVM_NET3_ADDR: $(address "$1")/24
@@ -216,7 +215,6 @@ $(clone c2)
     - endpoints: ["c1:net3", "web:eth1"]
     - endpoints: ["c2:net3", "web:eth2"]
 YAML
-mkdir -p "$work/clab-$LAB/c1/data" "$work/clab-$LAB/c2/data"
 log "deploying $LAB in $work"
 start=$(date +%s)
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)

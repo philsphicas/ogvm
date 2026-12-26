@@ -82,6 +82,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	r.logf("preparing %s: %s from %s", r.dir, m.Name, firmware)
+	r.logKept()
 	r.publish(func(st *vmdir.Status) { st.State = vmdir.StatePreparing })
 	start := time.Now()
 	work, err := vmdir.BeginStaging(r.dir)
@@ -166,6 +167,22 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	r.logf("prepared %s in %s: instance %s", r.dir, time.Since(start).Round(time.Second), vm.ID)
 	return vm, nil
+}
+
+// logKept says where the VM being prepared is kept: in the container's own
+// file system, which goes with the container, in a tmpfs, in memory, or on
+// another mount, such as a volume. It says nothing if it cannot tell.
+func (r *runner) logKept() {
+	keep := fmt.Sprintf("To keep a VM beyond its container, create the container with a volume or folder at %s, such as -v og1-data:%s (see \"Keeping a VM\" in ogvm's README)",
+		r.dir, r.dir)
+	switch vmdir.Kept(r.dir) {
+	case vmdir.InContainer:
+		r.logf("%s is not a mount, so this VM is kept in the container: it lasts through stops and restarts, and removing the container deletes it. %s", r.dir, keep)
+	case vmdir.InMemory:
+		r.logf("%s is in a tmpfs, so this VM is kept in memory and goes with the tmpfs: one from --tmpfs goes when the container stops. %s", r.dir, keep)
+	case vmdir.OnMount:
+		r.logf("%s is on a mount, so this VM is kept outside the container: a new container with the same mount continues it", r.dir)
+	}
 }
 
 // readFirmwareKernel reads the CM8100 firmware kernel at path.

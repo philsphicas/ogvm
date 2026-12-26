@@ -71,8 +71,10 @@ after the third restart in a row: then give the VM more CPUs, or start fewer at 
 time.
 
 `/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
-volume continues the same VM, with the same identity, without repeating provisioning. Guest reboots happen inside the container; powering the
-guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
+volume continues the same VM, with the same identity, without repeating provisioning.
+Without `-v og1-data:/data`, the VM is kept in the container, and removing the container
+deletes it (see [Keeping a VM](#keeping-a-vm)). Guest reboots happen inside the container;
+powering the guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
 
 ## Firmware
 
@@ -380,8 +382,10 @@ stays logged in throughout and confirms the logout as usual.
 what `ogcli` said, logs out and leaves provisioning pending, and the console is released.
 Fix it, then start ogvm again, which reads it as it starts: restart the container if
 `OGVM_STARTUP_CONFIG` names a file; if the config is the variable's value, recreate the
-container with the same `/data` (`containerlab deploy` does, for a changed `env`). The first
-boot then applies it. `ogcli import` failing in any other way counts as an interrupted import.
+container (`containerlab deploy` does, for a changed `env`). A new container continues
+the VM with the same volume or folder mounted at `/data` (or at `OGVM_DIR`, if set), and
+otherwise starts a new VM (see [Keeping a VM](#keeping-a-vm)). Provisioning then applies
+the config. `ogcli import` failing in any other way counts as an interrupted import.
 
 **Interruptions.** The firmware commits an import in several steps, and its services
 take some of them up only later, so a container stopped during an import can leave part
@@ -409,6 +413,68 @@ ends as one that fails.
 `OGVM_STARTUP_CONFIG` is ignored, with a note. `ogvm show` reports the SHA256 of the
 startup config applied. The opt-out (`OGVM_ROOT_PASSWORD=`) skips it with the rest of
 provisioning.
+
+## Keeping a VM
+
+ogvm keeps the VM in `/data`, and what is there decides how long the VM lasts:
+
+- **Nothing mounted at `/data`:** the VM is kept in the container. It lasts through
+  `docker stop`, `docker start` and `docker restart`, and removing the container
+  (`docker rm`, or `containerlab destroy`) deletes it. A new container starts a new VM.
+- **A volume or a folder mounted at `/data`:** the VM is kept there, outside the
+  container. A new container with the same mount continues the same VM, with the same
+  identity, without repeating first-boot provisioning:
+
+  ```sh
+  docker run ... -v og1-data:/data ...           # a volume, which Docker creates
+  docker run ... -v "$PWD/og1-data:/data" ...    # a folder
+  ```
+
+  ogvm runs the VM as UID 1000: a folder must be empty, or already belong to 1000 (see
+  [In the container](#in-the-container)). For containerlab, see
+  [In containerlab](#in-containerlab).
+
+When ogvm creates a VM, it logs which of the two it is, and `ogvm show` says so after the
+directory, if ogvm can tell (that needs Linux 5.8 or later on the host).
+
+**Moving a VM to a newer ogvm.** Only a VM in a volume or folder can move, since a
+container keeps the image it was created from. Remove the container, and create one from
+the newer image with the same mount and settings:
+
+```sh
+docker stop og1 && docker rm og1
+docker run -d --name og1 ... -v og1-data:/data ghcr.io/philsphicas/ogvm:NEWER
+```
+
+The VM keeps its identity, firmware and configuration, and runs on the newer ogvm's QEMU
+and kernels (see [In the container](#in-the-container)). A clone also needs its golden
+image in the new container, unchanged and at the same path, such as from the same mount
+(see [Golden images](#golden-images)), and so does a clone copied out of its container
+as below.
+
+**Getting a VM out of its container.** A VM created without a mount can still be kept,
+while its container exists: copy `/data` out of the stopped container into a new folder,
+and continue the VM in a new container with the folder mounted. (A container created with
+`--rm` goes as it stops, and its VM with it.)
+
+```sh
+docker stop og1 && mkdir og1-data && docker cp og1:/data/. og1-data && test -f og1-data/vm.json && docker rm og1
+```
+
+Each command runs only if the one before it succeeded: `mkdir` stops there if the folder
+exists, so the copy can't land on another VM, and the old container goes only once the copy
+holds the VM (`vm.json`). For a container created with `OGVM_DIR`, the VM is in that
+directory instead: copy it instead of `/data`, and give the new container the same
+`OGVM_DIR`, with the folder mounted there. If all five succeeded, continue the VM in a new
+container:
+
+```sh
+sudo chown -R 1000:1000 og1-data     # unless `id -u` says 1000 and you didn't use sudo
+docker run -d --name og1 ... -v "$PWD/og1-data:/data" ...
+```
+
+`docker cp` gives the files it copies to whoever runs it, and ogvm needs them to belong to
+UID 1000.
 
 ## The VM directory
 
@@ -653,7 +719,6 @@ og1:
   env:
     OGVM_GOLDEN: /golden
   binds:
-    - __clabNodeDir__/data:/data
     - golden:/golden:ro
 ```
 
@@ -780,7 +845,6 @@ og1:
     OGVM_MODEL: OM2248-10G
     OGVM_FIRMWARE: /firmware.raucb
   binds:
-    - __clabNodeDir__/data:/data
     - __clabDir__/consoles:/consoles
     - firmware.raucb:/firmware.raucb:ro
 xc:
@@ -796,20 +860,25 @@ xc:
 ```
 
 The node name (`og1`) names its console directory and is the default hostname.
-containerlab checks that bind sources exist, so create them, next to the topology file,
-before the first deploy: `clab-LAB/consoles` and each Opengear's `clab-LAB/NODE/data`,
-here `mkdir -p clab-LAB/consoles clab-LAB/og1/data`; `containerlab destroy --cleanup`
-removes them with the VM. To recable, edit `XC_CABLES` and deploy again: containerlab
-recreates the panel, which unplugs and replugs its cables.
+containerlab checks that bind sources exist, so create the lab's `consoles` directory, next
+to the topology file, before the first deploy: `mkdir -p clab-LAB/consoles`. To recable,
+edit `XC_CABLES` and deploy again: containerlab recreates the panel, which unplugs and
+replugs its cables.
+
+Each Opengear is kept in its container, so `containerlab destroy` deletes it, and the next
+deploy creates and provisions a new one. To keep it, bind a folder of the node's at `/data`
+(`- __clabNodeDir__/data:/data`) and create that before the first deploy too
+(`mkdir -p clab-LAB/og1/data`); `containerlab destroy --cleanup` deletes it, VM and all.
+See [Keeping a VM](#keeping-a-vm).
 
 [`examples/containerlab/serial.clab.yml`](examples/containerlab/serial.clab.yml) is a
 complete lab: two Opengears and a cEOS switch with a console socket from
 [ceos-serial-console](https://github.com/philsphicas/ceos-serial-console). Its first lines
-list what to put next to it, and the directories to create:
+list what to put next to it, and the directory to create:
 
 ```sh
 cd examples/containerlab
-mkdir -p clab-serial/consoles/ceos1 clab-serial/og1/data clab-serial/og2/data
+mkdir -p clab-serial/consoles/ceos1
 containerlab deploy -t serial.clab.yml
 ```
 

@@ -2113,8 +2113,9 @@ func (r *runner) finishProvisioning(res provisioning, m *machine) {
 			undone = "ogvm undoes what it applied, at the next boot if it has not yet, and does not import that startup config again"
 		}
 		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
-			"restart the container if it names a file, or recreate it with the same /data if the config is its value; provisioning applies it then",
-			res.err, undone, config.EnvStartupConfig)
+			"restart the container if it names a file, or recreate it if the config is its value "+
+			"(a new container continues this VM only if %s is in a volume or folder that it mounts too); provisioning applies it then",
+			res.err, undone, config.EnvStartupConfig, r.dir)
 		publish("failed; fix "+config.EnvStartupConfig+", then start ogvm again: "+res.err.Error(), vmdir.ProvisioningFailed)
 	default:
 		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)

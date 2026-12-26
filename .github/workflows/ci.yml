@@ -113,6 +113,7 @@ jobs:
           # image's assets and disk tools check out.
           if docker run --rm -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi
           grep 'preparing /data: OM2248-10G' err.txt
+          grep '/data is not a mount, so this VM is kept in the container' err.txt
           grep 'OGVM_FIRMWARE: open /missing.raucb' err.txt
           # So does a CM8100, which needs no /dev/kvm.
           if docker run --rm -e OGVM_MODEL=CM8148-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi

@@ -164,6 +164,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	r.logf("preparing %s: a clone of the golden image %s (%s, firmware %s)", r.dir, s.Golden, golden.Model, golden.Firmware.Version)
+	r.logKept()
 	r.publish(func(st *vmdir.Status) { st.State = vmdir.StatePreparing })
 	start := time.Now()
 	work, err := vmdir.BeginStaging(r.dir)

@@ -609,3 +609,23 @@ func TestRemoveRuntimeTemps(t *testing.T) {
 		t.Fatal(left)
 	}
 }
+
+func TestKept(t *testing.T) {
+	if _, err := mountID("/"); err != nil {
+		t.Skip(err)
+	}
+	for dir, want := range map[string]string{"/": InContainer, "/proc": OnMount, filepath.Join(t.TempDir(), "missing"): ""} {
+		if got := kept(dir); got != want {
+			t.Errorf("%s: %q, want %q", dir, got, want)
+		}
+	}
+	var fs syscall.Statfs_t
+	if syscall.Statfs("/dev/shm", &fs) == nil && fs.Type == 0x01021994 {
+		if got := kept("/dev/shm"); got != InMemory {
+			t.Errorf("/dev/shm, a tmpfs: %q", got)
+		}
+	}
+	if _, err := os.Stat("/etc/ogvm/container"); err != nil && Kept("/") != "" {
+		t.Error("Kept told where a VM is kept outside the ogvm image")
+	}
+}
