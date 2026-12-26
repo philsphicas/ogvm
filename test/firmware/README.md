@@ -44,9 +44,10 @@ container restart. Each starts with peers on `net1` and `net3`. Only
 `net3` must wait for carrier while provisioning replaces its factory
 address. The test connects `net2` after boot, takes its peer down and up,
 then removes and replaces `net3`. It compares `status.json` with the
-guest driver's carrier, pings both ways and checks all three links again
-after a guest reboot. The peers are veth pairs, not a containerlab
-deployment. The [netwire tests](../../internal/netwire/netwire_test.go)
+guest driver's carrier and pings both ways before and after a guest reboot.
+The veth peers share a private network namespace, so each ping is bound
+to its interface to keep the default route from hiding a broken link.
+The [netwire tests](../../internal/netwire/netwire_test.go)
 check that LLDP frames reach the TAP; SSH and LLDP neighbor discovery
 still need the real firmware.
 

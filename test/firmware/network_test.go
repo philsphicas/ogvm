@@ -50,6 +50,14 @@ func (g guest) carrier(t *testing.T, c net.Conn, name string, present, up bool) 
 	})
 }
 
+// The peers share a namespace. Bind both ends so the default route on
+// net3 cannot hide a broken link on net1 or net2.
+func pingLink(t *testing.T, c net.Conn, n int) {
+	t.Helper()
+	ping(t, fmt.Sprintf("peer%d", n), fmt.Sprintf("10.2.%d.2", n))
+	command(t, c, fmt.Sprintf("ping -I net%d -c1 -W5 10.2.%d.1", n, n))
+}
+
 func (g guest) checkLinks(t *testing.T) {
 	c := g.login(t, password)
 	g.carrier(t, c, "net1", true, true)
@@ -58,33 +66,32 @@ func (g guest) checkLinks(t *testing.T) {
 	if strings.Contains(out, "192.168.0.1/") || !strings.Contains(out, "inet 10.2.3.2/30") || !strings.Contains(out, "via 10.2.3.1 dev net3") {
 		t.Fatalf("net3 after provisioning: %s", out)
 	}
-	ping(t, "peer1", "10.2.1.2")
-	ping(t, "peer3", "10.2.3.2")
-	command(t, c, "ping -c1 -W5 10.2.1.1 && ping -c1 -W5 10.2.3.1")
+	pingLink(t, c, 1)
+	pingLink(t, c, 3)
 
 	g.carrier(t, c, "net2", false, false)
 	g.wire(t, "net2", "peer2", "10.2.2.1/24")
 	g.carrier(t, c, "net2", true, true)
-	ping(t, "peer2", "10.2.2.2")
+	pingLink(t, c, 2)
 	host(t, "ip", "link", "set", "peer2", "down")
 	g.carrier(t, c, "net2", true, false)
 	host(t, "ip", "link", "set", "peer2", "up")
 	g.carrier(t, c, "net2", true, true)
-	command(t, c, "ping -c1 -W5 10.2.2.1")
+	pingLink(t, c, 2)
 
 	host(t, "ip", "link", "del", "peer3")
 	g.carrier(t, c, "net3", false, false)
-	ping(t, "peer1", "10.2.1.2")
+	pingLink(t, c, 1)
 	g.wire(t, "net3", "peer3", "10.2.3.1/30")
 	g.carrier(t, c, "net3", true, true)
-	ping(t, "peer3", "10.2.3.2")
+	pingLink(t, c, 3)
 
 	boot := g.reboot(t, c)
 	c = g.login(t, password)
-	for _, name := range []string{"net1", "net2", "net3"} {
-		g.carrier(t, c, name, true, true)
+	for n := 1; n <= 3; n++ {
+		g.carrier(t, c, fmt.Sprintf("net%d", n), true, true)
+		pingLink(t, c, n)
 	}
-	command(t, c, "ping -c1 -W5 10.2.1.1 && ping -c1 -W5 10.2.2.1 && ping -c1 -W5 10.2.3.1")
 	show := docker(t, "exec", g.id, "ogvm", "show")
 	if !strings.Contains(show, "the container's net3, MTU 9500, carrier") || !strings.Contains(show, "net3 10.2.3.2/30 via 10.2.3.1") {
 		t.Fatalf("net3 after reconnect and reboot: %s", show)
