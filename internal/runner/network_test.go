@@ -181,10 +181,27 @@ func TestPrivateNetwork(t *testing.T) {
 		}
 		for _, p := range m.ports {
 			want := p.name == tc.via
-			if p.backend.Private != want || p.linked != want || p.backend.TAP != "" {
+			if p.backend.Private.IsValid() != want || p.linked != want || p.backend.TAP != "" {
 				t.Fatalf("%+v: %+v", tc, p)
 			}
 		}
+	}
+}
+
+func TestPrivateSubnetAvoidsStaticAddresses(t *testing.T) {
+	m := &machine{vm: &vmdir.VM{}}
+	m.plan.Addresses = []provision.Address{
+		{Port: "net3", Prefix: netip.MustParsePrefix("10.0.2.2/24")},
+		{Port: "net1", Prefix: netip.MustParsePrefix("10.0.1.5/16"), Gateway: netip.MustParseAddr("10.0.3.2")},
+	}
+	want := netip.MustParsePrefix("10.0.4.0/24")
+	if got := m.privateSubnet(); got != want {
+		t.Fatalf("first boot: %s, want %s", got, want)
+	}
+	m.vm.Provisioning = recorded(vmdir.Provisioning{}, provision.Progress{Complete: true, Addresses: m.plan.Addresses})
+	m.plan = provision.Plan{}
+	if got := m.privateSubnet(); got != want {
+		t.Fatalf("restart: %s, want %s", got, want)
 	}
 }
 
@@ -247,6 +264,29 @@ func TestServeAccess(t *testing.T) {
 	reply := make([]byte, 5)
 	if _, err := io.ReadFull(client, reply); err != nil || string(reply) != "reply" {
 		t.Fatalf("reply %q, %v", reply, err)
+	}
+	// Keep the remaining slots busy, then check that the next client is
+	// turned away even though the listener is still open.
+	for range maxAccessClients - 1 {
+		c, err := net.DialTimeout("tcp4", front.Addr().String(), 5*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { c.Close() })
+		g, err := guest.Accept()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { g.Close() })
+	}
+	extra, err := net.DialTimeout("tcp4", front.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer extra.Close()
+	extra.SetDeadline(until)
+	if _, err := extra.Read(reply); !errors.Is(err, io.EOF) {
+		t.Fatalf("excess connection: %v", err)
 	}
 	// A reboot tears down even a connection still waiting for the guest.
 	stop()

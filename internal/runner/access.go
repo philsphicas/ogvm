@@ -3,8 +3,10 @@ package runner
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -15,8 +17,15 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
+// Leave file descriptors for the console and serial ports even if clients
+// keep their connections open. Each proxy holds two sockets.
+const maxAccessClients = 64
+
 // Tests must not open the host's HTTPS and SSH ports.
 var listenAccess = func(port int) (net.Listener, error) {
+	if _, err := os.Stat(config.ImageMarker); err != nil {
+		return nil, fmt.Errorf("publishing ports requires the ogvm image: %w", err)
+	}
 	return net.Listen("tcp", ":"+strconv.Itoa(port))
 }
 
@@ -27,6 +36,10 @@ var listenAccess = func(port int) (net.Listener, error) {
 func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, any) (json.RawMessage, error)) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
+	clients := make(chan struct{}, maxAccessClients)
+	warnFull := sync.OnceFunc(func() {
+		r.logf("warning: refusing new HTTPS and SSH connections while all %d are in use", maxAccessClients)
+	})
 	serve := func(port int) int {
 		l, err := listenAccess(port)
 		if err != nil {
@@ -42,7 +55,16 @@ func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, 
 		context.AfterFunc(ctx, func() { l.Close() })
 		wg.Go(func() {
 			listener.Serve(l, func(c net.Conn) {
-				wg.Go(func() { r.proxy(ctx, c, addr) })
+				select {
+				case clients <- struct{}{}:
+					wg.Go(func() {
+						r.proxy(ctx, c, addr)
+						<-clients
+					})
+				default:
+					c.Close()
+					warnFull()
+				}
 			})
 		})
 		return port

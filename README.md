@@ -272,20 +272,24 @@ The user is `root` and the initial password is `Opengear1` unless you changed it
 Docker publishes those ports on all host interfaces. To publish only on localhost, use
 `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Other containers on the same
 Docker network can still connect directly to ports 443 and 22, even without `-p`.
-With `--network host`, ogvm listens on the host's own ports 443 and 22 if they're free.
+With `--network host`, ogvm tries to open the host's own ports 443 and 22, which must
+be free and available to unprivileged processes.
 
 ogvm opens the ports only after first-boot provisioning, so nobody can use the factory
 password this way. **`OGVM_ROOT_PASSWORD=` skips provisioning and opens the ports from
 the start**, with the factory password still in effect. Making a golden image opens
 neither port. If a port is already in use, ogvm logs why it couldn't open it and the VM
-still runs.
+still runs. Up to 64 connections can be open at once across the two ports.
 
 ogvm connects the model's last port (`net2`, `net3` or `net4`) to a private network
 and forwards HTTPS and SSH to its DHCP address. The other ports have no link. The
 private network gives the Opengear no gateway, DNS or way out to the host, other
 containers or the internet. Keep that port and DHCP enabled in the Opengear: turning
-either off leaves only the [console](#the-console). A static address set with
-`OGVM_NETn_ADDR` leaves DHCP on.
+either off leaves only the [console](#the-console).
+
+A static address set with `OGVM_NETn_ADDR` leaves DHCP on. ogvm picks a private network
+that avoids those addresses and their gateways. If you set addresses in the Opengear
+or a [startup config](#startup-config), leave that network clear (`ogvm show` lists it).
 
 The Opengear sees everyone who connects this way as one address. **Three wrong passwords
 in a minute lock everyone using these ports out for a minute.**
@@ -338,9 +342,8 @@ provisioning, after the password change and before the hostname:
         OGVM_NET3_GATEWAY: 10.0.1.1
 ```
 
-Without `OGVM_NETn_ADDR`, the factory configuration is left as it is: without one on the
-factory-static port, that port gets carrier as the guest starts, and 192.168.0.1 appears
-on its link.
+Without `OGVM_NETn_ADDR` on the factory-static port, 192.168.0.1 appears on its link
+as soon as it has carrier.
 
 ### Links in the container
 
@@ -1001,7 +1004,7 @@ containerlab deploy -t serial.clab.yml
 
 On Linux, `make build assets` builds `build/ogvm` and installs the assets in
 `~/.cache/ogvm`. For debugging, with the image's tools installed, you can run
-`build/ogvm run DIR` as an ordinary user with the same settings as in the container.
+`build/ogvm run DIR` as an ordinary user. Only the image opens ports 443 and 22.
 
 `make test` runs `go vet` and the tests, `make lint` runs golangci-lint. The test of the
 container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a

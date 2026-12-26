@@ -160,7 +160,7 @@ func run(args []string) int {
 func runVM(dir string, env map[string]string, args []string) int {
 	if os.Geteuid() == 0 {
 		// Don't take ownership of directories or wire a developer's host interfaces.
-		if _, err := os.Stat("/etc/ogvm/container"); err != nil {
+		if _, err := os.Stat(config.ImageMarker); err != nil {
 			fmt.Fprintf(os.Stderr, "ogvm: run as root only in the ogvm image: %v\n", err)
 			return 1
 		}

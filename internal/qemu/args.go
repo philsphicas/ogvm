@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -62,8 +63,11 @@ type Machine struct {
 // Backend joins a network port's NIC to a TAP, a private network, or nothing.
 type Backend struct {
 	TAP     string
-	Private bool
+	Private netip.Prefix
 }
+
+// Both private networks offer DHCP but no gateway, DNS or outbound access.
+const restrictedNetwork = "user,id=%s,net=%s,restrict=on,ipv6=off"
 
 // validTAP reports whether name is a valid interface name (1-15 bytes,
 // not . or .., without /, : or whitespace) that QEMU's options can carry
@@ -88,10 +92,9 @@ func (b Backend) netdev(id string, i int) (string, error) {
 		}
 		return fmt.Sprintf("tap,id=%s,ifname=%s,script=no,downscript=no", id, b.TAP), nil
 	}
-	if b.Private {
-		// DHCP, but no gateway, DNS or outbound access. Forward adds
-		// inbound connections only after first-boot provisioning.
-		return "user,id=" + id + ",restrict=on,ipv6=off", nil
+	if b.Private.IsValid() {
+		// Forward adds inbound connections only after provisioning.
+		return fmt.Sprintf(restrictedNetwork, id, b.Private), nil
 	}
 	// An empty hub leads nowhere.
 	return fmt.Sprintf("hubport,id=%s,hubid=%d", id, i), nil
@@ -292,7 +295,7 @@ func networkArgs(m model.Model, macs []string, uplinkMAC string, backends []Back
 		// backend must take what it sends, which QEMU's user-mode network
 		// does, here restricted to the guest (a hub port alone takes
 		// nothing, and stalls the NIC's transmit queue).
-		args = append(args, "-netdev", fmt.Sprintf("user,id=%s,net=%s,restrict=on,ipv6=off", u.Name, uplinkSubnet),
+		args = append(args, "-netdev", fmt.Sprintf(restrictedNetwork, u.Name, uplinkSubnet),
 			"-device", fmt.Sprintf("virtio-net-device,netdev=%s,id=ogvm-%s,bus=virtio-mmio-bus.%d,mac=%s", u.Name, u.Name, u.MMIO, uplinkMAC))
 	}
 	return args, nil

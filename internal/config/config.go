@@ -20,6 +20,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/fsutil"
 )
 
+// ImageMarker is installed by the ogvm image.
+const ImageMarker = "/etc/ogvm/container"
+
 // The environment variables ogvm reads.
 const (
 	EnvDir           = "OGVM_DIR"

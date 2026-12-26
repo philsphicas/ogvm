@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"slices"
 
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
+	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -105,11 +108,27 @@ func (r *runner) wire(m *machine) error {
 		}
 	} else if links.Unprivileged && !m.making {
 		last := &m.ports[len(m.ports)-1]
-		last.backend.Private = true
-		last.link, last.linked = "private network for HTTPS and SSH", true
+		last.backend.Private = m.privateSubnet()
+		last.link = fmt.Sprintf("private network %s for HTTPS and SSH", last.backend.Private)
+		last.linked = true
 		m.accessPort = last.name
 	}
 	return nil
+}
+
+// QEMU forwards connections from .2 to the guest at .15. Start with its
+// usual 10.0.2.0/24 and skip any /24 containing a static address or gateway
+// set by provisioning (at most four addresses and one gateway).
+func (m *machine) privateSubnet() netip.Prefix {
+	addrs := append(progressOf(m.vm.Provisioning).Addresses, m.plan.Addresses...)
+	for n := byte(2); ; n++ {
+		subnet := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, n, 0}), 24)
+		if !slices.ContainsFunc(addrs, func(a provision.Address) bool {
+			return subnet.Contains(a.Prefix.Addr()) || subnet.Contains(a.Gateway)
+		}) {
+			return subnet
+		}
+	}
 }
 
 func (r *runner) requestLinks(names []string) (*netwire.Client, error) {
@@ -185,7 +204,7 @@ func (r *runner) applyLinks(m *machine, states []netwire.State, wired bool, unwi
 		if !wired && st.Present && !old.Present {
 			r.logf("warning: the container has a link %s, but it cannot be wired to the VM: %s", p.name, unwired)
 		}
-		if p.backend.Private {
+		if p.backend.Private.IsValid() {
 			continue
 		}
 		pending := ""
