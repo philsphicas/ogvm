@@ -44,8 +44,11 @@ EOF
 ramfs x86 >initramfs.list
 make -s -C linux-6.6.142 KCONFIG_ALLCONFIG=/src/linux.config allnoconfig
 if grep -v '^#' /src/linux.config | grep -Fvx -f linux-6.6.142/.config; then exit 1; fi
-make -s -C linux-6.6.142 -j"$jobs" bzImage
-cp linux-6.6.142/arch/x86/boot/bzImage x86/kernel.img
+# Relink with a distinct uname -r for each slot, reusing the object tree.
+for version in 1.0.0 2.0.0; do
+	make -s -C linux-6.6.142 -j"$jobs" LOCALVERSION="-fixture-$version" bzImage
+	cp linux-6.6.142/arch/x86/boot/bzImage "x86/kernel-$version.img"
+done
 ccache -s
 
 # ogvm extracts the archive and boots its pinned ARM kernel, never this
@@ -56,7 +59,7 @@ ramfs arm >initramfs.list
 {
 	printf 'Linux version %s (fixture)\n' "$release"
 	linux-6.6.142/usr/gen_init_cpio initramfs.list
-} | gzip -n >arm/kernel.img
+} | gzip -n >arm/kernel-1.0.0.img
 
 openssl genrsa -out key.pem 2048
 openssl req -new -key key.pem -x509 -days 1 -subj /CN=fixture -out cert.pem
@@ -65,7 +68,7 @@ openssl x509 -in cert.pem -outform DER | sha256sum | cut -d' ' -f1 >/out/pin
 bundle() {
 	local arch=$1 version=$2 dir=$1-$2 options="quiet panic=1 fixture.version=$2"
 	mkdir "$dir"
-	cp "$arch/kernel.img" "$dir/"
+	cp "$arch/kernel-$version.img" "$dir/kernel.img"
 	cp -r /src/guest "$dir-root"
 	chmod 755 "$dir-root"/bin/*
 	echo "$version" >"$dir-root/version"

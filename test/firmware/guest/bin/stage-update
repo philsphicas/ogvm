@@ -13,14 +13,14 @@ url=http://$gateway:8080/upgrade.raucb
 case "${1:-}" in
 	hold-download)
 		# The peer pauses partway through this response.
-		wget -q -T 30 -O x86-2.0.0.raucb "$url?pause" &
+		wget -q -T 600 -O x86-2.0.0.raucb "$url?pause" &
 		fetch=$!
 		until [ -s x86-2.0.0.raucb ]; do test -d "/proc/$fetch"; sleep 1; done
 		test -d "/proc/$fetch"
 		echo 'Fixture: partial download'
 		wait "$fetch"
 		exit 1 ;;
-	hold-install|hold-trial|'') ;;
+	hold-install|hold-early|hold-late|'') ;;
 	*) exit 1 ;;
 esac
 wget -T 30 -O x86-2.0.0.raucb "$url"
@@ -31,7 +31,7 @@ mount -t squashfs -o loop,ro x86-2.0.0.raucb update
 env=/boot/grub/grubenv
 sed -i -e 's/^platypus_1_OK=1$/platypus_1_OK=0/' \
 	-e 's/^platypus_1_BOOTED=1$/platypus_1_BOOTED=0/' "$env"
-rm -f /boot/loader/entries/platypus_1.conf /boot/hold-trial
+rm -f /boot/loader/entries/platypus_1.conf /boot/hold-early /boot/hold-late
 sync
 case "${1:-}" in
 	hold-install)
@@ -40,7 +40,7 @@ case "${1:-}" in
 		echo 'Fixture: writing the inactive slot'
 		sleep 90
 		exit 1 ;;
-	hold-trial) echo hold >/boot/hold-trial ;;
+	hold-early|hold-late) echo hold >"/boot/$1" ;;
 esac
 cat update/rootfs.squashfs >/dev/sda4
 cp update/kernel.img /boot/platypus_1.bin

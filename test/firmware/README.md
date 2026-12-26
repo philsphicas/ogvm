@@ -44,11 +44,13 @@ private network namespace with no external links, with at most three tests at
 once. Only the first x86 guest includes `stage-update`. It checks the exact
 bundle digest pinned at build time before writing the inactive root, kernel,
 signatures and boot entry. ogvm checks the signed kernel and command line
-as usual on every boot. The tests compare the guest's running slot and
-version with `status.json` and `ogvm show`.
+as usual on every boot. The two kernels have different release suffixes.
+The tests compare the running slot, root filesystem version, `uname -r`
+and command line with `status.json` and `ogvm show`.
 
-A stalled transfer, a partial write and a pause before marking the new slot
-good let the tests interrupt the VM without guessing how long an update takes.
+The tests stop an active transfer after the guest has received a partial file,
+interrupt a partial write, and stop the new slot at two separate checkpoints:
+in the initramfs before mounting its root, and just before marking it good.
 An incomplete install leaves the slot bad; an interrupted trial must fall back
 to the old slot. Each interrupted VM then has to upgrade successfully. This
 exercises ogvm's boot selection and recovery, not the vendor's installer.

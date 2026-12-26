@@ -25,8 +25,13 @@ case " $(cat /proc/cmdline) " in
 esac
 export disk slot
 until [ -b "$disk$part" ]; do sleep 1; done
-mount -t squashfs -o ro "$disk$part" /usr
 mount -t ext4 "${disk}1" /boot
+if [ "$slot" = platypus_1 ] && [ -f /boot/hold-early ]; then
+	echo 'Fixture: waiting before mounting the new root'
+	sleep 90
+	exit 1
+fi
+mount -t squashfs -o ro "$disk$part" /usr
 mkdir -p /boot/settings
 ln -s /boot/settings /etc
 exec /usr/bin/start
