@@ -72,9 +72,12 @@ guest() {
 }
 guest_has() { guest "$1" "$2" "$3" | grep -q -- "$4"; }
 carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" = "$4" ]; }
-# status_json: og1's status snapshot, read from its VM directory, which
-# outlives its container.
-status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
+# status_json: og1's status snapshot, read from its VM directory in its
+# container, which works while the container is stopped too.
+status_json() {
+	json=$(docker cp "clab-$LAB-og1:/data/status.json" - 2>/dev/null | tar -xOf - 2>/dev/null) || return 1
+	[ -n "$json" ] && printf '%s\n' "$json"
+}
 # status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
 # JQ; one that is fatal (of a run other than RUN) fails the test.
 status() {
@@ -120,7 +123,6 @@ topology:
       cap-add: [NET_ADMIN]
       binds:
         - $firmware:/firmware.raucb:ro
-        - __clabNodeDir__/data:/data
       env:
         OGVM_MODEL: OM2248-10G
         OGVM_FIRMWARE: /firmware.raucb
@@ -140,7 +142,6 @@ topology:
     - endpoints: ["og1:net1", "peer1:eth1"]
     - endpoints: ["og1:net3", "peer3:eth1"]
 YAML
-mkdir -p "$work/clab-$LAB/og1/data"
 log "deploying $LAB in $work"
 (cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 

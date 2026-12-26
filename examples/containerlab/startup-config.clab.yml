@@ -3,11 +3,9 @@
 #
 #   og1 net1 (10.1.1.2/24, from the startup config) <-> host1 eth1 (10.1.1.1/24)
 #
-# Before the first deploy, next to this file:
-#   - firmware.raucb: the OM22xx firmware bundle og1 is created from (not
-#     included); startup-config.cfg's VERSION line must name its version;
-#   - the bind source, which containerlab checks exists:
-#       mkdir -p clab-startup-config/og1/data
+# Before the first deploy, put next to this file firmware.raucb: the OM22xx
+# firmware bundle og1 is created from (not included); startup-config.cfg's
+# VERSION line must name its version.
 #
 # First boot sets root's password to Opengear1 (OGVM_ROOT_PASSWORD), the
 # hostname, then applies startup-config.cfg, which changes root's password
@@ -18,7 +16,9 @@
 #   docker exec -it clab-startup-config-host1 ssh root@10.1.1.2
 #
 # The startup config is applied once: later changes to it are ignored. See
-# the README's "Startup config" section.
+# the README's "Startup config" section. og1 is kept in its container, so
+# containerlab destroy deletes it, and the next deploy creates and
+# provisions it anew: see the README's "Keeping a VM" to keep it.
 name: startup-config
 topology:
   nodes:
@@ -36,7 +36,6 @@ topology:
         OGVM_MEMORY: "4096"
         OGVM_STARTUP_CONFIG: /startup-config.cfg
       binds:
-        - __clabNodeDir__/data:/data
         - firmware.raucb:/firmware.raucb:ro
         - startup-config.cfg:/startup-config.cfg:ro
     host1:

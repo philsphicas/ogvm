@@ -86,18 +86,39 @@ type guest struct {
 	id, data, ports string
 }
 
+// start runs a guest with data mounted at /data, or with nothing mounted
+// there if data is empty, so that its VM is kept in the container.
 func start(t *testing.T, data string, args ...string) guest {
 	t.Helper()
 	ports := t.TempDir()
-	args = append(args, "-v", *fixtures+"/ogvm:/usr/local/bin/ogvm:ro", "-v", data+":/data",
+	if data != "" {
+		args = append(args, "-v", data+":/data")
+	}
+	args = append(args, "-v", *fixtures+"/ogvm:/usr/local/bin/ogvm:ro",
 		"-v", ports+":/ports", "-e", "OGVM_CONSOLES=/ports", "-e", "OGVM_MEMORY=2048",
 		"-e", "OGVM_HOSTNAME=fixture-lab", "-e", "OGVM_ROOT_PASSWORD="+password)
 	return guest{run(t, args...), data, ports}
 }
 
+// dir is the guest's VM directory as the host reads it: its mount, or for a
+// VM kept in its container, a copy of its vm.json and status.json, taken
+// from the container now, whether it is running or not.
+func (g guest) dir(t *testing.T) string {
+	t.Helper()
+	if g.data != "" {
+		return g.data
+	}
+	dir := t.TempDir()
+	for _, name := range []string{vmdir.VMFile, vmdir.StatusFile} {
+		// Until the runner writes them, there's nothing to copy.
+		_ = exec.Command("docker", "cp", g.id+":/data/"+name, dir).Run()
+	}
+	return dir
+}
+
 func (g guest) metadata(t *testing.T) *vmdir.VM {
 	t.Helper()
-	vm, err := vmdir.Load(g.data)
+	vm, err := vmdir.Load(g.dir(t))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +129,7 @@ func (g guest) wait(t *testing.T, previous, what string, ready func(*vmdir.Statu
 	t.Helper()
 	var last *vmdir.Status
 	for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		s, err := vmdir.ReadStatus(g.data)
+		s, err := vmdir.ReadStatus(g.dir(t))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -316,6 +337,11 @@ func TestBoot(t *testing.T) {
 			// be checked too, before the runner changes anything.
 			refused(t, "does not trust the VM's firmware signer", "-v", g.data+":/data")
 			log := docker(t, "logs", g.id)
+			// A bind of a host folder in a tmpfs, such as /tmp on some
+			// hosts, is a tmpfs too.
+			if !strings.Contains(log, "/data is on a mount, so this VM is kept outside the container") && !strings.Contains(log, "/data is in a tmpfs") {
+				t.Fatal("ogvm did not say the VM is kept in the mount")
+			}
 			docker(t, "start", g.id)
 			next := g.ready(t, first.RunID)
 			if next.Boots != 1 || next.Slot != first.Slot || next.FirmwareVersion != first.FirmwareVersion || next.BootNote != "" {
@@ -332,5 +358,35 @@ func TestBoot(t *testing.T) {
 				t.Fatal("restart changed the VM's identity or repeated provisioning")
 			}
 		})
+	}
+}
+
+// With nothing mounted at /data, the VM is kept in its container: it lasts
+// through a stop and a start, and removing the container deletes it.
+func TestKeptInContainer(t *testing.T) {
+	if *fixtures == "" {
+		t.Skip("use test/firmware/run.sh")
+	}
+	t.Parallel()
+	g := start(t, "", firmware("x86", "1.0.0")...)
+	first := g.ready(t, "")
+	vm := g.metadata(t)
+	log := docker(t, "logs", g.id)
+	if !strings.Contains(log, "/data is not a mount, so this VM is kept in the container") {
+		t.Fatal("ogvm did not say the VM is kept in the container")
+	}
+	if out := docker(t, "exec", g.id, "ogvm", "show"); !strings.Contains(out, "/data (in the container, so removing the container deletes this VM)") {
+		t.Fatalf("ogvm show does not say where the VM is kept:\n%s", out)
+	}
+	// Nothing at /data either, such as a volume the image declares, which
+	// would outlive the container.
+	if mounts := docker(t, "inspect", "-f", "{{range .Mounts}}{{.Destination}} {{end}}", g.id); strings.Contains(" "+mounts, " /data ") {
+		t.Fatalf("the container has a mount at /data: %s", mounts)
+	}
+	g.stop(t)
+	docker(t, "start", g.id)
+	next := g.ready(t, first.RunID)
+	if g.metadata(t).ID != vm.ID || next.Boots != 1 || strings.Contains(strings.TrimPrefix(docker(t, "logs", g.id), log), "first boot:") {
+		t.Fatalf("a stop and a start did not continue the VM: %+v", next)
 	}
 }

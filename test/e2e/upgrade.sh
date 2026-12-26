@@ -16,7 +16,7 @@
 #   stop-booting   stop the container late in the new slot's first boot,
 #                  while it migrates the configuration
 #   kill-install   kill the container (docker kill) while the bundle installs
-# After each stop, the container is started again with the same /data: the
+# After each stop, the same container is started again, with its VM: the
 # VM must boot, on the slot the firmware chooses, with ogvm reporting it; the
 # upgrade is then repeated to completion.
 #
@@ -90,9 +90,12 @@ wait_for() {
 	done
 }
 node() { name=$1; shift; docker exec "clab-$LAB-$name" "$@"; }
-# status_json: og1's status snapshot, read from its VM directory, which
-# outlives its container.
-status_json() { sudo cat "$work/clab-$LAB/og1/data/status.json" 2>/dev/null; }
+# status_json: og1's status snapshot, read from its VM directory in its
+# container, which works while the container is stopped too.
+status_json() {
+	json=$(docker cp "$og1:/data/status.json" - 2>/dev/null | tar -xOf - 2>/dev/null) || return 1
+	[ -n "$json" ] && printf '%s\n' "$json"
+}
 # status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
 # JQ; one that is fatal (of a run other than RUN) fails the test.
 status() {
@@ -173,8 +176,8 @@ reboot_guest() {
 	wait_for 300 "og1 to boot again" rebooted_since "$mark"
 	up
 }
-# restart stop|kill: stop (or kill) og1's container, start it again with the
-# same /data, and link it to web again (its end of the link went with the
+# restart stop|kill: stop (or kill) og1's container, start it again, with
+# its VM, and link it to web again (its end of the link went with the
 # container's network namespace).
 restart() {
 	mark=$(boot_mark)
@@ -223,7 +226,6 @@ topology:
       cap-add: [NET_ADMIN]
       binds:
         - $from:/firmware.raucb:ro
-        - __clabNodeDir__/data:/data
       env:
         OGVM_MODEL: OM2248-10G
         OGVM_FIRMWARE: /firmware.raucb
@@ -241,7 +243,6 @@ topology:
   links:
     - endpoints: ["og1:net3", "web:eth1"]
 YAML
-	mkdir -p "$work/clab-$LAB/og1/data"
 	log "deploying $LAB in $work"
 	(cd "$work" && sudo containerlab deploy -t lab.clab.yml >/dev/null)
 	wait_for 1200 "first-boot provisioning" provisioned

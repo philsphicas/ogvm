@@ -240,7 +240,7 @@ func show(out io.Writer, dir string) error {
 	vm, err := vmdir.Load(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		if status, statusErr := vmdir.ReadStatus(dir); statusErr == nil && status.Alive() {
-			fmt.Fprintf(out, "Directory  %s\nState      %s since %s (runner PID %d)\n", dir, status.State, status.Updated.Local().Format(time.RFC3339), status.PID)
+			fmt.Fprintf(out, "Directory  %s%s\nState      %s since %s (runner PID %d)\n", dir, kept(dir), status.State, status.Updated.Local().Format(time.RFC3339), status.PID)
 			return nil
 		}
 		state, _, inspectErr := vmdir.Inspect(dir)
@@ -257,7 +257,7 @@ func show(out io.Writer, dir string) error {
 	row := func(key, format string, args ...any) {
 		fmt.Fprintf(w, "%s\t"+format+"\n", append([]any{key}, args...)...)
 	}
-	row("Directory", "%s", dir)
+	row("Directory", "%s%s", dir, kept(dir))
 	row("Model", "%s (%s)", vm.Model, vm.Platform)
 	serial := vm.Serial()
 	if vm.Serial() != "VM-LAB-"+vm.ID {
@@ -418,6 +418,20 @@ func show(out io.Writer, dir string) error {
 		row("Console", "%s", status.Console)
 	}
 	return nil
+}
+
+// kept says whether the VM in dir goes with the container, goes with a
+// tmpfs, or is on another mount, such as a volume.
+func kept(dir string) string {
+	switch vmdir.Kept(dir) {
+	case vmdir.InContainer:
+		return " (in the container, so removing the container deletes this VM)"
+	case vmdir.InMemory:
+		return " (in a tmpfs, so this VM is in memory and goes with the tmpfs)"
+	case vmdir.OnMount:
+		return " (on a mount, so a new container with the same mount continues this VM)"
+	}
+	return ""
 }
 
 // serialPorts describes the serial ports as the last run served them;

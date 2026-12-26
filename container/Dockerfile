@@ -50,6 +50,8 @@ RUN set -eu; \
     tdnf clean all; \
     groupadd --gid 1000 ogvm; \
     useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ogvm; \
+    # The VM directory. Without a volume or folder mounted here, the VM is
+    # kept in the container, and goes with it.
     install -d -o 1000 -g 1000 -m 0755 /data; \
     install -d -m 0755 /etc/ogvm; \
     # Where a firmware image's bundle goes: existing, so that COPY --chmod
@@ -60,7 +62,6 @@ COPY --from=assets /out/ogvm /usr/share/ogvm
 COPY --from=build /out/ogvm /usr/local/bin/ogvm
 COPY LICENSE /usr/share/doc/ogvm/LICENSE
 COPY --from=build /out/licenses /usr/share/doc/ogvm/licenses
-VOLUME /data
 # ogvm run starts as root to give /data (and a console directory under a
 # mounted /consoles) to UID 1000 and to find the group of /dev/kvm; it then
 # runs the VM as 1000:1000 with that group. The root process stays to wire
