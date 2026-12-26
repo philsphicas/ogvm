@@ -13,14 +13,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
 // The download interruption needs both the guest's partial file and a
 // request still held open by the peer.
-func serveUpdate(t *testing.T, address string) <-chan context.Context {
+func serveUpdate(t *testing.T, address, arch string) <-chan context.Context {
 	t.Helper()
-	bundle, err := os.ReadFile(filepath.Join(*fixtures, "x86-2.0.0.raucb"))
+	bundle, err := os.ReadFile(filepath.Join(*fixtures, arch+"-2.0.0.raucb"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,9 +69,29 @@ func (g guest) checkBoot(t *testing.T, s *vmdir.Status, slot, version string) ne
 	lines := strings.Split(out, "\n")
 	show := strings.Join(strings.Fields(docker(t, "exec", g.id, "ogvm", "show")), " ")
 	if s.Slot != slot || s.FirmwareVersion != version || len(lines) != 4 || lines[0] != slot || lines[1] != version ||
-		!strings.HasSuffix(lines[2], "-fixture-"+version) || !strings.Contains(" "+lines[3]+" ", " fixture.version="+version+" ") ||
+		!strings.Contains(" "+lines[3]+" ", " fixture.version="+version+" ") ||
 		!strings.Contains(show, "Boot "+slot+", firmware "+version+" ") {
 		t.Fatalf("want %s, firmware %s; status: %+v\nguest: %s\nshow: %s", slot, version, s, out, show)
+	}
+	release := lines[2]
+	vm := g.metadata(t)
+	if vm.Model == "CM8148-10G" {
+		pins := assets.Pinned()
+		releases := pins.KernelReleases()
+		if len(releases) < 2 {
+			t.Fatal("the CM upgrade needs two pinned kernel releases")
+		}
+		want := releases[len(releases)-2]
+		if version == "2.0.0" {
+			want = releases[len(releases)-1]
+		}
+		kernel, ok := pins.CurrentKernel(want)
+		if !ok || release != want || vm.Assets.Kernels[want] != kernel.SHA256 {
+			t.Fatalf("firmware %s: uname -r = %s, recorded kernels %v; want %s (%s)", version, release, vm.Assets.Kernels, want, kernel.SHA256)
+		}
+		t.Logf("%s, firmware %s: uname -r = %s", slot, version, release)
+	} else if !strings.HasSuffix(release, "-fixture-"+version) {
+		t.Fatalf("firmware %s: unexpected kernel %s", version, release)
 	}
 	return c
 }
@@ -90,19 +111,26 @@ func TestUpgrade(t *testing.T) {
 		t.Skip("use test/firmware/run.sh")
 	}
 	t.Parallel()
-	refused(t, "not signed by a certificate that ogvm trusts", firmware("x86", "2.0.0")...)
-	for i, phase := range []string{"upgrade", "stop-download", "stop-install", "kill-install", "stop-reboot", "stop-booting"} {
-		t.Run(phase, func(t *testing.T) {
+	for _, arch := range []string{"arm", "x86"} {
+		refused(t, "not signed by a certificate that ogvm trusts", firmware(arch, "2.0.0")...)
+	}
+	for i, tc := range []struct{ arch, phase string }{
+		{"arm", "upgrade"}, {"x86", "upgrade"},
+		{"x86", "stop-download"}, {"x86", "stop-install"}, {"x86", "kill-install"},
+		{"x86", "stop-reboot"}, {"x86", "stop-booting"},
+	} {
+		t.Run(tc.arch+"/"+tc.phase, func(t *testing.T) {
 			t.Parallel()
+			phase := tc.phase
 			// Each scenario gets a new disk, a peer and its own subnet.
 			peer := fmt.Sprintf("update%d", i)
 			prefix := fmt.Sprintf("10.42.%d.", i)
 			gateway, address := prefix+"1", prefix+"2"
-			args := append(firmware("x86", "1.0.0"), "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
+			args := append(firmware(tc.arch, "1.0.0"), "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun",
 				"-e", "OGVM_NET3_ADDR="+address+"/30", "-e", "OGVM_NET3_GATEWAY="+gateway)
 			g := start(t, t.TempDir(), args...)
 			g.wire(t, "net3", peer, gateway+"/30")
-			paused := serveUpdate(t, gateway)
+			paused := serveUpdate(t, gateway, tc.arch)
 			s := g.ready(t, "")
 			c := g.checkBoot(t, s, "platypus_0", "1.0.0")
 			switch phase {

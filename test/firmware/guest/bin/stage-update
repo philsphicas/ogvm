@@ -1,11 +1,14 @@
 #!/bin/sh
-# Only in the x86 VM, from the test peer, and only the exact second bundle
+# Only in ogvm's VMs, from the test peer, and only the exact second bundle
 # pinned in this guest. This is not a general-purpose bundle installer.
 set -eu
 test "$slot" = platypus_0
-test "$disk" = /dev/sda
-test -d /sys/firmware/qemu_fw_cfg/by_name/opt/seabios/cert-vpd
-test -s /usr/upgrade.sha256
+case "$(uname -m):$disk" in
+	x86_64:/dev/sda) test -d /sys/firmware/qemu_fw_cfg/by_name/opt/seabios/cert-vpd ;;
+	armv7l:/dev/mmcblk0p) test -f /sys/firmware/devicetree/base/virtio_mmio@a000a00/ogvm,disk-name ;;
+	*) exit 1 ;;
+esac
+read -r _ bundle </usr/upgrade.sha256
 cd /tmp
 read -r _ _ gateway </etc/net3
 test -n "$gateway"
@@ -13,9 +16,9 @@ url=http://$gateway:8080/upgrade.raucb
 case "${1:-}" in
 	hold-download)
 		# The peer pauses partway through this response.
-		wget -q -T 600 -O x86-2.0.0.raucb "$url?pause" &
+		wget -q -T 600 -O "$bundle" "$url?pause" &
 		fetch=$!
-		until [ -s x86-2.0.0.raucb ]; do test -d "/proc/$fetch"; sleep 1; done
+		until [ -s "$bundle" ]; do test -d "/proc/$fetch"; sleep 1; done
 		test -d "/proc/$fetch"
 		echo 'Fixture: partial download'
 		wait "$fetch"
@@ -23,10 +26,10 @@ case "${1:-}" in
 	hold-install|hold-early|hold-late|'') ;;
 	*) exit 1 ;;
 esac
-wget -T 30 -O x86-2.0.0.raucb "$url"
+wget -T 30 -O "$bundle" "$url"
 sha256sum -c /usr/upgrade.sha256
 mkdir -p update
-mount -t squashfs -o loop,ro x86-2.0.0.raucb update
+mount -t squashfs -o loop,ro "$bundle" update
 
 env=/boot/grub/grubenv
 sed -i -e 's/^platypus_1_OK=1$/platypus_1_OK=0/' \
@@ -35,14 +38,14 @@ rm -f /boot/loader/entries/platypus_1.conf /boot/hold-early /boot/hold-late
 sync
 case "${1:-}" in
 	hold-install)
-		dd if=update/rootfs.squashfs of=/dev/sda4 bs=512 count=1 status=none
+		dd if=update/rootfs.squashfs of="${disk}4" bs=512 count=1 status=none
 		sync
 		echo 'Fixture: writing the inactive slot'
 		sleep 90
 		exit 1 ;;
 	hold-early|hold-late) echo hold >"/boot/$1" ;;
 esac
-cat update/rootfs.squashfs >/dev/sda4
+cat update/rootfs.squashfs >"${disk}4"
 cp update/kernel.img /boot/platypus_1.bin
 cp update/kernel.sig.img /boot/platypus_1.bin.sig
 cp update/cmdline.sig.img /boot/platypus_1.bin.cmdline.sig

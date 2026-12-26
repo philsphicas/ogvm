@@ -85,7 +85,7 @@ func TestGolden(t *testing.T) {
 	t.Cleanup(func() { host(t, "ip", "link", "del", "golden") })
 	host(t, "ip", "addr", "add", "10.42.10.1/24", "dev", "golden")
 	host(t, "ip", "link", "set", "golden", "up")
-	serveUpdate(t, "10.42.10.1")
+	serveUpdate(t, "10.42.10.1", "x86")
 	args = append(args, "--cap-add", "NET_ADMIN", "--device", "/dev/net/tun", "-e", "OGVM_NET3_GATEWAY=10.42.10.1")
 	c1 := start(t, t.TempDir(), append(args, "-e", "OGVM_NET3_ADDR=10.42.10.2/24")...)
 	c2 := start(t, t.TempDir(), append(args, "-e", "OGVM_NET3_ADDR=10.42.10.3/24", "-e", "OGVM_CPUS=2")...)

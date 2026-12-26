@@ -869,9 +869,10 @@ network namespace of its own; CI runs it with `sudo`.
 
 CI builds [small test bundles](test/firmware) from source and boots a CM8148-10G
 and an OM2248-10G in the image it just built. It checks first-boot provisioning, all
-48 serial ports by loopback, and a restart with the same VM. On the OM2248-10G it
-also checks an upgrade, interruptions during download, install and first boot, and
-fallback to the old slot. It makes a golden image, starts two clones with their own
+48 serial ports by loopback, a restart with the same VM and an upgrade. On the
+CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
+On the OM2248-10G it also checks interruptions during download, install and first
+boot, and fallback to the old slot. It makes a golden image, starts two clones with their own
 identities and upgrades one without changing the other or the golden image.
 Only the `ogvm` executable is replaced, with one that trusts this run's signer
 and recognizes the test platforms.
