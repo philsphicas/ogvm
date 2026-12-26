@@ -867,9 +867,11 @@ OGVM_MODEL=OM2248-10G OGVM_FIRMWARE=/path/to/bundle.raucb ../build/ogvm run
 container's link plumbing (TAPs, `tc` redirects, link events) runs only as root, in a
 network namespace of its own; CI runs it with `sudo`.
 
-CI builds [two small test bundles](test/firmware) from source and boots a CM8148-10G
+CI builds [small test bundles](test/firmware) from source and boots a CM8148-10G
 and an OM2248-10G in the image it just built. It checks first-boot provisioning, all
-48 serial ports by loopback, and a restart with the same VM. Only the `ogvm` executable
+48 serial ports by loopback, and a restart with the same VM. On the OM2248-10G it
+also checks an upgrade, interruptions during download, install and first boot, and
+fallback to the old slot. Only the `ogvm` executable
 is replaced, with one that trusts this run's signer and recognizes the test platforms.
 The normal image must refuse the bundles and the VMs they made. Neither the bundles nor
 the test executable are published.

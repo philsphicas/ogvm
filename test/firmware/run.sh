@@ -36,5 +36,7 @@ docker run --rm --network none -e CGO_ENABLED=0 \
 	' sh "$version" "$commit"
 
 # The image runs the VM as 1000:1000, not necessarily the caller. The test
-# needs its private VM files and sockets, as well as access to Docker.
-sudo env TMPDIR="$work" "$work/firmware.test" -test.v -test.timeout=10m -image "$image" -fixtures "$work"
+# needs its private VM files and sockets, as well as access to Docker. Keep
+# all peer interfaces and HTTP listeners in a network namespace of our own.
+sudo env TMPDIR="$work" unshare --net -- "$work/firmware.test" \
+	-test.v -test.timeout=10m -test.parallel=3 -image "$image" -fixtures "$work"
