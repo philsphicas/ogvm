@@ -184,6 +184,13 @@ func (g guest) wire(t *testing.T, port, peer, address string) {
 	host(t, "ip", "link", "set", peer, "up")
 }
 
+func ping(t *testing.T, peer, address string) {
+	t.Helper()
+	// Wiring is asynchronous. With a deadline, iputils counts replies
+	// rather than requests, so it retries until the first reply.
+	host(t, "ping", "-I", peer, "-c", "1", "-w", "30", address)
+}
+
 func socket(t *testing.T, dir, name string) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout("unix", filepath.Join(dir, name+".sock"), 5*time.Second)

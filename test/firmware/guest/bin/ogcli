@@ -9,6 +9,24 @@ case "$1 $2" in
 		printf 'hostname="%s"\n' "$(hostname)" ;;
 	'get system/hostname')
 		printf 'hostname="%s"\n' "$(hostname)" ;;
+	'--no-color export')
+		cd /etc
+		tar -cf "$3" shadow net[1-4] lldp ;;
+	'--no-color restore')
+		cd /etc
+		rm -f shadow.new
+		for port in net[1-4]; do
+			ifconfig "$port" 0.0.0.0
+			rm -f "$port"
+		done
+		tar -xf "$3"
+		for port in net[1-4]; do apply-address "$port"; done
+		sync
+		echo restored >/tmp/restored ;;
+	'--no-color import')
+		exec import-config "$3" ;;
+	'get services/lldp')
+		printf 'enabled=%s\n' "$(cat /etc/lldp)" ;;
 	'get conns')
 		for file in /etc/net[1-4]; do
 			port=${file##*/}
