@@ -460,13 +460,9 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 		return fmt.Errorf("%s=%s, but %s holds a %s; unset %s or use another directory", config.EnvModel, s.Model, r.dir, vm.Model, config.EnvModel)
 	}
 	if s.Firmware != "" {
-		path, err := s.FirmwareFile()
+		sum, err := r.hashFirmware(s.Firmware)
 		if err != nil {
 			return err
-		}
-		sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
-		if err != nil {
-			return fmt.Errorf("%s: %w", config.EnvFirmware, err)
 		}
 		if sum != vm.Firmware.BundleSHA256 {
 			return fmt.Errorf("%s names a different bundle from the one %s was created from (firmware %s); unset %s or use another directory",

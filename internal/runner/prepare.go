@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -24,64 +26,30 @@ import (
 )
 
 // prepare turns the empty directory dir into a complete VM, from the
-// settings' model and firmware bundle. It stages everything inside dir and
-// writes vm.json last, so an interrupted preparation is recognised and
-// redone.
+// settings' model and the firmware bundle (see firmware). Without a model,
+// it is the largest of the bundle's platform. It stages everything inside
+// dir and writes vm.json last, so an interrupted preparation is recognised
+// and redone.
 func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
-	s := r.settings
-	if s.Model == "" {
-		return nil, fmt.Errorf("%s is empty: set %s to create a VM (supported: %s)", r.dir, config.EnvModel, model.Supported())
-	}
-	m, err := model.Lookup(s.Model)
-	if err != nil {
-		return nil, err
-	}
-	// Settings that would fail the run anyway fail it before the work.
-	if err := s.CheckPorts(m); err != nil {
-		return nil, err
-	}
-	if err := s.CheckProvisioning(); err != nil {
-		return nil, err
-	}
-	var startup []byte
-	if !s.OptOut {
-		if _, err := s.GuestHostname(r.node); err != nil {
+	var c *creation
+	if r.settings.Model != "" {
+		m, err := model.Lookup(r.settings.Model)
+		if err != nil {
 			return nil, err
 		}
-		if startup, err = s.LoadStartupConfig(provision.MaxStartupConfig); err != nil {
-			return nil, err
-		}
-		if err := config.CheckStartupConfig(startup, m.Name, ""); err != nil {
+		if c, err = r.plan(m); err != nil {
 			return nil, err
 		}
 	}
-	firmware, err := r.firmware()
+	firmware, place, err := r.firmware()
 	if err != nil {
 		return nil, err
 	}
-	// The VM's CPUs and memory at creation: those of later runs, unless
-	// their settings say otherwise.
-	cpus, mem, err := r.resources(m.Spec(), nil)
-	if err != nil {
-		return nil, err
+	if c != nil {
+		r.logf("preparing %s: %s from %s", r.dir, c.model.Name, firmware)
+	} else {
+		r.logf("preparing %s from %s", r.dir, firmware)
 	}
-	pins := pinnedAssets()
-	qemuPin := pins.CurrentQEMU(m.Platform)
-	q, err := r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256)
-	if err != nil {
-		return nil, err
-	}
-	pinned := vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256}
-	if m.Platform == model.OM2200 {
-		pinned.BIOSSHA256 = pins.CurrentBIOS().SHA256
-		if _, err := r.store.BIOS(pinned.BIOSSHA256); err != nil {
-			return nil, err
-		}
-	}
-	if err := tool.Require(disk.HostTools...); err != nil {
-		return nil, err
-	}
-	r.logf("preparing %s: %s from %s", r.dir, m.Name, firmware)
 	r.logKept()
 	r.publish(func(st *vmdir.Status) { st.State = vmdir.StatePreparing })
 	start := time.Now()
@@ -93,7 +61,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	snapshot := filepath.Join(work, "bundle.raucb")
 	sum, err := fsutil.CopyRegular(firmware, snapshot, bundle.MaxBytes, 0o400)
 	if err != nil {
-		return nil, fmt.Errorf("%s: %w", firmwareSource(firmware), err)
+		return nil, r.firmwareError(place, err)
 	}
 	cert, err := bundle.Verify(snapshot, time.Now())
 	if err != nil {
@@ -104,6 +72,12 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	if c == nil {
+		if c, err = r.planDefault(manifest.Platform); err != nil {
+			return nil, err
+		}
+	}
+	m, startup, pinned := c.model, c.startup, c.pinned
 	if manifest.Platform != m.Platform {
 		return nil, fmt.Errorf("the bundle is %s firmware, but %s is a %s model", manifest.Platform, m.Name, m.Platform)
 	}
@@ -125,7 +99,7 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		pinned.Kernels = map[string]string{k.Release: sum}
 	}
 	r.logf("firmware %s verified (signer %s); building the disk", manifest.Version, bundle.CertPin(cert))
-	tools := disk.Tools{QEMUImg: q.Bin("qemu-img"), QEMUIO: q.Bin("qemu-io")}
+	tools := disk.Tools{QEMUImg: c.qemu.Bin("qemu-img"), QEMUIO: c.qemu.Bin("qemu-io")}
 	if err := disk.Build(ctx, work, extracted, filepath.Join(work, vmdir.DiskFile), m.Spec(), tools); err != nil {
 		return nil, err
 	}
@@ -141,13 +115,14 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
+	s := r.settings
 	vm := &vmdir.VM{
 		Schema: vmdir.Schema, ID: id, Created: time.Now().UTC(), CreatedBy: "ogvm " + r.version,
 		Model: m.Name, Platform: string(m.Platform),
 		Firmware: vmdir.Firmware{Version: manifest.Version, BundleSHA256: sum,
 			SignerSHA256: bundle.CertPin(cert), SignerCertificate: string(bundle.EncodeCertificate(cert))},
 		Assets:      pinned,
-		Resources:   &vmdir.Resources{CPUs: cpus, MemoryMiB: mem},
+		Resources:   &vmdir.Resources{CPUs: c.cpus, MemoryMiB: c.mem},
 		NeverBooted: true,
 	}
 	if s.OptOut {
@@ -167,6 +142,85 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	}
 	r.logf("prepared %s in %s: instance %s", r.dir, time.Since(start).Round(time.Second), vm.ID)
 	return vm, nil
+}
+
+// creation is what a new VM of model is created with, besides its bundle.
+type creation struct {
+	model   model.Model
+	startup []byte
+	// cpus and mem are the VM's CPUs and memory at creation: those of
+	// later runs, unless their settings say otherwise.
+	cpus, mem int
+	qemu      assets.QEMU
+	pinned    vmdir.Assets
+}
+
+// plan checks the settings for a new VM of model m, and what it needs, so
+// that settings that would fail the run anyway fail it before the work.
+func (r *runner) plan(m model.Model) (*creation, error) {
+	s := r.settings
+	if err := s.CheckPorts(m); err != nil {
+		return nil, err
+	}
+	if err := s.CheckProvisioning(); err != nil {
+		return nil, err
+	}
+	c := &creation{model: m}
+	var err error
+	if !s.OptOut {
+		if _, err := s.GuestHostname(r.node); err != nil {
+			return nil, err
+		}
+		if c.startup, err = s.LoadStartupConfig(provision.MaxStartupConfig); err != nil {
+			return nil, err
+		}
+		if err := config.CheckStartupConfig(c.startup, m.Name, ""); err != nil {
+			return nil, err
+		}
+	}
+	if c.cpus, c.mem, err = r.resources(m.Spec(), nil); err != nil {
+		return nil, err
+	}
+	pins := pinnedAssets()
+	qemuPin := pins.CurrentQEMU(m.Platform)
+	if c.qemu, err = r.store.QEMU(qemuPin.ID, qemuPin.ManifestSHA256); err != nil {
+		return nil, err
+	}
+	c.pinned = vmdir.Assets{QEMU: qemuPin.ID, QEMUManifestSHA256: qemuPin.ManifestSHA256}
+	if m.Platform == model.OM2200 {
+		c.pinned.BIOSSHA256 = pins.CurrentBIOS().SHA256
+		if _, err := r.store.BIOS(c.pinned.BIOSSHA256); err != nil {
+			return nil, err
+		}
+	}
+	if err := tool.Require(disk.HostTools...); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// planDefault plans a VM of platform's default model, without OGVM_MODEL,
+// once the bundle has shown its platform. The run is then for that model,
+// and hello, too late to keep the ports quiet from the start, tells the
+// supervisor its ports.
+func (r *runner) planDefault(platform model.Platform) (*creation, error) {
+	spec, ok := model.SpecFor(platform)
+	if !ok {
+		return nil, fmt.Errorf("no spec for the platform %s", platform)
+	}
+	m, err := model.Lookup(spec.DefaultModel)
+	if err != nil {
+		return nil, err
+	}
+	r.logf("%s is not set, so the model is %s, the largest for this firmware; set %s for another",
+		config.EnvModel, m.Name, config.EnvModel)
+	c, err := r.plan(m)
+	if err != nil {
+		return nil, err
+	}
+	r.settings.Model = m.Name
+	r.hello()
+	return c, nil
 }
 
 // logKept says where the VM being prepared is kept: in the container's own
@@ -270,50 +324,144 @@ type bootKernel struct {
 // README's Firmware section).
 const BakedFirmware = "/usr/share/ogvm-firmware/firmware.raucb"
 
-// bakedFirmware is BakedFirmware; tests replace it.
-var bakedFirmware = BakedFirmware
+// bakedFirmware is BakedFirmware, and mountedFirmware where a bundle may be
+// mounted, a file or a folder; tests replace them.
+var (
+	bakedFirmware   = BakedFirmware
+	mountedFirmware = []string{"/firmware.raucb", "/firmware"}
+)
 
-// firmware returns the bundle to prepare a VM from: OGVM_FIRMWARE, else the
-// image's own. In a firmware image, OGVM_FIRMWARE may only name the same
-// bundle.
-func (r *runner) firmware() (string, error) {
-	set := r.settings.Firmware
-	if set != "" {
-		var err error
-		if set, err = r.settings.FirmwareFile(); err != nil {
-			return "", err
+// firmware returns the bundle to create a VM from, and the place it is at:
+// OGVM_FIRMWARE, else the image's own bundle, else the first place in
+// mountedFirmware that is there (see findBundle). In a firmware image, the
+// others may only hold the same bundle.
+func (r *runner) firmware() (path, place string, err error) {
+	var places []string
+	if r.settings.Firmware != "" {
+		places = append(places, r.settings.Firmware)
+	}
+	for _, p := range mountedFirmware {
+		if _, err := os.Lstat(p); err == nil && !slices.Contains(places, p) {
+			places = append(places, p)
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", "", err
 		}
 	}
 	if _, err := os.Lstat(bakedFirmware); errors.Is(err, os.ErrNotExist) {
-		if set == "" {
-			return "", fmt.Errorf("%s is empty: set %s to the firmware bundle (.raucb) to create a VM", r.dir, config.EnvFirmware)
+		if len(places) == 0 {
+			return "", "", fmt.Errorf("%s is empty, and there is no firmware bundle to create a VM from: mount one at %s, such as with -v ./FILE.raucb:%s (see Firmware in ogvm's README)",
+				r.dir, mountedFirmware[0], mountedFirmware[0])
 		}
-		return set, nil
+		path, err := findBundle(places[0])
+		return path, places[0], r.firmwareError(places[0], err)
 	} else if err != nil {
-		return "", err
+		return "", "", err
 	}
-	if set == "" {
-		return bakedFirmware, nil
+	if len(places) == 0 {
+		return bakedFirmware, bakedFirmware, nil
 	}
 	baked, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", firmwareSource(bakedFirmware), err)
+		return "", "", r.firmwareError(bakedFirmware, err)
 	}
-	other, _, err := fsutil.HashRegular(set, bundle.MaxBytes)
-	if err != nil {
-		return "", fmt.Errorf("%s: %w", config.EnvFirmware, err)
-	}
-	if other != baked {
-		return "", fmt.Errorf("%s names another bundle than this image's own (%s): unset it, or use an image without firmware", config.EnvFirmware, bakedFirmware)
+	for _, place := range places {
+		sum, err := r.hashFirmware(place)
+		switch {
+		case err != nil:
+			return "", "", err
+		case sum == baked:
+		case place == r.settings.Firmware:
+			return "", "", fmt.Errorf("%s names another bundle than this image's own (%s): unset it, or use an image without firmware", config.EnvFirmware, bakedFirmware)
+		default:
+			return "", "", fmt.Errorf("%s holds another bundle than this image's own (%s): mount nothing there, or use an image without firmware", place, bakedFirmware)
+		}
 	}
 	// The image's own, which cannot change, is the one used.
-	return bakedFirmware, nil
+	return bakedFirmware, bakedFirmware, nil
 }
 
-// firmwareSource names where the bundle at path came from, for errors.
-func firmwareSource(path string) string {
-	if path == bakedFirmware {
-		return "the image's firmware bundle"
+// hashFirmware returns the SHA-256 of the bundle at place (see findBundle).
+func (r *runner) hashFirmware(place string) (string, error) {
+	path, err := findBundle(place)
+	if err != nil {
+		return "", r.firmwareError(place, err)
 	}
-	return config.EnvFirmware
+	sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
+	return sum, r.firmwareError(place, err)
+}
+
+// findBundle returns the bundle at path, with symlinks resolved: path
+// itself, or the one .raucb file in the folder it names, perhaps in a
+// subfolder; hidden files and folders do not count. A path that is not
+// there is left for opening it to report.
+func findBundle(path string) (string, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		if _, lerr := os.Lstat(path); lerr != nil {
+			return path, nil
+		}
+		// A dangling or looping symlink.
+		return "", err
+	}
+	if info, err := os.Stat(resolved); err != nil || !info.IsDir() {
+		return resolved, err
+	}
+	var bundles, others []string
+	var found string
+	err = filepath.WalkDir(resolved, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || p == resolved {
+			return err
+		}
+		if strings.HasPrefix(d.Name(), ".") && d.IsDir() {
+			return fs.SkipDir
+		}
+		if strings.HasPrefix(d.Name(), ".") || d.IsDir() {
+			return nil
+		}
+		// name is only for messages: path, as given, may not lead to p.
+		name := filepath.Join(path, strings.TrimPrefix(p, resolved+string(filepath.Separator)))
+		if strings.HasSuffix(d.Name(), ".raucb") {
+			bundles = append(bundles, name)
+			found = p
+		} else {
+			others = append(others, name)
+		}
+		return nil
+	})
+	switch {
+	case err != nil:
+		return "", err
+	case len(bundles) == 1:
+		return filepath.EvalSymlinks(found)
+	case len(bundles) > 1:
+		return "", fmt.Errorf("%s holds %d firmware bundles (.raucb files), %s: keep only one there, or set %s to the one to use",
+			path, len(bundles), strings.Join(bundles, ", "), config.EnvFirmware)
+	case len(others) == 0 && strings.HasSuffix(path, ".raucb"):
+		return "", fmt.Errorf("%s is an empty folder, not a firmware bundle: the path given with -v is probably wrong. "+
+			"Where a path is not there, Docker mounts an empty folder instead, and where it has no /, a new volume (write ./FILE.raucb for a file in the current folder)", path)
+	case len(others) == 0:
+		return "", fmt.Errorf("%s holds no firmware bundle (.raucb file): it is empty", path)
+	case len(others) > 5:
+		others = append(others[:5], fmt.Sprintf("and %d more", len(others)-5))
+	}
+	return "", fmt.Errorf("%s holds no firmware bundle (.raucb file), only %s", path, strings.Join(others, ", "))
+}
+
+// firmwareError says which bundle err, from finding or reading the one at
+// place, is about, where err does not name it, and what to do about a
+// bundle ogvm may not read.
+func (r *runner) firmwareError(place string, err error) error {
+	if err == nil {
+		return nil
+	}
+	switch place {
+	case r.settings.Firmware:
+		err = fmt.Errorf("%s: %w", config.EnvFirmware, err)
+	case bakedFirmware:
+		err = fmt.Errorf("the image's firmware bundle: %w", err)
+	}
+	if errors.Is(err, fs.ErrPermission) {
+		err = fmt.Errorf("%w; ogvm reads the firmware as UID %d, so make it readable by that user, such as with chmod a+r (a+rx for a folder)", err, os.Getuid())
+	}
+	return err
 }

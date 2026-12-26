@@ -39,7 +39,6 @@ topology:
       devices: [/dev/kvm]
       env:
         OGVM_MODEL: OM2248-10G
-        OGVM_FIRMWARE: /firmware.raucb
         OGVM_MEMORY: "4096"
       binds:
         - __clabDir__/consoles:/consoles

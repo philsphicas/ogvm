@@ -106,9 +106,13 @@ jobs:
           test "$(docker run --rm ogvm:ci version)" = "$(printf 'ogvm %s\ncommit %s' "$VERSION" "$GITHUB_SHA")"
           # The release lists the image's OS packages this way.
           docker run --rm --entrypoint rpm ogvm:ci -qa --qf '%{NAME} %{EPOCHNUM}:%{VERSION}-%{RELEASE} %{ARCH}\n' | grep -q '^swtpm '
-          # Without a model, an empty VM directory is refused with advice.
+          # Without firmware, an empty VM directory is refused with advice.
           if docker run --rm ogvm:ci run 2>err.txt; then exit 1; fi
-          grep 'set OGVM_MODEL' err.txt
+          grep 'mount one at /firmware.raucb' err.txt
+          # A bundle given with -v that is not there: Docker mounts an
+          # empty folder instead, which ogvm explains.
+          if docker run --rm -v "$RUNNER_TEMP/missing.raucb:/firmware.raucb" ogvm:ci 2>err.txt; then exit 1; fi
+          grep '/firmware.raucb is an empty folder, not a firmware bundle' err.txt
           # Without firmware, preparation gets as far as the bundle: the
           # image's assets and disk tools check out.
           if docker run --rm -e OGVM_MODEL=OM2248-10G -e OGVM_FIRMWARE=/missing.raucb ogvm:ci 2>err.txt; then exit 1; fi

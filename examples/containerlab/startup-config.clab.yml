@@ -32,7 +32,6 @@ topology:
       cap-add: [NET_ADMIN]
       env:
         OGVM_MODEL: OM2248-10G
-        OGVM_FIRMWARE: /firmware.raucb
         OGVM_MEMORY: "4096"
         OGVM_STARTUP_CONFIG: /startup-config.cfg
       binds:

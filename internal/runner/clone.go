@@ -98,7 +98,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if _, err := os.Lstat(bakedFirmware); err == nil {
 		sum, _, err := fsutil.HashRegular(bakedFirmware, bundle.MaxBytes)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", firmwareSource(bakedFirmware), err)
+			return nil, r.firmwareError(bakedFirmware, err)
 		}
 		if sum != golden.Firmware.BundleSHA256 {
 			return nil, fmt.Errorf("the golden image %s was made from another bundle (firmware %s) than this image's own (%s); use an image without firmware, or this image's own golden image",
@@ -108,13 +108,9 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		return nil, err
 	}
 	if s.Firmware != "" {
-		path, err := s.FirmwareFile()
+		sum, err := r.hashFirmware(s.Firmware)
 		if err != nil {
 			return nil, err
-		}
-		sum, _, err := fsutil.HashRegular(path, bundle.MaxBytes)
-		if err != nil {
-			return nil, fmt.Errorf("%s: %w", config.EnvFirmware, err)
 		}
 		if sum != golden.Firmware.BundleSHA256 {
 			return nil, fmt.Errorf("%s names a different bundle from the one the golden image %s was made from (firmware %s); unset %s",

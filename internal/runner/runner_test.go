@@ -767,63 +767,98 @@ func TestEachPlatformUsesItsQEMU(t *testing.T) {
 }
 
 func TestFirmware(t *testing.T) {
-	dir := t.TempDir()
-	write := func(name, data string) string {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+	savedBaked, savedMounted := bakedFirmware, mountedFirmware
+	t.Cleanup(func() { bakedFirmware, mountedFirmware = savedBaked, savedMounted })
+	others := map[string]string{}
+	for _, name := range strings.Split("abcdefg", "") {
+		others["firmware/"+name+".txt"] = ""
+	}
+	for what, tc := range map[string]struct {
+		// files are made in a new folder, where baked.raucb is the image's
+		// bundle and firmware.raucb and firmware are mounted. A name
+		// ending in / is a folder; data starting with -> is a symlink.
+		files map[string]string
+		env   string // OGVM_FIRMWARE
+		baked string // the image's bundle, if any
+		// want is the bundle found, and place where; or err the error.
+		want, place, err string
+	}{
+		"none":                         {err: "there is no firmware bundle to create a VM from: mount one at "},
+		"OGVM_FIRMWARE first":          {files: map[string]string{"given.raucb": "a", "firmware.raucb": "b"}, env: "given.raucb", want: "given.raucb", place: "given.raucb"},
+		"OGVM_FIRMWARE, not there":     {env: "gone.raucb", want: "gone.raucb", place: "gone.raucb"},
+		"OGVM_FIRMWARE, a symlink":     {files: map[string]string{"given.raucb": "a", "link.raucb": "->given.raucb"}, env: "link.raucb", want: "given.raucb", place: "link.raucb"},
+		"OGVM_FIRMWARE, dangling":      {files: map[string]string{"link.raucb": "->gone.raucb"}, env: "link.raucb", err: "gone.raucb: no such file"},
+		"OGVM_FIRMWARE, a folder":      {files: map[string]string{"fw/nos/a.raucb": "a", "fw/readme.txt": "", "fw/.b.raucb": "b", "fw/.old/c.raucb": "c"}, env: "fw", want: "fw/nos/a.raucb", place: "fw"},
+		"OGVM_FIRMWARE, .. past link":  {files: map[string]string{"real/sub/": "", "real/fw/a.raucb": "a", "fw/a.raucb": "b", "link": "->real/sub"}, env: "link/../fw", want: "real/fw/a.raucb", place: "link/../fw"},
+		"/firmware.raucb first":        {files: map[string]string{"firmware.raucb": "a", "firmware/b.raucb": "b"}, want: "firmware.raucb", place: "firmware.raucb"},
+		"/firmware":                    {files: map[string]string{"firmware/nos/b.raucb": "b"}, want: "firmware/nos/b.raucb", place: "firmware"},
+		"a missing file given with -v": {files: map[string]string{"firmware.raucb/": ""}, err: "firmware.raucb is an empty folder, not a firmware bundle: the path given with -v is probably wrong"},
+		"an image at /firmware.raucb":  {files: map[string]string{"firmware.raucb/b.raucb": "b"}, want: "firmware.raucb/b.raucb", place: "firmware.raucb"},
+		"an empty folder":              {files: map[string]string{"firmware/": ""}, err: "firmware holds no firmware bundle (.raucb file): it is empty"},
+		"a folder of other files":      {files: others, err: "firmware/e.txt, and 2 more"},
+		"a folder of two":              {files: map[string]string{"firmware/a.raucb": "a", "firmware/b/c.raucb": "c"}, err: "firmware holds 2 firmware bundles (.raucb files), "},
+		"the image's":                  {baked: "a", want: "baked.raucb", place: "baked.raucb"},
+		"the image's, given again":     {files: map[string]string{"given.raucb": "a", "firmware/a.raucb": "a"}, env: "given.raucb", baked: "a", want: "baked.raucb", place: "baked.raucb"},
+		"the image's, another given":   {files: map[string]string{"given.raucb": "b"}, env: "given.raucb", baked: "a", err: "OGVM_FIRMWARE names another bundle than this image's own"},
+		"the image's, another mounted": {files: map[string]string{"firmware.raucb": "b"}, baked: "a", err: "firmware.raucb holds another bundle than this image's own"},
+		"the image's, unreadable":      {files: map[string]string{"baked.raucb/": "", "given.raucb": "a"}, env: "given.raucb", err: "the image's firmware bundle: "},
+	} {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
 			t.Fatal(err)
 		}
-		return path
+		if tc.baked != "" {
+			tc.files = maps.Clone(tc.files)
+			if tc.files == nil {
+				tc.files = map[string]string{}
+			}
+			tc.files["baked.raucb"] = tc.baked
+		}
+		for name, data := range tc.files {
+			path := filepath.Join(root, name)
+			var err error
+			switch {
+			case strings.HasSuffix(name, "/"):
+				err = os.MkdirAll(path, 0o755)
+			case strings.HasPrefix(data, "->"):
+				err = os.Symlink(filepath.Join(root, data[2:]), path)
+			default:
+				writeFile(t, path, []byte(data), 0o644)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		bakedFirmware = filepath.Join(root, "baked.raucb")
+		mountedFirmware = []string{filepath.Join(root, "firmware.raucb"), filepath.Join(root, "firmware")}
+		env := map[string]string{}
+		if tc.env != "" {
+			// Not filepath.Join, which would clean a .. away.
+			env[config.EnvFirmware] = root + "/" + tc.env
+		}
+		r, _ := testRunner(t, env)
+		got, place, err := r.firmware()
+		if tc.err != "" {
+			if err == nil || !strings.Contains(err.Error(), tc.err) {
+				t.Errorf("%s: got %v, want %q", what, err, tc.err)
+			}
+		} else if err != nil || got != filepath.Join(root, tc.want) || place != root+"/"+tc.place {
+			t.Errorf("%s: got %s at %s, %v", what, got, place, err)
+		}
 	}
-	saved := bakedFirmware
-	t.Cleanup(func() { bakedFirmware = saved })
-	bakedFirmware = filepath.Join(dir, "missing")
-	given := write("given.raucb", "bundle")
-	// Without a bundle in the image, OGVM_FIRMWARE is needed.
-	r, _ := testRunner(t, map[string]string{})
-	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), config.EnvFirmware) {
-		t.Fatalf("no bundle: %v", err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
-	if got, err := r.firmware(); err != nil || got != given {
-		t.Fatal(got, err)
-	}
-	// A symlink to one is followed.
-	link := filepath.Join(dir, "link.raucb")
-	if err := os.Symlink(given, link); err != nil {
-		t.Fatal(err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvFirmware: link})
-	if got, err := r.firmware(); err != nil || got != given {
-		t.Fatalf("a symlink: %v %v", got, err)
-	}
-	// A dangling one says what is wrong with it.
-	dangling := filepath.Join(dir, "dangling.raucb")
-	if err := os.Symlink(filepath.Join(dir, "gone.raucb"), dangling); err != nil {
-		t.Fatal(err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvFirmware: dangling})
-	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "no such file") {
-		t.Fatalf("a dangling symlink: %v", err)
-	}
-	// With one, it is the default, and OGVM_FIRMWARE may name only it.
-	bakedFirmware = write("baked.raucb", "bundle")
-	r, _ = testRunner(t, map[string]string{})
-	if got, err := r.firmware(); err != nil || got != bakedFirmware {
-		t.Fatal(got, err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvFirmware: given})
-	if got, err := r.firmware(); err != nil || got != bakedFirmware {
-		t.Fatalf("the same bundle: %v %v", got, err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvFirmware: write("other.raucb", "other")})
-	if _, err := r.firmware(); err == nil || !strings.Contains(err.Error(), "another bundle") {
-		t.Fatalf("another bundle: %v", err)
-	}
-	// An unreadable bundle in the image is named as the image's.
-	bakedFirmware = dir
-	if _, err := r.firmware(); err == nil || !strings.HasPrefix(err.Error(), "the image's firmware bundle: ") {
-		t.Fatalf("unreadable image bundle: %v", err)
+	// A folder ogvm may not read says so, and what to do.
+	if os.Getuid() != 0 {
+		dir := t.TempDir()
+		bakedFirmware, mountedFirmware = filepath.Join(dir, "baked.raucb"), nil
+		fw := filepath.Join(dir, "fw")
+		if err := os.Mkdir(fw, 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(fw, 0o755) })
+		r, _ := testRunner(t, map[string]string{config.EnvFirmware: fw})
+		if _, _, err := r.firmware(); err == nil || !strings.HasPrefix(err.Error(), "OGVM_FIRMWARE: ") || !strings.Contains(err.Error(), "chmod a+r") {
+			t.Errorf("unreadable: %v", err)
+		}
 	}
 }
 
