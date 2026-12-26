@@ -30,7 +30,10 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-          go test -race ./...
+          # internal/disk and internal/runner take 5 to 8.5 minutes each on
+          # GitHub's runners, and longer on a slow one. By default, go test
+          # stops a package after 10.
+          go test -race -timeout 20m ./...
       - name: Container link plumbing (as root, in network namespaces of its own)
         run: |
           go test -c -o netwire.test ./internal/netwire
