@@ -12,6 +12,9 @@ factory_password() {
 	grep -q '^root:[^:]*:0:' /etc/shadow
 }
 
+# On a slow boot ogvm nudges the quiet console with a blank line.
+# Discard queued lines before the first prompt so it isn't printed twice.
+while read -r -t 0 _; do read -r _; done
 first=true
 while :; do
 	stty echo
