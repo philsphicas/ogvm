@@ -1,11 +1,30 @@
 #!/bin/sh
-# Read just the fields in examples/containerlab/startup-config.cfg as data.
-# Never source the file or execute commands in it.
+# Read the USB root password or examples/containerlab/startup-config.cfg
+# as data. Never source the file or execute commands in it.
 set -eu
 config=$1
 field() {
-	awk -F'"' -v key="  $1=" '$1 == key {print $2; n++} END {exit n != 1}' "$config"
+	awk -F'"' -v key="$1=" '{sub(/^[[:space:]]*/, "", $1)} $1 == key {print $2; n++} END {exit n != 1}' "$config"
 }
+
+user() {
+	test "$(field "users[$1].username")" = "$2"
+	hash=$(field "users[$1].hashed_password")
+	case "$hash" in
+		'$6$'?*'$'?*) ;;
+		*) echo "Expected a SHA-512 crypt password for $2" >&2; exit 1 ;;
+	esac
+	now=$(date +%s)
+	printf '%s:%s:%s:0:99999:7:::\n' "$2" "$hash" "$((now / 86400))"
+}
+
+# A setup script can set just root's password before the first login.
+if [ "$(awk '$1 == "ogcli" {print $2, $3}' "$config")" = 'merge users' ]; then
+	user 0 root >/etc/shadow.new
+	awk -F: '$1 != "root"' /etc/shadow >>/etc/shadow.new
+	mv /etc/shadow.new /etc/shadow
+	exit 0
+fi
 
 enabled=$(sed -n 's/^  enabled=//p' "$config")
 case "$enabled" in
@@ -13,14 +32,12 @@ case "$enabled" in
 	*) echo 'Error detected during IMPORT operation: expected a boolean'; exit 1 ;;
 esac
 for i in 0 1; do
-	name=$(field "users[$i].username")
-	hash=$(field "users[$i].hashed_password")
-	case "$i:$name" in 0:root|1:operator) ;; *) exit 1 ;; esac
+	if [ "$i" = 0 ]; then name=root; else name=operator; fi
 	if ! grep -Fqx "  users[$i].enabled=true" "$config"; then
 		echo "Expected an enabled $name account" >&2
 		exit 1
 	fi
-	printf '%s:%s:1:0:99999:7:::\n' "$name" "$hash"
+	user "$i" "$name"
 done >/etc/shadow.new
 port=$(field 'conns[0].physif')
 test "$port" = net1
@@ -30,12 +47,16 @@ mask=$(field 'conns[0].ipv4_static_settings.netmask')
 ogcli create conn "mode=\"$mode\"" "physif=\"$port\"" \
 	"ipv4_static_settings.address=\"$address\"" "ipv4_static_settings.netmask=\"$mask\""
 if grep -q '^# fixture: interrupt$' "$config" && [ ! -f /tmp/restored ]; then
-	# A second create will fail unless ogvm restores the saved configuration.
+	# A console retry restores the snapshot. A USB retry has a fresh disk
+	# and the same stick, so the test plugs in net2 to let it finish.
 	sync
 	echo 'Fixture: first address imported' >/dev/console
-	sleep 90
-	exit 1
+	left=90
+	until [ "$(cat /sys/class/net/net2/carrier)" = 1 ]; do
+		if [ "$left" = 0 ]; then echo 'Fixture: timed out waiting for net2' >&2; exit 1; fi
+		sleep 1
+		left=$((left - 1))
+	done
 fi
 echo "$enabled" >/etc/lldp
 mv /etc/shadow.new /etc/shadow
-sync

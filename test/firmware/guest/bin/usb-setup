@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+
+unconfigured() {
+	[ ! -e /etc/configured ] && grep -q '^root:[^:]*:0:' /etc/shadow
+}
+
+run_script() (
+	cd /tmp/usb
+	[ -f manifest.og ] && [ ! -L manifest.og ] || exit 0
+	script=$(sed -n 's/^script=//p' manifest.og | tr -d '\r')
+	case "$script" in ''|*/*) exit 0 ;; esac
+	if [ ! -f "$script" ] || [ -L "$script" ]; then
+		echo 'Fixture: USB script not found' >&2
+		exit 0
+	fi
+	flock 3
+	unconfigured || exit 0
+	printf '\n'
+	sh "./$script" 3>&- || echo "Fixture: USB script exited $?" >&2
+	: >/etc/configured
+	sync
+)
+
+# Only whole USB disks, never the OM's SATA disk or a partition on the
+# stick. A different stick can appear under the same name.
+mkdir /tmp/usb
+last=
+while unconfigured; do
+	for node in /sys/block/sd*; do
+		dev=/dev/${node##*/}
+		[ -b "$dev" ] || continue
+		case "$(readlink "$node")" in */usb[0-9]*/*) ;; *) continue ;; esac
+		seq=$(cat "$node/diskseq") || continue
+		[ "$seq" != "$last" ] || continue
+		last=$seq
+		# ogvm unplugs the stick on the script's last message, before
+		# we can unmount it. Mount a read-only copy in RAM instead.
+		if dd if="$dev" of=/tmp/stick.img bs=1M status=none &&
+			mount -t ext4,vfat -o loop,ro,nodev,nosuid /tmp/stick.img /tmp/usb; then
+			run_script 3>/tmp/setup.lock
+			umount /tmp/usb
+		fi
+		rm -f /tmp/stick.img
+		[ ! -e /etc/configured ] || exit 0
+	done
+	sleep 1
+done
