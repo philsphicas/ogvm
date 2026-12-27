@@ -87,8 +87,9 @@ func firmware(arch, version string) []string {
 }
 
 const (
-	password = "GuestDemo123"
-	prompt   = "root@fixture-lab:~# "
+	password     = "GuestDemo123"
+	prompt       = "root@fixture-lab:~# "
+	guestTimeout = 3 * time.Minute
 )
 
 type guest struct {
@@ -142,7 +143,7 @@ func (g guest) metadata(t *testing.T) *vmdir.VM {
 func (g guest) wait(t *testing.T, previous, what string, ready func(*vmdir.Status) bool) *vmdir.Status {
 	t.Helper()
 	var last *vmdir.Status
-	for end := time.Now().Add(3 * time.Minute); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+	for end := time.Now().Add(guestTimeout); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
 		s, err := vmdir.ReadStatus(g.dir(t))
 		if errors.Is(err, os.ErrNotExist) {
 			continue

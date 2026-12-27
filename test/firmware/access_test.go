@@ -39,7 +39,6 @@ var listening = regexp.MustCompile(`(?m)^\s*\d+:\s+\S+:(01BB|0016)\s+\S+\s+0A\s`
 
 func (g guest) checkClosed(t *testing.T, until func(*vmdir.Status) bool, published ...string) {
 	t.Helper()
-	g.wait(t, "", "guest boot", func(*vmdir.Status) bool { return true })
 	pid := docker(t, "inspect", "-f", "{{.State.Pid}}", g.id)
 	tables, err := os.OpenRoot("/proc/" + pid + "/net")
 	if err != nil {
@@ -51,38 +50,60 @@ func (g guest) checkClosed(t *testing.T, until func(*vmdir.Status) bool, publish
 		}
 	}()
 	checked := false
-	for end := time.Now().Add(time.Minute); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
-		var reply string
+	for end := time.Now().Add(guestTimeout); time.Now().Before(end); time.Sleep(200 * time.Millisecond) {
+		// Watch from container startup, even before the first status file.
+		// Read status immediately after the sockets: the runner publishes
+		// provisioning complete before opening either listener.
+		tcp, err4 := tables.ReadFile("tcp")
+		tcp6, err6 := tables.ReadFile("tcp6")
+		s, raw, err := vmdir.ReadStatusData(g.data)
+		if err != nil && (checked || until == nil || !errors.Is(err, os.ErrNotExist)) {
+			t.Fatal(err)
+		}
+		running := s != nil && s.State == vmdir.StateRunning
+		stopped := s != nil && s.State == vmdir.StateStopped
+		done := until != nil && (running || stopped) && until(s)
+		// A stopped golden maker can lose its /proc entries during a read,
+		// but any listener or access field we did observe is still a failure.
+		if (stopped || !done) && (bytes.Contains(raw, []byte(`"access":`)) || listening.Match(tcp) || listening.Match(tcp6)) {
+			t.Fatalf("unexpected access or listener: %s\n%s%s", raw, tcp, tcp6)
+		}
+		if stopped && errors.Is(err4, os.ErrNotExist) {
+			err4 = nil
+		}
+		if err4 != nil || (err6 != nil && !errors.Is(err6, os.ErrNotExist)) {
+			t.Fatalf("reading TCP listeners: %v, %v", err4, err6)
+		}
+		if s != nil && (s.State == vmdir.StateFailed || s.ProvisioningState == vmdir.ProvisioningFailed || (stopped && !done)) {
+			t.Fatalf("guest failed or stopped unexpectedly: %s", raw)
+		}
+		if until == nil {
+			return
+		}
 		for _, address := range published {
+			if done {
+				break
+			}
 			c, line, _ := probe(address)
 			if c != nil {
 				c.Close()
 			}
-			reply += line
+			if line != "" {
+				// Setup may have finished while this probe was in flight.
+				after, err := vmdir.ReadStatus(g.data)
+				if err != nil || after.State != vmdir.StateRunning || !until(after) {
+					t.Fatalf("unexpected reply from %s: %q (status: %+v, %v)", address, line, after, err)
+				}
+				done = true
+			}
 		}
-		tcp, err4 := tables.ReadFile("tcp")
-		tcp6, err6 := tables.ReadFile("tcp6")
-		// Setup may have finished or the golden maker exited during the read.
-		s, raw, err := vmdir.ReadStatusData(g.data)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if until != nil && until(s) {
+		if done {
 			if !checked {
 				t.Fatal("missed the interval with both ports closed")
 			}
 			return
 		}
-		if err4 != nil || (err6 != nil && !errors.Is(err6, os.ErrNotExist)) {
-			t.Fatalf("reading TCP listeners: %v, %v", err4, err6)
-		}
-		if reply != "" || bytes.Contains(raw, []byte(`"access":`)) || listening.Match(tcp) || listening.Match(tcp6) {
-			t.Fatalf("unexpected access, listener or reply %q: %s\n%s%s", reply, raw, tcp, tcp6)
-		}
-		if until == nil {
-			return
-		}
-		checked = true
+		checked = checked || running
 	}
 	t.Fatal("timed out watching closed ports")
 }
