@@ -4,6 +4,46 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.4.0
+
+**Trying out an Opengear now takes one command.** In the folder with the firmware, run this with the name of your file:
+
+```sh
+docker run -d --name og1 --hostname og1 -p 8443:443 -p 2222:22 --device /dev/kvm \
+  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
+  ghcr.io/philsphicas/ogvm:0.4.0
+```
+
+After about 2½ minutes, the web GUI is at `https://localhost:8443`, and `ssh -p 2222 root@localhost` works too. Sign in as `root` with the password `Opengear1`. Anyone who can reach your computer can sign in like this too; the [quick start](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#quick-start) says how to prevent that.
+
+ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p` is enough to reach them. `OGVM_FIRMWARE` and `OGVM_MODEL` are no longer needed: ogvm finds the firmware at `/firmware.raucb` or in the folder `/firmware`, and creates the largest model for it, here an OM2248-10G. With a CM81xx file, you get a CM8148-10G and can leave out `--device /dev/kvm`.
+
+**Deleting a container now deletes the Opengear in it,** unless a volume or folder is mounted at `/data`. Until now, Docker put the Opengear into a volume with a random name, which stayed behind. Stopping and starting the container still keeps it. See [Keeping a VM](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm).
+
+**ogvm now comes only as a container image.** Releases no longer contain the program as a separate file.
+
+### Also new
+
+- The README shows how to build an image with a VM that has already finished its first boot. In a test, containers from such an image were ready after about 1½ minutes instead of 2½, and they don't need the firmware file. See [Golden images](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#golden-images).
+- You can mount an image that holds only the firmware, without building anything. This worked with Docker Engine 29, but not with 27. See [Mounting an image directly](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#mounting-an-image-directly).
+
+### Before you upgrade
+
+**Coming from a version before 0.3.0?** Then please read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0) first.
+
+**Labs in containerlab need no changes.** All ports of an Opengear stay free for its cables, and you reach it as before. Only our example labs differ: they no longer mount a folder at `/data`, so `containerlab destroy` deletes their Opengears.
+
+**All other containers now offer the web GUI and SSH on their ports 443 and 22,** also for an existing VM, unless you run them without `--user` and with either `--privileged` or both `NET_ADMIN` and `/dev/net/tun`. Other containers on the same Docker network can reach these ports even without `-p`. So if the root password is still `Opengear1` or `default`, change it before you upgrade. For new VMs, you can set it with `OGVM_ROOT_PASSWORD`.
+
+Whether your VM continues in a new container depends on how you ran it:
+
+- **With a volume or folder at `/data`:** it continues, as before, if the new container has the same mounts.
+- **With `docker run`, but nothing mounted at `/data`:** a new container gets a new VM, as before. To keep the old VM, [copy it out of its container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) before you delete that.
+- **With Docker Compose, but nothing mounted at `/data`:** until now, Compose passed the VM on when it replaced the container. With 0.4.0, a new container gets a new VM. So before you change the version, copy the old VM in the same way into a folder next to your `compose.yaml` (`docker compose ps -a` shows the container's name), and add that folder to the `volumes` of the service, for example `./og1-data:/data`. Without a mount, the VM is deleted for good whenever `docker compose up -d` replaces a container of 0.4.0, for example because you have changed `OGVM_MEMORY`.
+- **With the separate program:** run the container image with the VM's folder at `/data`. The folder and everything in it must belong to UID 1000. To reach the web GUI and SSH, use `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead of `OGVM_NETn_LINK`. For other links, see [Links in the container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#links-in-the-container).
+
+**If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it.
+
 ## 0.3.2
 
 **Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, restart much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, it took especially long until such a VM could be reached over SSH from another network, because the firmware's connection manager kept exceeding its own time limits. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:

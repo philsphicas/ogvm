@@ -596,7 +596,9 @@ ogvm keeps the VM in `/data`, and what is there decides how long the VM lasts:
 
 - **Nothing mounted at `/data`:** the VM is kept in the container. It lasts through
   `docker stop`, `docker start` and `docker restart`, and removing the container
-  (`docker rm`, or `containerlab destroy`) deletes it. A new container starts a new VM.
+  (`docker rm`, or `containerlab destroy`) deletes it. So does `docker compose up -d` when
+  it replaces the container because the service has changed, even if only `OGVM_MEMORY` has.
+  A new container starts a new VM.
 - **A volume or a folder mounted at `/data`:** the VM is kept there, outside the
   container. A new container with the same mount continues the same VM, with the same
   identity, without repeating first-boot provisioning:
