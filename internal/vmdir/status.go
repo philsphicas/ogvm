@@ -132,11 +132,18 @@ type Access struct {
 	User  string `json:"user"`
 	// InitialPassword is only ever the factory password, never a user's.
 	InitialPassword string `json:"initial_password,omitempty"`
+	// A user-supplied script may still be running when the ports open.
+	USBManifest bool `json:"usb_manifest,omitempty"`
 }
 
 func (a Access) Login() string {
 	login := "sign in as " + a.User
-	if a.InitialPassword != "" {
+	if a.USBManifest {
+		login += " after any script on your USB stick finishes"
+		if a.InitialPassword != "" {
+			login += " (unless you or the script set a password, use " + a.InitialPassword + " and choose a new one when prompted)"
+		}
+	} else if a.InitialPassword != "" {
 		login += " (if you haven't changed the password yet, use " + a.InitialPassword + " and choose a new one when prompted)"
 	}
 	return login

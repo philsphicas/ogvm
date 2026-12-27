@@ -216,7 +216,7 @@ func fakeQEMU(args []string) int {
 		case "query-name":
 			result = map[string]string{"name": name}
 		case "device_add", "device_del":
-			logf("%s on boot %d", request.Execute, n+1)
+			logf("%s on boot %d: %s", request.Execute, n+1, request.Arguments)
 			if request.Execute == "device_del" && boot.ResetOnUnplug {
 				shutdown("guest-reset")
 			}
@@ -710,6 +710,38 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 func pendingSetup(vm *vmdir.VM) {
 	vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
 	vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
+}
+
+func TestMountedUSBWaitsForSetup(t *testing.T) {
+	saved, warning := containerUSB, promptWarning
+	t.Cleanup(func() { containerUSB, promptWarning = saved, warning })
+	containerUSB, promptWarning = t.TempDir(), 30*time.Millisecond
+	const plugged = "plugged in the USB stick from /usb"
+	// No stick during a slow first boot. Then wait for automatic setup
+	// to finish. On a later boot the console may have been disabled.
+	dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
+		fakeBoot{Say: kernelSays, WaitFor: "still waiting for the Opengear's login prompt", Write: true},
+		fakeBoot{Say: "om2248-10g login: \nogvm-0123456789abcdef01234567 complete\n", WaitFor: plugged, MarkGood: true},
+		fakeBoot{Say: kernelSays, WaitFor: plugged, Poweroff: true})
+	before, after, unplugged := strings.Cut(qemu, "device_del on boot 2")
+	if err != nil || !unplugged || strings.Contains(before, "device_add on boot 1") || strings.Count(before, "device_add") != 1 ||
+		!strings.Contains(before, `"drive":"setup"`) || strings.Count(after, `"drive":"stick"`) != 2 ||
+		strings.Count(log, plugged) != 2 || strings.Count(log, "no console login prompt on this boot") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if copies, err := filepath.Glob(filepath.Join(dir, vmdir.TmpDir, "boot-usb-*")); err != nil || len(copies) != 0 {
+		t.Fatalf("left USB copies: %v, %v", copies, err)
+	}
+
+	// A failed setup can leave the slot unmarked. A later boot still
+	// gets the data stick, but must not open the forwarded ports.
+	_, log, qemu, err = fakeRun(t, fresh, func(vm *vmdir.VM) {
+		pendingSetup(vm)
+		vm.Provisioning.Failure = "import refused"
+	}, fakeBoot{Say: kernelSays, WaitFor: plugged, Poweroff: true})
+	if err != nil || !strings.Contains(qemu, `"drive":"stick"`) || strings.Contains(log, "cannot listen on container port") {
+		t.Fatalf("after setup failure: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
 }
 
 func TestSetupReplyAtShutdown(t *testing.T) {

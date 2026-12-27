@@ -115,18 +115,20 @@ func TestArgsSerialSockets(t *testing.T) {
 	}
 }
 
-func TestSetupDriveWaitsForHotplug(t *testing.T) {
+func TestUSBDrivesWaitForHotplug(t *testing.T) {
 	m := testMachine(t)
 	m.Setup = "/data/tmp/first-boot/setup.img"
+	m.USB = "/data/tmp/boot-usb-123/usb.img"
 	args, err := m.Args()
 	if err != nil {
 		t.Fatal(err)
 	}
 	drivers := strings.Join(option(args, "-device"), " ")
 	drives := option(args, "-drive")
-	if !strings.Contains(drivers, "qemu-xhci") || strings.Contains(drivers, "usb-storage") ||
-		!slices.Contains(drives, "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on") {
-		t.Fatalf("expected a private drive with no USB device at boot: %s, %v", drivers, drives)
+	if strings.Count(drivers, "qemu-xhci") != 1 || strings.Contains(drivers, "usb-storage") ||
+		!slices.Contains(drives, "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on") ||
+		!slices.Contains(drives, "file="+m.USB+",format=raw,if=none,id=stick,werror=report") {
+		t.Fatalf("expected two drives with no USB devices at boot: %s, %v", drivers, drives)
 	}
 }
 

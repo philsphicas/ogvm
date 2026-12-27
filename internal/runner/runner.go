@@ -38,6 +38,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/tool"
+	"github.com/philsphicas/ogvm/internal/usb"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -59,6 +60,7 @@ type runner struct {
 	version  string
 	log      io.Writer
 	settings config.Settings
+	usb      *usb.Folder
 	// golden is a clone's hold on its golden image (vmdir.LockShared),
 	// which the clone's children inherit.
 	golden *os.File
@@ -195,6 +197,7 @@ func Run(ctx context.Context, o Options) (err error) {
 	// read-only), before changing anything: the container's networking
 	// (hello) or the directory (the lock). open checks again under the
 	// lock.
+	var existing *vmdir.VM
 	if state, unexpected, err := vmdir.Inspect(r.dir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	} else if err == nil && state == vmdir.Unrelated {
@@ -212,6 +215,16 @@ func Run(ctx context.Context, o Options) (err error) {
 		if r.settings.GoldenMake && vm.Golden == nil {
 			return goldenMakeOnAVM(r.dir)
 		}
+		existing = vm
+	}
+	if r.usb, err = usb.Inspect(ctx, containerUSB); err != nil {
+		return err
+	}
+	if err := r.checkUSB(existing); err != nil {
+		return err
+	}
+	if err := checkUSBDir(consoles, "console", r.usb); err != nil {
+		return err
 	}
 	r.hello()
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
@@ -336,6 +349,9 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 			return nil, fmt.Errorf("%s clones a golden image into an empty directory, but %s holds a VM that is not a clone; unset %s or use another directory",
 				config.EnvGolden, r.dir, config.EnvGolden)
 		}
+	}
+	if err := r.checkUSB(vm); err != nil {
+		return nil, err
 	}
 	// The directory is ogvm's: clean up after interruptions, and publish.
 	if err := vmdir.CheckTmp(r.dir); err != nil {
@@ -635,6 +651,7 @@ type machine struct {
 	cpus, mem  int
 	rundir     string
 	disk       string
+	usb        string
 	broker     *console.Broker
 	// serialPorts are the serial ports' sockets, or nil if they are empty
 	// jacks.
@@ -784,6 +801,22 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	}
 	if err := vmdir.RemoveRuntimeTemps(m.rundir); err != nil {
 		return err
+	}
+	if r.usb != nil {
+		// Keep this copy across guest reboots, but not container starts.
+		// The boot-* cleanup above also catches a killed runner.
+		work, err := os.MkdirTemp(m.rundir, "boot-usb-")
+		if err != nil {
+			return err
+		}
+		defer func() {
+			if err := os.RemoveAll(work); err != nil {
+				r.logf("warning: removing the copy of /usb: %v", err)
+			}
+		}()
+		if m.usb, err = r.usb.Make(ctx, work); err != nil {
+			return fmt.Errorf("making a USB stick from /usb: %w", err)
+		}
 	}
 	if m.model.Platform == model.CM8100 {
 		if m.deviceTree, err = r.deviceTree(ctx, m); err != nil {
@@ -1159,7 +1192,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return 0, "", err
 		}
 	}
-	machine := qemu.Machine{Name: "ogvm-" + m.vm.ID, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
+	machine := qemu.Machine{Name: "ogvm-" + m.vm.ID, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir, USB: m.usb,
 		Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), SerialSockets: m.serialPorts != nil}
 	setupID := ""
 	if m.vm.Provisioning.Pending() {
@@ -1462,11 +1495,35 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// A disabled console must not lock people out on later boots.
 	canLogin := !m.making && !firstLogin
+	var usbBy <-chan time.Time
+	if m.usb != "" && canLogin {
+		usbBy = time.After(promptWarning)
+	}
+	pendingUSB, noPrompt := m.usb != "", false
 	var access *vmdir.Access
 	ready := false
 	for {
+		// The Opengear gets only one stick at a time. It is safe to plug
+		// in a data-only stick once the setup stick has been removed.
+		if pendingUSB && canLogin && (prompt == nil || noPrompt) {
+			pendingUSB, usbBy = false, nil
+			device := map[string]string{"driver": "usb-storage", "id": "ogvm-usb", "bus": "usb.0", "drive": "stick", "serial": "ogvm-usb"}
+			if _, err := call("device_add", device); err != nil {
+				var refused *qemu.Error
+				if !errors.As(err, &refused) {
+					endQMP(ctx, q)
+					continue
+				}
+				r.logf("warning: could not plug in the USB stick from /usb: %v", err)
+			} else if r.usb.Manifest {
+				r.logf("plugged in the USB stick from /usb; the Opengear decides whether to run your script, and ogvm does not wait for it")
+			} else {
+				r.logf("plugged in the USB stick from /usb")
+			}
+		}
 		if access == nil && canLogin && m.vm.Provisioning.Complete {
 			access = m.access()
+			access.USBManifest = r.usb != nil && r.usb.Manifest
 			if access.Via != "" {
 				stop := r.serveAccess(ctx, access, prompt != nil, call)
 				defer stop()
@@ -1539,6 +1596,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				}
 			}
 			canLogin = true
+		case <-usbBy:
+			r.logf("no console login prompt on this boot; plugging in the USB stick from /usb anyway")
+			noPrompt = true
 		case <-prompt:
 			prompt, deadline = nil, nil
 			if m.vm.AwaitingLogin {

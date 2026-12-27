@@ -21,6 +21,56 @@ func exampleConfig(t *testing.T) string {
 	return regexp.MustCompile(`(?m)^VERSION=.*$`).ReplaceAllString(string(b), `VERSION="1.0.0"`)
 }
 
+func TestUSBManifest(t *testing.T) {
+	if *fixtures == "" {
+		t.Skip("use test/firmware/run.sh")
+	}
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "stick")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const script = `#!/bin/sh
+set -e
+test ! -e setup.sh
+test ! -e lost+found
+ogcli --no-color import ./.config
+ogcli update system/hostname 'hostname="fixture-lab"'
+echo "Finished the user's USB script"
+`
+	for name, text := range map[string]string{"manifest.og": "script=start.sh\n", "start.sh": script, ".config": exampleConfig(t)} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mount := dir + ":/usb:ro"
+	refused(t, "/usb/manifest.og", "-v", mount, "-e", "OGVM_HOSTNAME=lab")
+	// A bind mount can give a subdirectory of the stick another name.
+	nested := filepath.Join(dir, "nested")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "separate folders", "-v", mount, "-v", nested+":/data", "-e", "OGVM_DIR=/data/new")
+	refused(t, "console directory", "-v", mount, "-v", nested+":/consoles")
+	refused(t, "console directory", "-v", mount, "--user", "1000:1000", "-e", "OGVM_CONSOLES=/usb/nested/ports")
+	if err := os.Remove(nested); err != nil {
+		t.Fatalf("VM preparation wrote into the USB folder: %v", err)
+	}
+	args := append(firmware("x86", "1.0.0"), "--network", "none", "-v", mount)
+	g := launch(t, t.TempDir(), args...)
+	// The login prompt does not mean the user's script has finished.
+	g.waitSerial(t, "", "Finished the user's USB script")
+	s := g.wait(t, "", "USB login advice", func(s *vmdir.Status) bool { return s.Access != nil && s.Login != "" })
+	if s.Provisioning != "" || s.ProvisioningState != vmdir.ProvisioningOptedOut ||
+		!s.Access.USBManifest || !strings.Contains(s.Login, "your USB stick") {
+		t.Fatalf("unexpected status for a user's script: %+v", s)
+	}
+	c := g.login(t, "LabRoot-2026")
+	if got := command(t, c, "hostname"); got != "fixture-lab" {
+		t.Fatalf("hostname after USB setup: %s", got)
+	}
+}
+
 func TestStartupConfig(t *testing.T) {
 	if *fixtures == "" {
 		t.Skip("use test/firmware/run.sh")
