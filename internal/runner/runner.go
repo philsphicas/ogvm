@@ -390,16 +390,25 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 			return nil, err
 		}
 	}
-	if vm.Provisioning.Pending() {
+	first := filepath.Join(r.dir, vmdir.TmpDir, setupDir)
+	_, noFreshDisk := os.Lstat(filepath.Join(first, vmdir.DiskFile))
+	switch {
+	case vm.Provisioning.Pending():
 		if vm.Schema != vmdir.SetupSchema {
 			return nil, errors.New("first-boot provisioning by an older ogvm did not finish; finish it with that version or create a new VM")
 		}
 		if err := r.restartSetup(vm); err != nil {
 			return nil, err
 		}
-	} else if err := os.RemoveAll(filepath.Join(r.dir, vmdir.TmpDir, setupDir)); err != nil {
+	case vm.AwaitingLogin && noFreshDisk == nil:
+		if err := r.restartSetup(vm); err != nil {
+			return nil, err
+		}
+	default:
 		// An interruption just after saving the result.
-		return nil, err
+		if err := os.RemoveAll(first); err != nil {
+			return nil, err
+		}
 	}
 	if err := checkTPM(r.dir, vm); err != nil {
 		return nil, err
@@ -414,7 +423,7 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 	// the guest has run if it has booted (or the ogvm did not record that
 	// either), or a boot's log shows it was launched.
 	// A fresh disk restored for a retry can have logs from earlier boots.
-	freshSetup := vm.Schema == vmdir.SetupSchema && vm.Provisioning.Pending()
+	freshSetup := vm.AwaitingLogin || vm.Schema == vmdir.SetupSchema && vm.Provisioning.Pending()
 	if vm.NeverBooted && !vm.NeedsTPMState() && (freshSetup || !launched(filepath.Join(dir, vmdir.LogsDir))) {
 		return nil
 	}
@@ -912,7 +921,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		case action == actionRetrySetup:
 			retries++
 			if retries >= 3 {
-				return errors.New("the guest rebooted three times before USB setup finished; stopping" + m.slowFirstBoot())
+				return errors.New("the guest rebooted three times before USB setup finished; stopping" + m.slowFirstBoot() + m.startsOver())
 			}
 			if err := r.restartSetup(m.vm); err != nil {
 				return err
@@ -925,11 +934,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			return err
 		}
 		if !good && m.output != nil && !m.output.spoke() {
-			if unsealFailure(m.wrote) {
+			switch {
+			case !unsealFailure(m.wrote):
+				r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
+			case !m.retried:
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, m.retried, unsealCause(m.vm))
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, unsealCause(m.vm))
 			}
-			r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 		}
 		switch {
 		case good:
@@ -941,7 +952,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			}
 			r.logf("the guest rebooted; starting it again")
 		case failures+1 >= 3:
-			return errors.New("the guest rebooted three times without marking its boot slot good; stopping" + m.slowFirstBoot())
+			return errors.New("the guest rebooted three times without marking its boot slot good; stopping" + m.slowFirstBoot() + m.startsOver())
 		case m.retried:
 			failures++
 			r.logf("the guest rebooted before the firmware marked %s booted. The VM has never booted, so this is no sign against its firmware: %s keeps its trial; starting it again%s", slot, slot, m.slowFirstBoot())
@@ -968,6 +979,18 @@ func (m *machine) slowFirstBoot() string {
 	}
 	return ". The firmware restarts when setting up its configuration takes too long, as on a slow or busy host: " +
 		"give the VM more CPUs, or start fewer at the same time"
+}
+
+// startsOver is what to add to the report that ogvm stopped a first boot:
+// that the next start begins again on the fresh disk kept for it.
+func (m *machine) startsOver() string {
+	if !m.vm.AwaitingLogin && !m.vm.Provisioning.Pending() {
+		return ""
+	}
+	if _, err := os.Lstat(filepath.Join(m.rundir, setupDir, vmdir.DiskFile)); err != nil {
+		return ""
+	}
+	return ". Starting the container again starts the first boot over on a fresh disk"
 }
 
 // linksEnded takes the links' end, if the supervisor's connection has
@@ -1606,6 +1629,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				if err := m.vm.Save(r.dir); err != nil {
 					return 0, "", fmt.Errorf("recording the first login prompt: %w", err)
 				}
+				// The next start removes it otherwise.
+				if err := os.RemoveAll(filepath.Join(m.rundir, setupDir)); err != nil {
+					r.logf("warning: removing the fresh disk kept for the first boot: %v", err)
+				}
 				canLogin = true
 			}
 			if m.vm.Provisioning.Pending() {
@@ -1996,15 +2023,8 @@ func tpmInitialized(dir string, vm *vmdir.VM) error {
 }
 
 // quietRestartError explains a stop after a quiet restart, in which the
-// guest, as wrote says, did not write to its disk. retried: the slot kept
-// its trial, as the VM had never booted. changed is unsealCause's.
-func quietRestartError(slot, logs string, wrote diskWrites, retried bool, changed string) error {
-	stopped := "Stopped so as not to use up the other slot's trial too"
-	next := "the next start boots the other slot if it is still good"
-	if retried {
-		stopped = "Stopped rather than retry at once"
-		next = fmt.Sprintf("the VM has never booted, so %s kept its trial, and the next start boots it again", slot)
-	}
+// guest, as wrote says, did not write to its disk. changed is unsealCause's.
+func quietRestartError(slot, logs string, wrote diskWrites, changed string) error {
 	what := "before printing anything but kernel messages or writing to its disk"
 	if wrote == diskUnknown {
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
@@ -2012,8 +2032,9 @@ func quietRestartError(slot, logs string, wrote diskWrites, retried bool, change
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
 		"Likely causes: the firmware could not unseal its disk keys from the TPM, because %s not what it was when it sealed them; "+
 		"or the firmware restarted itself early in its boot. "+
-		"%s. Check that the VM directory and its settings are as they were, then start it again: %s",
-		slot, what, logs, changed, stopped, next)
+		"Stopped so as not to use up the other slot's trial too. "+
+		"Check that the VM directory and its settings are as they were, then start it again: the next start boots the other slot if it is still good",
+		slot, what, logs, changed)
 }
 
 // unsealCause says what, changed, would keep the firmware of vm from

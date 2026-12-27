@@ -417,6 +417,11 @@ func TestQuickStart(t *testing.T) {
 	if mounts := docker(t, "inspect", "-f", "{{range .Mounts}}{{.Destination}} {{end}}", g.id); strings.Contains(" "+mounts+" ", " /data ") {
 		t.Fatalf("the container has a mount at /data: %s", mounts)
 	}
+	// The fresh disk kept for a first boot stopped before it goes with the
+	// first login prompt.
+	if out := docker(t, "exec", g.id, "ls", "-A", "/data/tmp"); strings.Contains(out, "first-boot") {
+		t.Fatalf("the fresh disk kept for the first boot is still there: %s", out)
+	}
 	g.stop(t)
 	docker(t, "start", g.id)
 	next := ready(first.RunID)

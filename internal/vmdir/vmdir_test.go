@@ -586,6 +586,28 @@ func TestSchemaUpgradesOnSave(t *testing.T) {
 	}
 }
 
+// A new VM without setup keeps the schema that older runners refuse until
+// its first login prompt: they would leave the fresh disk kept until then.
+func TestAwaitingLoginKeepsTheSetupSchema(t *testing.T) {
+	dir := t.TempDir()
+	vm := testVM(t)
+	vm.Schema, vm.AwaitingLogin, vm.Provisioning = SetupSchema, true, Provisioning{OptedOut: true, Complete: true}
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(dir)
+	if err != nil || got.Schema != SetupSchema {
+		t.Fatal(got, err)
+	}
+	got.AwaitingLogin = false
+	if err := got.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	if got, err = Load(dir); err != nil || got.Schema != Schema {
+		t.Fatal(got, err)
+	}
+}
+
 func TestRemoveRuntimeTemps(t *testing.T) {
 	dir := t.TempDir()
 	for _, name := range []string{".initrd.cpio.123", ".initrd.json.7", ".machine.dtb.4", ".attempt.json.5", "initrd.cpio", ".other.6", ".initrd.cpio.x"} {

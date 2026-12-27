@@ -21,7 +21,9 @@ import (
 )
 
 // Schema is the version of vm.json for a finished VM. SetupSchema keeps
-// older runners from taking over unfinished USB setup on the console.
+// older runners from taking over a first boot that this ogvm may still
+// start over on a fresh disk: an unfinished USB setup, or a new VM without
+// one that has not reached its first login prompt.
 // This ogvm also reads
 // AddressesSchema, which v0.1.0 writes and which has no startup config: an
 // ogvm that predates them must not take over a first boot that is
@@ -379,7 +381,7 @@ func (vm *VM) validate() error {
 		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial {
 		return errors.New("invalid startup config progress")
 	}
-	if p := vm.Provisioning; vm.Schema == SetupSchema && (p.Complete || p.OptedOut) ||
+	if p := vm.Provisioning; vm.Schema == SetupSchema && (p.Complete || p.OptedOut) && !vm.AwaitingLogin ||
 		p.Failure != "" && vm.Schema != SetupSchema {
 		return errors.New("invalid USB setup state")
 	}
@@ -447,8 +449,9 @@ func (vm *VM) validateGolden() error {
 // Save atomically replaces dir's vm.json.
 func (vm *VM) Save(dir string) error {
 	// Even the TPM and boot records must keep the temporary schema until
-	// setup succeeds. After that, 0.3.2 can run the VM again.
-	if readable(vm.Schema) && (vm.Schema != SetupSchema || vm.Provisioning.Complete) {
+	// setup succeeds or, without one, until the first login prompt. After
+	// that, 0.3.2 can run the VM again.
+	if readable(vm.Schema) && (vm.Schema != SetupSchema || vm.Provisioning.Complete && !vm.AwaitingLogin) {
 		vm.Schema = Schema
 	}
 	if err := vm.validate(); err != nil {
