@@ -138,7 +138,7 @@ func (b *Broker) Listen(path string, mode os.FileMode) (err error) {
 		return errors.New("the console broker is closed")
 	}
 	b.listener = l
-	go l.Serve(func(conn net.Conn) { b.admit(l, conn) })
+	go listener.Serve(l, func(conn net.Conn) { b.admit(l, conn) })
 	return nil
 }
 

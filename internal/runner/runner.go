@@ -663,6 +663,8 @@ type machine struct {
 	held *console.Session
 	// ports are the network ports' wiring.
 	ports []port
+	// accessPort is the port on the private network, if any.
+	accessPort string
 	// provisioned is whether first-boot provisioning is done, as the boot
 	// loop knows it: the provisioning goroutine updates vm.
 	provisioned bool
@@ -718,10 +720,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	r.publish(func(s *vmdir.Status) {
 		s.ProvisioningState, s.StartupConfigPartial = provisioningState(p), p.StartupConfigPartial
 	})
-	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
 	if err := r.wire(m); err != nil {
 		return err
 	}
+	m.hold = m.carrierHold()
 	defer func() {
 		// As after a guest's poweroff: the last snapshot says if
 		// the links were no longer followed. A stop may end the
@@ -853,6 +855,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		s.QEMU = m.qemuBuild.ID
 	})
 	r.logf("%s %s (instance %s): %d CPUs, %d MiB; console %s; serial ports %s", vm.Model, r.node, vm.ID, m.cpus, m.mem, consoleSocket, portsNote)
+	if !m.making && m.links.TAPs != nil && r.env[config.EnvClabNodeName] == "" &&
+		!slices.ContainsFunc(m.ports, func(p port) bool { return p.state.Present }) {
+		r.logf("this container can take network links, so ogvm leaves all ports for them and does not listen on 443 or 22; to use docker run -p, omit --privileged and --cap-add NET_ADMIN")
+	}
 	if m.model.Cellular && !vm.Provisioning.Complete {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
@@ -1406,7 +1412,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	// No provisioning runs yet.
 	m.provisioned = m.vm.Provisioning.Complete
-	m.hold = carrierHold(m.vm.Provisioning, m.plan, m.model.FactoryStatic)
+	m.hold = m.carrierHold()
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
 		return fail(err)
@@ -1550,7 +1556,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}()
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
+	var stopAccess func()
 	for {
+		// Only after the factory password is gone, or the user explicitly
+		// opted out. A reboot starts a new QEMU with new loopback ports.
+		if m.accessPort != "" && m.provisioned && stopAccess == nil {
+			stopAccess = r.serveAccess(ctx, m, call)
+			defer stopAccess()
+		}
 		// linkErr: setting the carrier failed, which ends the boot.
 		var linkErr error
 		select {
@@ -2042,6 +2055,7 @@ func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provision
 	}
 	p.Complete = progress.Complete
 	if progress.Complete {
+		p.DefaultPassword = p.RootPassword == config.DefaultRootPassword && p.StartupConfig == ""
 		// The password is needed only to resume provisioning.
 		p.RootPassword, p.PendingRootPassword = "", ""
 	}

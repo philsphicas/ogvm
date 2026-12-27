@@ -9,9 +9,42 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestForward(t *testing.T) {
+	add := "hostfwd_add net4 tcp:127.0.0.1:0-:22"
+	replies := map[string]string{
+		add: "",
+		"info usernet": `Hub -1 (net4):
+  Protocol[State]    FD  Source Address  Port   Dest. Address  Port RecvQ SendQ
+  TCP[HOST_FORWARD]  42       127.0.0.1 33001       10.0.2.15   443     0     0
+  TCP[ESTABLISHED]   58       127.0.0.1 33002       10.0.2.15    22     0     0
+  TCP[HOST_FORWARD]  61       127.0.0.1 33003       10.0.2.15    22     0     0
+Hub -1 (sw0):`,
+	}
+	call := func(command string, arguments any) (json.RawMessage, error) {
+		line := arguments.(map[string]string)["command-line"]
+		reply, ok := replies[line]
+		if command != "human-monitor-command" || !ok {
+			t.Fatalf("%s %v", command, arguments)
+		}
+		return json.Marshal(reply)
+	}
+	if addr, err := Forward(call, "net4", 22); err != nil || addr != "127.0.0.1:33003" {
+		t.Fatalf("%q, %v", addr, err)
+	}
+	replies["info usernet"] = "TCP[HOST_FORWARD] 61 0.0.0.0 33003 10.0.2.15 22\nTCP[HOST_FORWARD] 61 127.0.0.1 0 10.0.2.15 22"
+	if addr, err := Forward(call, "net4", 22); err == nil || addr != "" {
+		t.Fatalf("used a missing loopback port: %q, %v", addr, err)
+	}
+	replies[add] = "forwarding refused\r\n"
+	if _, err := Forward(call, "net4", 22); err == nil || !strings.Contains(err.Error(), "forwarding refused") {
+		t.Fatalf("lost the monitor's error: %v", err)
+	}
+}
 
 // fakeQEMU serves one QMP connection at path: the greeting, then a reply
 // from answer to each command, closing the connection right after replying

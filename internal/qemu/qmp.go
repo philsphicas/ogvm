@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
@@ -137,6 +139,42 @@ func (q *QMP) Err() error { return q.err }
 
 // Ended is when the connection ended, after Done.
 func (q *QMP) Ended() time.Time { return q.ended }
+
+// Forward asks QEMU to forward an unused loopback port to the guest's
+// port on its private network. QEMU reports the port it got only through
+// its text monitor. The CM8100's internal uplink has no forwards.
+func Forward(call func(string, any) (json.RawMessage, error), network string, port int) (string, error) {
+	monitor := func(command string) (string, error) {
+		data, err := call("human-monitor-command", map[string]string{"command-line": command})
+		if err != nil {
+			return "", err
+		}
+		var text string
+		err = json.Unmarshal(data, &text)
+		return strings.TrimSpace(text), err
+	}
+	reply, err := monitor(fmt.Sprintf("hostfwd_add %s tcp:127.0.0.1:0-:%d", network, port))
+	if err != nil {
+		return "", err
+	}
+	if reply != "" {
+		return "", errors.New(reply)
+	}
+	table, err := monitor("info usernet")
+	if err != nil {
+		return "", err
+	}
+	for line := range strings.Lines(table) {
+		// Protocol[State] FD Source-Address Port Dest-Address Port RecvQ SendQ
+		f := strings.Fields(line)
+		if len(f) >= 6 && f[0] == "TCP[HOST_FORWARD]" && f[2] == "127.0.0.1" && f[5] == strconv.Itoa(port) {
+			if n, err := strconv.ParseUint(f[3], 10, 16); err == nil && n != 0 {
+				return "127.0.0.1:" + f[3], nil
+			}
+		}
+	}
+	return "", fmt.Errorf("QEMU did not report a loopback port for %s port %d", network, port)
+}
 
 // Call runs a QMP command and returns its result.
 func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {

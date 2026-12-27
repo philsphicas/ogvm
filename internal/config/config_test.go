@@ -153,7 +153,7 @@ func TestDir(t *testing.T) {
 }
 
 func TestNodeAndGuestHostname(t *testing.T) {
-	name, _ := NodeName(map[string]string{clabNodeName: "og1"})
+	name, _ := NodeName(map[string]string{EnvClabNodeName: "og1"})
 	if name != "og1" {
 		t.Fatalf("containerlab node name: %q", name)
 	}
@@ -162,7 +162,7 @@ func TestNodeAndGuestHostname(t *testing.T) {
 		t.Fatalf("container hostname: %q, %v", name, err)
 	}
 	for _, bad := range []string{"..", "../etc", "a/b"} {
-		if _, err := NodeName(map[string]string{clabNodeName: bad}); err == nil {
+		if _, err := NodeName(map[string]string{EnvClabNodeName: bad}); err == nil {
 			t.Errorf("node name %q accepted", bad)
 		}
 	}

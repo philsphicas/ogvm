@@ -20,6 +20,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/fsutil"
 )
 
+// ImageMarker is installed by the ogvm image.
+const ImageMarker = "/etc/ogvm/container"
+
 // The environment variables ogvm reads.
 const (
 	EnvDir           = "OGVM_DIR"
@@ -356,14 +359,14 @@ func Dir(arg string, env map[string]string) (string, error) {
 	return abs, nil
 }
 
-// clabNodeName is the environment variable in which containerlab passes the
+// EnvClabNodeName is the environment variable in which containerlab passes the
 // node's name (its clab-node-name label).
-const clabNodeName = "CLAB_LABEL_CLAB_NODE_NAME"
+const EnvClabNodeName = "CLAB_LABEL_CLAB_NODE_NAME"
 
 // NodeName returns containerlab's node name or the container's hostname.
 // It names a directory (/consoles/NODE), so it must be a plain file name.
 func NodeName(env map[string]string) (string, error) {
-	name := env[clabNodeName]
+	name := env[EnvClabNodeName]
 	if name == "" {
 		var err error
 		if name, err = os.Hostname(); err != nil {

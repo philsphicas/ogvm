@@ -159,6 +159,9 @@ type Provisioning struct {
 	// RootPassword is the password the root password step set, kept until
 	// provisioning is complete.
 	RootPassword string `json:"root_password,omitempty"`
+	// DefaultPassword: provisioning used ogvm's public default and
+	// imported no startup config that could have replaced it.
+	DefaultPassword bool `json:"default_password,omitempty"`
 	// Addresses are the static addresses the address step gives, recorded
 	// as it starts; each records whether it was given.
 	Addresses []Address `json:"addresses,omitempty"`

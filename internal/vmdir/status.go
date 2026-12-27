@@ -119,6 +119,36 @@ type Status struct {
 	Wiring string `json:"wiring,omitempty"`
 	// Ports are the network ports' wiring in this run.
 	Ports []PortStatus `json:"ports,omitempty"`
+	// Access describes the container ports ogvm forwards to the guest.
+	Access *Access `json:"access,omitempty"`
+}
+
+// Access is the way into the Opengear through published container ports.
+type Access struct {
+	Via   string `json:"via"`
+	HTTPS int    `json:"https,omitempty"`
+	SSH   int    `json:"ssh,omitempty"`
+	User  string `json:"user"`
+	// InitialPassword is only ever ogvm's public default, never a user's.
+	InitialPassword string `json:"initial_password,omitempty"`
+}
+
+func (a Access) String() string {
+	var services []string
+	if a.HTTPS != 0 {
+		services = append(services, fmt.Sprintf("web GUI: HTTPS on container port %d", a.HTTPS))
+	}
+	if a.SSH != 0 {
+		services = append(services, fmt.Sprintf("SSH on container port %d", a.SSH))
+	}
+	if len(services) == 0 {
+		return "neither HTTPS nor SSH could be forwarded; see the container log"
+	}
+	login := "sign in as " + a.User
+	if a.InitialPassword != "" {
+		login += " (initial password: " + a.InitialPassword + ")"
+	}
+	return strings.Join(services, " and ") + " via " + a.Via + "; " + login + "; after a restart, allow a minute for the Opengear to boot"
 }
 
 // SlotStatus is a boot slot.
@@ -143,8 +173,7 @@ type PortStatus struct {
 	Present bool `json:"present,omitempty"`
 	Wired   bool `json:"wired,omitempty"`
 	MTU     int  `json:"mtu,omitempty"`
-	// Held: the port's carrier waits for first-boot provisioning to
-	// replace its factory address.
+	// Held: the port's carrier waits for first-boot provisioning.
 	Held bool `json:"held,omitempty"`
 	// Carrier is the carrier the guest was last given: on while QEMU runs
 	// for a linked port that is not held.

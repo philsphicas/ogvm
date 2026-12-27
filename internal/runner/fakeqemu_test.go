@@ -41,6 +41,7 @@ func TestMain(m *testing.M) {
 	case "swtpm":
 		os.Exit(fakeSwtpm(os.Args[1:]))
 	}
+	listenAccess = func(int) (net.Listener, error) { return nil, syscall.EADDRINUSE }
 	os.Exit(m.Run())
 }
 
@@ -574,6 +575,26 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "the guest powered off") || strings.Count(qemu, "launch") != 1 {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestAccessWaitsForProvisioning(t *testing.T) {
+	for _, optOut := range []bool{false, true} {
+		dir, log, _, err := fakeRun(t, booted, func(vm *vmdir.VM) {
+			vm.Provisioning = vmdir.Provisioning{Complete: optOut, OptedOut: optOut}
+		}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+		if err != nil {
+			t.Fatalf("Run: %v\n%s", err, log)
+		}
+		// TestMain makes each bind fail. Only an opt-out should try either port.
+		for _, port := range []string{"443", "22"} {
+			if strings.Contains(log, "cannot listen on container port "+port) != optOut {
+				t.Fatalf("opted out %t, port %s: %s", optOut, port, log)
+			}
+		}
+		if s, err := vmdir.ReadStatus(dir); err != nil || s.Access != nil || s.State != vmdir.StateStopped {
+			t.Fatalf("after poweroff: %+v, %v", s, err)
+		}
 	}
 }
 
