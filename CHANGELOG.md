@@ -35,7 +35,7 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 **All other containers now offer the web GUI and SSH on their ports 443 and 22,** also for an existing VM, unless you run them without `--user` and with either `--privileged` or both `NET_ADMIN` and `/dev/net/tun`. Other containers on the same Docker network can reach these ports even without `-p`. So if the root password is still `Opengear1` or `default`, change it before you upgrade. For new VMs, you can set it with `OGVM_ROOT_PASSWORD`.
 
-Whether your VM continues in a new container depends on how you ran it:
+Whether your VM continues in a new container depends on how you ran it (if you have set `OGVM_DIR`, that folder counts instead of `/data`):
 
 - **With a volume or folder at `/data`:** it continues, as before, if the new container has the same mounts.
 - **With `docker run`, but nothing mounted at `/data`:** a new container gets a new VM, as before. To keep the old VM, [copy it out of its container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) before you delete that.

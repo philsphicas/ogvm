@@ -592,7 +592,8 @@ is a sparse 2 GiB ext4 image in the VM directory.
 
 ## Keeping a VM
 
-ogvm keeps the VM in `/data`, and what is there decides how long the VM lasts:
+ogvm keeps the VM in `/data` (or in `OGVM_DIR`, if set), and what is there decides how
+long the VM lasts:
 
 - **Nothing mounted at `/data`:** the VM is kept in the container. It lasts through
   `docker stop`, `docker start` and `docker restart`, and removing the container
