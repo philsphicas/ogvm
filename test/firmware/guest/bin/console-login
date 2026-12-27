@@ -35,7 +35,9 @@ while :; do
 	{
 		flock 3
 		hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
-		salt=$(printf %s "$hash" | cut -d'$' -f3)
+		# Keep the optional rounds=...$ prefix with the salt.
+		salt=${hash#\$6\$}
+		salt=${salt%\$*}
 		if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
 			echo 'Login incorrect'
 			continue
