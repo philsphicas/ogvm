@@ -1064,6 +1064,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		processes    *processLog
 		guestConsole net.Conn
 		attached     <-chan struct{}
+		started      <-chan struct{}
 		setupResult  <-chan provision.Result
 		setupTimeout string
 		disp         disposition
@@ -1094,7 +1095,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		// fresh disk if the stick went in and no result came back.
 		select {
 		case res := <-setupResult:
-			err = errors.Join(err, r.setupReply(m, res))
+			err = errors.Join(err, r.setupReply(m, started, res))
 		default:
 			if setupTimeout != "" {
 				err = errors.Join(err, r.finishSetup(m, false, setupTimeout))
@@ -1442,7 +1443,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
 	prompt := watch.Prompt
-	var started <-chan struct{}
 	limit := setupLimit
 	if !m.spec.KVM() {
 		limit = 45 * time.Minute
@@ -1500,17 +1500,18 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case <-started:
 			started, slowUSB = nil, nil
 			deadline = time.After(limit)
-			r.logf("first boot: the Opengear is running the USB setup script")
+			r.logf(setupStarted)
 			if m.vm.Provisioning.Settings() {
 				r.publish(func(s *vmdir.Status) { s.Provisioning = "running USB setup" })
 			}
 		case res := <-setupResult:
-			started, setupResult, deadline, slowUSB = nil, nil, nil, nil
+			setupResult, deadline, slowUSB = nil, nil, nil
 			observing, consoleLost = nil, nil
 			// The guest may reset before QEMU replies to device_del.
-			if err := r.setupReply(m, res); err != nil {
+			if err := r.setupReply(m, started, res); err != nil {
 				return 0, "", err
 			}
+			started = nil
 			if _, err := call("device_del", map[string]string{"id": "ogvm-setup"}); err != nil {
 				var refused *qemu.Error
 				if !errors.As(err, &refused) {
@@ -1555,7 +1556,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
 						// Without a reply the stick may already be in.
-						setupResult = watch.Result
+						started, setupResult = watch.Started, watch.Result
 						endQMP(ctx, q)
 						continue
 					}

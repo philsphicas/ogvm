@@ -696,7 +696,7 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 		fakeBoot{Say: prompt + "ogvm-0123456789abcdef01234567 factory\n", WaitFor: "cannot listen on container port 22", Poweroff: true})
 	if err != nil || !strings.Contains(log, "still waiting for the Opengear's login prompt; check the console or ") ||
 		!strings.Contains(log, "its disk changed during the boot") || strings.Count(log, "platypus_0 keeps its trial; starting it again") != 1 ||
-		strings.Count(qemu, "device_add") != 2 || !strings.Contains(qemu, "device_add on boot 2") ||
+		strings.Count(log, "running the USB setup script") != 2 || strings.Count(qemu, "device_add") != 2 || !strings.Contains(qemu, "device_add on boot 2") ||
 		!strings.Contains(qemu, "device_add on boot 3") || !strings.Contains(qemu, "device_del on boot 3") ||
 		strings.Count(log, "cannot listen on container port 443") != 1 || strings.Count(log, "cannot listen on container port 22") != 1 {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
@@ -713,18 +713,19 @@ func pendingSetup(vm *vmdir.VM) {
 }
 
 func TestSetupReplyAtShutdown(t *testing.T) {
-	const prompt = "om2248-10g login: \nogvm-0123456789abcdef01234567 started\n"
+	const prompt = "om2248-10g login: \n"
 	const marker = "ogvm-0123456789abcdef01234567 "
 	for _, tc := range []struct {
 		boot    fakeBoot
 		failure string
 	}{
-		{fakeBoot{Say: prompt, AfterQMP: marker + "failed bad setting\n"}, "bad setting; correct the settings and create a new VM"},
-		{fakeBoot{Say: prompt + marker + "complete\n", ResetOnUnplug: true, Hang: true}, ""},
+		{fakeBoot{Say: prompt, AfterQMP: marker + "started\n" + marker + "failed bad setting\n"}, "bad setting; correct the settings and create a new VM"},
+		{fakeBoot{Say: prompt + marker + "started\n" + marker + "complete\n", ResetOnUnplug: true, Hang: true}, ""},
 	} {
 		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup, tc.boot, fakeBoot{Say: "Welcome\n", Poweroff: true})
 		// Opening this pending VM restored its disk once, not again at reset.
-		if err != nil || strings.Count(log, "starting again on a fresh disk") != 1 || strings.Count(qemu, "launch ") != 2 {
+		if err != nil || strings.Count(log, "starting again on a fresh disk") != 1 || strings.Count(qemu, "launch ") != 2 ||
+			strings.Count(log, "running the USB setup script") != 1 || strings.Index(log, "running the USB setup script") > strings.Index(log, "first boot: provisioning ") {
 			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 		}
 		vm, err := vmdir.Load(dir)

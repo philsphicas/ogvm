@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	setupDir = "first-boot"
-	stick    = "setup.img"
+	setupDir     = "first-boot"
+	stick        = "setup.img"
+	setupStarted = "first boot: the Opengear is running the USB setup script"
 )
 
 var (
@@ -145,7 +146,14 @@ func (r *runner) restartSetup(vm *vmdir.VM) error {
 	return vm.Save(r.dir)
 }
 
-func (r *runner) setupReply(m *machine, res provision.Result) error {
+func (r *runner) setupReply(m *machine, started <-chan struct{}, res provision.Result) error {
+	// The console can deliver both messages before the runner reads
+	// either one, including while QEMU is shutting down.
+	select {
+	case <-started:
+		r.logf(setupStarted)
+	default:
+	}
 	if res.Failure != "" {
 		res.Failure += "; correct the settings and create a new VM"
 	}
