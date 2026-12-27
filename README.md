@@ -7,6 +7,75 @@ This repository never contains Opengear firmware; you supply your own bundle (`.
 
 Not affiliated with or endorsed by Opengear. Opengear is a trademark of its owner.
 
+## Quick start
+
+You need:
+
+- an x86-64 computer with Docker on Linux, or in WSL 2 on Windows (run the commands in its
+  Linux shell)
+- KVM (`/dev/kvm`); without it, start with the CM8148-10G below
+- 4 CPUs and 8 GiB of memory to spare
+- the firmware, such as `OM22xx-26.11.1-production-signed.raucb`, from Opengear's customer
+  portal (which needs a login)
+
+In the folder with the firmware, run this, with your bundle's file name:
+
+```sh
+docker run -d --name og1 -p 8443:443 -p 2222:22 --device /dev/kvm \
+  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
+  ghcr.io/philsphicas/ogvm:0.4.0
+```
+
+ogvm checks the firmware's signature, creates an OM2248-10G from it and boots it. After
+about 3 minutes (longer on a busy computer), `docker logs -f og1` ends with this line
+(Ctrl+C ends `docker logs`, not the Opengear):
+
+```
+ogvm: web GUI: HTTPS on container port 443 and SSH on container port 22 via net3; sign in as root (if you haven't changed the password yet, use default and choose a new one when prompted)
+```
+
+Open <https://localhost:8443> (from Windows too, with WSL 2), accept the warning about the
+Opengear's own certificate, and sign in as `root` with the password `default`. The Opengear
+then asks you to choose a new password. For SSH: `ssh -p 2222 root@localhost`.
+
+**Keep others out.** Anyone who can reach this computer can reach these ports, and sign in
+with `default` until you change it. To publish them on this computer only, write
+`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Or have ogvm set a password of your
+own before it opens the ports: add `-e OGVM_ROOT_PASSWORD='...'` before the image name.
+
+**Stop and start:**
+
+```sh
+docker stop og1    # stops the Opengear like a power cut; its VM is kept in the container
+docker start og1   # boots it again; allow a minute or two for the web GUI
+```
+
+To keep a VM beyond its container, such as to move it to a newer ogvm, add
+`-v og1-data:/data` when you create it. Without that, you can still copy the VM out of the
+stopped container before you delete it (see [Keeping a VM](#keeping-a-vm)).
+
+**Delete it** when you're done, with the VM in it (a VM in a volume stays):
+
+```sh
+docker rm -f og1
+```
+
+**A CM8148-10G** comes from a CM81xx bundle. It is emulated, so it needs no `/dev/kvm`, only
+2 CPUs and 2 GiB of memory, and is ready after about 3 minutes:
+
+```sh
+docker run -d --name cm1 -p 8444:443 -p 2223:22 \
+  -v ./CM81xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
+  ghcr.io/philsphicas/ogvm:0.4.0
+```
+
+Then open <https://localhost:8444> or run `ssh -p 2223 root@localhost`. The rest is like
+`og1`.
+
+For another model, such as an OM2216, add `-e OGVM_MODEL=OM2216` (see [Models](#models)).
+To have a new Opengear configured as it first boots, give it a startup config with
+`OGVM_STARTUP_CONFIG` (see [Startup config](#startup-config)).
+
 ## Status
 
 Work in progress. This version runs the OM2200 models (x86, under KVM) and the CM8100-10G
@@ -41,42 +110,6 @@ configuration exports name it as a real unit's do.
 Not supported: the OM2224-24E (its 24-port switch isn't emulated), the CM8196-10G (96 serial
 ports), and the CM8116, CM8132 and CM8148 without `-10G` (another board).
 
-## Quick start (container)
-
-```sh
-make image                     # builds ogvm:dev
-docker run -d --name og1 --hostname og1 \
-  --device /dev/kvm -v og1-data:/data \
-  -v /path/to/OM22xx-25.11.9-production-signed.raucb:/firmware.raucb:ro \
-  ogvm:dev
-docker logs -f og1             # preparation, boot and first-boot provisioning
-docker exec -it og1 ogvm console   # the Opengear's console; Ctrl+] detaches
-docker exec og1 ogvm show
-```
-
-ogvm finds the bundle at `/firmware.raucb` and, without `OGVM_MODEL`, creates the largest
-model for it: here an OM2248-10G. For a CM8148-10G, mount a CM81xx bundle instead; it
-needs no `/dev/kvm`. See [CM8100](#cm8100) for boot times and CPU requirements.
-
-On its first start the container verifies the bundle, builds the VM's disk in `/data`
-and boots it. First-boot provisioning then logs in on the console, does the firmware's
-forced password change to `OGVM_ROOT_PASSWORD` (default `Opengear1`), gives ports any
-static addresses (`OGVM_NETn_ADDR`), sets the hostname to the node name, applies any
-startup config (`OGVM_STARTUP_CONFIG`) and logs out again. Log in as `root` with that
-password, unless the startup config changes it.
-
-Leave the host CPU to spare for the first boot. The firmware restarts when one of the
-services that set up its configuration takes longer than its time limit, 2 or 10 minutes,
-as on a slow host or with many VMs booting at once. ogvm starts it again, but gives up
-after the third restart in a row: then give the VM more CPUs, or start fewer at the same
-time.
-
-`/data` holds the whole VM, here in the volume `og1-data`: a new container with the same
-volume continues the same VM, with the same identity, without repeating provisioning.
-Without `-v og1-data:/data`, the VM is kept in the container, and removing the container
-deletes it (see [Keeping a VM](#keeping-a-vm)). Guest reboots happen inside the container;
-powering the guest off ends the container (exit status 0); `docker stop` stops QEMU cleanly.
-
 ## Firmware
 
 ogvm never contains firmware: you supply an Opengear firmware bundle (`.raucb`), from
@@ -94,13 +127,16 @@ An OM2200 boots the firmware's own kernel, so other versions should work too. A 
 needs an ogvm kernel for the firmware kernel's release (see [CM8100](#cm8100)); ogvm names
 the releases it has when a bundle's kernel isn't one of them.
 
-The simplest way is to mount the bundle at `/firmware.raucb`:
+The simplest way is to mount the bundle at `/firmware.raucb`, read-only:
 
 ```sh
 docker run -d --name og1 --device /dev/kvm \
-  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb \
+  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
   ghcr.io/philsphicas/ogvm:VERSION
 ```
+
+Here and below, `VERSION` is a version of ogvm, such as `0.4.0`, not of the firmware (see
+[Releases](#releases)).
 
 Without `OGVM_MODEL`, ogvm creates the largest model of the bundle's platform and says so
 in its log: here an OM2248-10G, and from a CM81xx bundle a CM8148-10G, which needs no
@@ -202,9 +238,9 @@ Docker Engine 29.10.2, and 27.5.1 refuses it (`mount type unknown`).
 
 ## Commands
 
-The container starts with `ogvm run`. Use `docker exec` for the other commands, as in
-the [quick start](#quick-start-container). Each takes the VM directory as an optional
-argument, `DIR`, which defaults to `OGVM_DIR`, else `/data`.
+The container starts with `ogvm run`. Use `docker exec` for the other commands, such as
+`docker exec -it og1 ogvm console` or `docker exec og1 ogvm show`. Each takes the VM
+directory as an optional argument, `DIR`, which defaults to `OGVM_DIR`, else `/data`.
 
 | Command | |
 |---|---|
@@ -273,6 +309,12 @@ setup with this version can run on 0.3.2 again.
 
 ### CPUs and memory
 
+Leave the host CPU to spare for the first boot. The firmware restarts when one of the
+services that set up its configuration takes longer than its time limit, 2 or 10 minutes,
+as on a slow host or with many VMs booting at once. ogvm starts it again, but gives up
+after the third restart in a row: then give the VM more CPUs, or start fewer at the same
+time.
+
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
 normalized OM2200 BIOS (see [The OM2200 BIOS](#the-om2200-bios)), every VM's were fixed at
@@ -307,7 +349,8 @@ golden image opens neither port.
 
 Only give people you trust access to these ports. Docker publishes them on all host
 interfaces by default. To publish only on localhost, use
-`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Other containers on the same
+`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead (before Docker 28, hosts on the same
+network segment can still reach those). Other containers on the same
 Docker network can still connect directly to ports 443 and 22, even without `-p`.
 With `--network host`, ogvm tries to open the host's own ports 443 and 22, which must
 be free and available to unprivileged processes. If ogvm can't open a port, it logs
@@ -786,7 +829,8 @@ exits 0:
 
 ```sh
 docker run --rm --device /dev/kvm -v "$PWD/golden:/data" -v "$PWD/firmware.raucb:/firmware.raucb:ro" \
-  -e OGVM_GOLDEN_MAKE=1 -e OGVM_MODEL=OM2248-10G -e OGVM_MEMORY=2048 ogvm:dev
+  -e OGVM_GOLDEN_MAKE=1 -e OGVM_MODEL=OM2248-10G -e OGVM_MEMORY=2048 \
+  ghcr.io/philsphicas/ogvm:VERSION
 ```
 
 It provisions nothing, so it refuses `OGVM_ROOT_PASSWORD` (other than empty),
@@ -802,7 +846,7 @@ when creating a VM. In containerlab, every clone binds the same directory:
 ```yaml
 og1:
   kind: linux
-  image: ogvm:dev
+  image: ghcr.io/philsphicas/ogvm:VERSION
   restart-policy: "no"
   devices: [/dev/kvm, /dev/net/tun]
   cap-add: [NET_ADMIN]
@@ -881,6 +925,10 @@ so point it at a directory used only for that; one that does is left as it is. T
 sockets in it have mode 0660: root and members of group 1000 can connect, or of the
 directory's group if it is setgid.
 
+Reboots of the Opengear happen inside the container. When the Opengear powers off, the
+container ends with exit status 0. `docker stop` gives QEMU a few seconds to exit cleanly,
+but doesn't shut the Opengear down first: to the Opengear, it is like a power cut.
+
 Started with `docker run --user` and a user other than root, `ogvm run` runs as that user
 from the start, so nothing is done as root: that user needs a `/data` it can write (the
 image's belongs to 1000) and, for an OM2200, access to `/dev/kvm`, typically with
@@ -947,7 +995,7 @@ clab-LAB/consoles/ceos1/console.sock  a device's console
 ```yaml
 og1:
   kind: linux
-  image: ogvm:dev
+  image: ghcr.io/philsphicas/ogvm:VERSION
   restart-policy: "no"          # kind linux would restart an Opengear powered off
   devices: [/dev/kvm, /dev/net/tun]   # /dev/kvm: OM2200 only; /dev/net/tun and NET_ADMIN: network links
   cap-add: [NET_ADMIN]
