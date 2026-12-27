@@ -54,7 +54,7 @@ Whether your VM continues in a new container depends on how you ran it (if you h
 
 **If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it.
 
-**Going back to 0.3.2:** a VM in a volume or folder continues if you mount that at `/data` of the 0.3.2 image. Only a VM whose first setup with 0.4.0 failed or isn't finished yet can't go back. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
+**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. Only a VM whose first setup with 0.4.0 failed or isn't finished yet can't go back. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
 
 ## 0.3.2
 
