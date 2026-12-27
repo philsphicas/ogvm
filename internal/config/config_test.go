@@ -13,7 +13,7 @@ func TestParseDefaults(t *testing.T) {
 	if err != nil || len(warnings) != 0 {
 		t.Fatal(err, warnings)
 	}
-	if s.RootPassword != DefaultRootPassword || s.OptOut || s.CPUs != 0 || s.MemoryMiB != 0 {
+	if s.ProvisioningSet() || s.CPUs != 0 || s.MemoryMiB != 0 {
 		t.Fatalf("%+v", s)
 	}
 }
@@ -30,24 +30,30 @@ func TestParse(t *testing.T) {
 	}
 }
 
-func TestEmptyPasswordOptsOut(t *testing.T) {
-	s, _, err := Parse(map[string]string{EnvRootPassword: ""})
-	if err != nil || !s.OptOut || s.RootPassword != "" {
-		t.Fatalf("%+v, %v", s, err)
+func TestSettingsAreIndependent(t *testing.T) {
+	for key, value := range map[string]string{
+		EnvRootPassword: "LabRoot-2026", EnvHostname: "router", "OGVM_NET1_ADDR": "192.0.2.2/24", EnvStartupConfig: "/startup.cfg",
+	} {
+		env := map[string]string{EnvRootPassword: "", EnvClabNodeName: "lab"}
+		env[key] = value
+		s, _, err := Parse(env)
+		if err != nil || !s.ProvisioningSet() || s.RootPassword != env[EnvRootPassword] || s.Hostname != env[EnvHostname] {
+			t.Fatalf("%s: %+v, %v", key, s, err)
+		}
 	}
 }
 
 func TestGoldenMake(t *testing.T) {
 	for _, env := range []map[string]string{{EnvGoldenMake: "1"}, {EnvGoldenMake: "1", EnvRootPassword: ""}} {
 		s, _, err := Parse(env)
-		if err != nil || !s.GoldenMake || !s.OptOut || s.RootPassword != "" {
+		if err != nil || !s.GoldenMake || s.ProvisioningSet() {
 			t.Fatalf("%v: %+v, %v", env, s, err)
 		}
 	}
 	// A golden image is provisioned with nothing.
 	for name, env := range map[string]map[string]string{
 		"value":          {EnvGoldenMake: "yes"},
-		"password":       {EnvGoldenMake: "1", EnvRootPassword: "Opengear1"},
+		"password":       {EnvGoldenMake: "1", EnvRootPassword: "LabRoot-2026"},
 		"hostname":       {EnvGoldenMake: "1", EnvHostname: "og1"},
 		"startup config": {EnvGoldenMake: "1", EnvStartupConfig: "x"},
 		"address":        {EnvGoldenMake: "1", "OGVM_NET1_ADDR": "10.0.1.2/24"},
@@ -80,6 +86,7 @@ func TestCheckProvisioning(t *testing.T) {
 		"long password":     {EnvRootPassword: strings.Repeat("x", 129)},
 		"bad hostname":      {EnvHostname: "-og1"},
 		"dotted hostname":   {EnvHostname: "og1.lab"},
+		"empty password":    {EnvRootPassword: "", EnvHostname: "og1.lab"},
 	} {
 		s, _, err := Parse(env)
 		if err != nil {
@@ -89,8 +96,7 @@ func TestCheckProvisioning(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	for _, env := range []map[string]string{{}, {EnvRootPassword: ""}, {EnvHostname: ""}, {EnvHostname: "og-1"},
-		{EnvRootPassword: "", EnvHostname: "og1.lab"}} {
+	for _, env := range []map[string]string{{}, {EnvRootPassword: ""}, {EnvHostname: ""}, {EnvHostname: "og-1"}} {
 		s, _, _ := Parse(env)
 		if err := s.CheckProvisioning(); err != nil {
 			t.Errorf("%v: %v", env, err)
@@ -152,7 +158,7 @@ func TestDir(t *testing.T) {
 	}
 }
 
-func TestNodeAndGuestHostname(t *testing.T) {
+func TestNodeName(t *testing.T) {
 	name, _ := NodeName(map[string]string{EnvClabNodeName: "og1"})
 	if name != "og1" {
 		t.Fatalf("containerlab node name: %q", name)
@@ -166,14 +172,8 @@ func TestNodeAndGuestHostname(t *testing.T) {
 			t.Errorf("node name %q accepted", bad)
 		}
 	}
-	if h, err := (Settings{}).GuestHostname("og2"); err != nil || h != "og2" {
-		t.Fatal(h, err)
-	}
-	if h, err := (Settings{Hostname: "x1"}).GuestHostname("not valid"); err != nil || h != "x1" {
-		t.Fatal(h, err)
-	}
-	if _, err := (Settings{}).GuestHostname("my vm"); err == nil || !strings.Contains(err.Error(), EnvHostname) {
-		t.Fatalf("an invalid node name needs OGVM_HOSTNAME: %v", err)
+	if s, _, err := Parse(map[string]string{EnvClabNodeName: "my_vm", EnvRootPassword: ""}); err != nil || s.ProvisioningSet() {
+		t.Fatalf("the node name must not set the guest hostname: %+v, %v", s, err)
 	}
 }
 

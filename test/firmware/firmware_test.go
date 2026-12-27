@@ -100,7 +100,7 @@ type guest struct {
 // there if data is empty, so that its VM is kept in the container.
 func start(t *testing.T, data string, args ...string) guest {
 	t.Helper()
-	return launch(t, data, append(args, "--network", "none", "-e", "OGVM_ROOT_PASSWORD="+password)...)
+	return launch(t, data, append(args, "--network", "none", "-e", "OGVM_ROOT_PASSWORD="+password, "-e", "OGVM_HOSTNAME=fixture-lab")...)
 }
 
 func launch(t *testing.T, data string, args ...string) guest {
@@ -110,8 +110,7 @@ func launch(t *testing.T, data string, args ...string) guest {
 		args = append(args, "-v", data+":/data")
 	}
 	args = append(args, "-v", *fixtures+"/ogvm:/usr/local/bin/ogvm:ro",
-		"-v", ports+":/ports", "-e", "OGVM_CONSOLES=/ports", "-e", "OGVM_MEMORY=2048",
-		"-e", "OGVM_HOSTNAME=fixture-lab")
+		"-v", ports+":/ports", "-e", "OGVM_CONSOLES=/ports", "-e", "OGVM_MEMORY=2048")
 	return guest{run(t, args...), data, ports}
 }
 
@@ -161,7 +160,10 @@ func (g guest) wait(t *testing.T, previous, what string, ready func(*vmdir.Statu
 		if s.State == vmdir.StateRunning && ready(s) {
 			return s
 		}
-		if s.State == vmdir.StateFailed || s.State == vmdir.StateStopped || s.ProvisioningState == vmdir.ProvisioningFailed {
+		// A refusal is recorded before the console is released, and
+		// visible on subsequent starts even before the VM runs.
+		if s.State == vmdir.StateFailed || s.State == vmdir.StateStopped ||
+			s.State == vmdir.StateRunning && s.ProvisioningState == vmdir.ProvisioningFailed && s.Login != "" {
 			t.Fatalf("waiting for %s: %s: %s; provisioning: %s", what, s.State, s.Error, s.Provisioning)
 		}
 	}
@@ -171,12 +173,12 @@ func (g guest) wait(t *testing.T, previous, what string, ready func(*vmdir.Statu
 
 func (g guest) ready(t *testing.T, previous string) *vmdir.Status {
 	t.Helper()
-	return g.wait(t, previous, "provisioning", func(s *vmdir.Status) bool {
-		return s.ProvisioningState == vmdir.ProvisioningComplete
+	return g.wait(t, previous, "login after provisioning", func(s *vmdir.Status) bool {
+		return s.ProvisioningState == vmdir.ProvisioningComplete && s.Login != ""
 	})
 }
 
-// The guest hasn't reached its login prompt yet. Read only this boot's log.
+// Read only this boot's log.
 func (g guest) waitSerial(t *testing.T, previous, marker string) *vmdir.Status {
 	t.Helper()
 	return g.wait(t, previous, marker, func(*vmdir.Status) bool {
@@ -261,7 +263,7 @@ func exchange(t *testing.T, conn net.Conn, line, prompt string) string {
 			}
 			continue
 		}
-		if bytes.HasSuffix(out.Bytes(), []byte(prompt)) && !bytes.Contains(out.Bytes(), []byte("provisioning is using the console")) {
+		if bytes.HasSuffix(out.Bytes(), []byte(prompt)) && !bytes.Contains(out.Bytes(), []byte("Waiting for USB setup")) {
 			return out.String()
 		}
 	}
@@ -390,10 +392,17 @@ func TestQuickStart(t *testing.T) {
 		t.Skip("use test/firmware/run.sh")
 	}
 	t.Parallel()
-	g := start(t, "", "--device", "/dev/kvm", "-v", filepath.Join(*fixtures, "x86-1.0.0.raucb")+":/firmware.raucb:ro")
-	first := g.ready(t, "")
+	g := launch(t, "", "--network", "none", "--device", "/dev/kvm", "-v", filepath.Join(*fixtures, "x86-1.0.0.raucb")+":/firmware.raucb:ro")
+	ready := func(previous string) *vmdir.Status {
+		return g.wait(t, previous, "factory login", func(s *vmdir.Status) bool { return s.Access != nil && s.Login != "" })
+	}
+	first := ready("")
 	vm := g.metadata(t)
 	log := docker(t, "logs", g.id)
+	if first.Provisioning != "" || first.ProvisioningState != vmdir.ProvisioningOptedOut ||
+		first.Access.InitialPassword != "default" || strings.Contains(log, "first boot:") {
+		t.Fatalf("a VM without settings should keep the factory login: %+v\n%s", first, log)
+	}
 	if vm.Model != "OM2248-10G" || !strings.Contains(log, "OGVM_MODEL is not set, so the model is OM2248-10G") {
 		t.Fatalf("ogvm did not create the largest model for the bundle: %s", vm.Model)
 	}
@@ -410,7 +419,7 @@ func TestQuickStart(t *testing.T) {
 	}
 	g.stop(t)
 	docker(t, "start", g.id)
-	next := g.ready(t, first.RunID)
+	next := ready(first.RunID)
 	if g.metadata(t).ID != vm.ID || next.Boots != 1 || strings.Contains(strings.TrimPrefix(docker(t, "logs", g.id), log), "first boot:") {
 		t.Fatalf("a stop and a start did not continue the VM: %+v", next)
 	}

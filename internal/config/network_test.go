@@ -80,10 +80,10 @@ func TestAddressingRejects(t *testing.T) {
 			t.Errorf("%s: accepted", name)
 		}
 	}
-	// With the opt-out, nothing is provisioned, so nothing is checked.
+	// Leaving the password alone does not disable address settings.
 	s, _, _ := Parse(map[string]string{EnvRootPassword: "", "OGVM_NET1_ADDR": "bad"})
-	if err := s.CheckProvisioning(); err != nil {
-		t.Fatal(err)
+	if err := s.CheckProvisioning(); err == nil {
+		t.Fatal("accepted a bad address")
 	}
 }
 

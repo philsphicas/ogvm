@@ -78,7 +78,7 @@ logged() { docker logs "clab-$LAB-og1" 2>&1 | grep -qF "$1"; }
 # It gives up after two minutes, so that a guest that stalls cannot hold
 # up wait_for.
 guest() {
-	timeout 120 docker exec "clab-$LAB-peer3" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+	timeout 120 docker exec "clab-$LAB-peer3" sshpass -p TestCM8100-2026 ssh -o StrictHostKeyChecking=no \
 		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=10 \
 		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 root@10.0.1.2 "$@"
 }
@@ -106,11 +106,6 @@ fatal() {
 	if printf '%s' "$1" | jq -e --arg old "${2:-}" '(.run_id // "") != $old and (.state == "failed" or .state == "stopped" or .provisioning_state == "failed" or '"$stale"')' >/dev/null 2>&1; then
 		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
-}
-# over: fatal for og1's status snapshot, if there is one yet.
-over() {
-	snap=$(status_json) || return 0
-	fatal "$snap"
 }
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
@@ -158,6 +153,8 @@ topology:
         OGVM_MODEL: CM8148-10G
         OGVM_FIRMWARE: /firmware.raucb
         OGVM_CPUS: "$CPUS"
+        OGVM_ROOT_PASSWORD: TestCM8100-2026
+        OGVM_HOSTNAME: og1
         OGVM_NET1_ADDR: 10.1.1.2/24
         OGVM_NET3_ADDR: 10.0.1.2/30
         OGVM_NET3_GATEWAY: 10.0.1.1
@@ -199,32 +196,20 @@ destroy() { (cd "$work" && sudo containerlab destroy -t lab.clab.yml >/dev/null)
 log "deploying $LAB in $work"
 deploy
 
-log "a provisioning interrupted by a killed container"
-# The change starts as vm.json records the password being set.
-vm_json_has() { sudo grep -q "$1" "$work/clab-$LAB/og1/data/vm.json" 2>/dev/null; }
-log "waiting for the password change"
-end=$(($(date +%s) + 2400))
-until vm_json_has '"pending_root_password"'; do
-	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the password change"
-	# Done already: the password is recorded, or, once provisioning is
-	# complete, cleared again.
-	if vm_json_has '"root_password"' || status '.provisioning_state == "complete"'; then
-		fail "the password change was done before it could be interrupted"
-	fi
-	sleep 0.2
-done
+log "USB setup interrupted by a killed container"
+wait_for 2400 "the start of USB setup" logged "the Opengear is running the USB setup script"
+id=$(identity)
 docker kill "clab-$LAB-og1" >/dev/null
-vm_json_has '"pending_root_password"' || fail "the password change was done before the kill: the interruption was missed"
 # SIGKILL leaves the run's last snapshot.
 killed=$(field .run_id)
-recorded=$(sudo grep -o '"[a-z_]*password[a-z_]*"' "$work/clab-$LAB/og1/data/vm.json" | tr '\n' ' ')
-log "killed during provisioning; vm.json had recorded: ${recorded:-no password yet}"
+status '.provisioning_state == "in_progress"' || fail "missed the interruption"
 destroy
 deploy
 wait_for 2400 "first-boot provisioning" provisioned "$killed"
+logged "starting again on a fresh disk" || fail "did not repeat the interrupted setup"
+if [ -z "$id" ] || [ "$(identity)" != "$id" ]; then fail "the interruption changed the VM's identity"; fi
 logged "provisioning complete: root password set, net1 10.1.1.2/24, net3 10.0.1.2/30 via 10.0.1.1, hostname og1" ||
 	fail "provisioning did not report the addresses"
-id=$(identity)
 log "og1 is instance $id"
 
 wait_for 300 "SSH to net3" guest true

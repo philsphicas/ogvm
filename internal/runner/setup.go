@@ -1,0 +1,191 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/philsphicas/ogvm/internal/config"
+	"github.com/philsphicas/ogvm/internal/disk"
+	"github.com/philsphicas/ogvm/internal/fsutil"
+	"github.com/philsphicas/ogvm/internal/model"
+	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/vmdir"
+)
+
+const (
+	setupDir     = "first-boot"
+	stick        = "setup.img"
+	setupStarted = "first boot: the Opengear is running the USB setup script"
+)
+
+var (
+	promptWarning = 5 * time.Minute
+	stickWarning  = 2 * time.Minute
+	stickTimeout  = 10 * time.Minute
+	setupLimit    = 15 * time.Minute
+)
+
+// setupConfig checks the first-boot settings and returns the exact bytes
+// checked for this model and, if already known, firmware version.
+func (r *runner) setupConfig(m model.Model, version string) ([]byte, error) {
+	if err := r.settings.CheckProvisioning(); err != nil {
+		return nil, err
+	}
+	startup, err := r.settings.LoadStartupConfig(provision.MaxStartupConfig)
+	if err != nil {
+		return nil, err
+	}
+	return startup, config.CheckStartupConfig(startup, m.Name, version)
+}
+
+// commit finishes preparing a new VM or clone. The Opengear only runs a
+// USB script while unconfigured. Once it has made even one change, the
+// only safe way to repeat an interrupted setup is on the original disk.
+func (r *runner) commit(ctx context.Context, work string, vm *vmdir.VM, m model.Model, startup []byte) error {
+	s := r.settings
+	if vm.Clone == nil && !s.ProvisioningSet() {
+		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		vm.AwaitingLogin = vm.Golden == nil
+	} else {
+		vm.Schema = vmdir.SetupSchema
+		p := &vm.Provisioning
+		p.FactoryPassword, p.Hostname, p.Addresses = s.RootPassword == "", s.Hostname, toRecorded(s.Addressing())
+		if len(startup) > 0 {
+			p.StartupConfig = fmt.Sprintf("%x", sha256.Sum256(startup))
+		}
+		dir := filepath.Join(r.dir, vmdir.TmpDir, setupDir)
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+		image := filepath.Join(dir, stick)
+		if err := provision.Make(ctx, work, image, vm.ID, m, s, startup, vm.Clone != nil); err != nil {
+			return fmt.Errorf("making the setup stick: %w", err)
+		}
+		if err := fsutil.SyncFile(image); err != nil {
+			return err
+		}
+		if err := r.copyInitial(vm, dir, false); err != nil {
+			return fmt.Errorf("keeping a fresh disk for first boot: %w", err)
+		}
+		if err := fsutil.SyncDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("stopped during preparation: %w", ctx.Err())
+	}
+	return vmdir.Commit(r.dir, vm)
+}
+
+// copyInitial saves or restores the unbooted disk and, for a clone, the
+// matching TPM state. A restore can itself be interrupted and repeated.
+func (r *runner) copyInitial(vm *vmdir.VM, dir string, restore bool) error {
+	copyFile := func(file string, limit int64) error {
+		src, dst := filepath.Join(r.dir, file), filepath.Join(dir, filepath.Base(file))
+		if restore {
+			src, dst = dst, src
+			if err := os.Remove(dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+		if _, err := fsutil.CopyRegular(src, dst, limit, 0o600); err != nil {
+			return err
+		}
+		if err := fsutil.SyncFile(dst); err != nil {
+			return err
+		}
+		return fsutil.SyncDir(filepath.Dir(dst))
+	}
+	if err := copyFile(vmdir.DiskFile, maxGoldenFile); err != nil {
+		return err
+	}
+	if vm.Clone != nil {
+		return copyFile(filepath.Join(vmdir.TPMDir, vmdir.TPMStateFile), maxTPMState)
+	}
+	return nil
+}
+
+func (r *runner) restartSetup(vm *vmdir.VM) error {
+	r.logf("first boot: setup was interrupted; starting again on a fresh disk with the same instance ID and the original settings")
+	tmp := filepath.Join(r.dir, vmdir.TmpDir)
+	dir := filepath.Join(tmp, setupDir)
+	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
+		return fmt.Errorf("the first boot needs the original files in %s; restore them or create a new VM", dir)
+	}
+	// Check the recovery set before replacing either half of the old one.
+	files := []string{stick, vmdir.DiskFile}
+	if vm.Clone != nil {
+		files = append(files, vmdir.TPMStateFile)
+	}
+	for _, name := range files {
+		f, err := fsutil.OpenRegular(filepath.Join(dir, name), maxGoldenFile)
+		if err != nil {
+			return fmt.Errorf("cannot repeat first-boot setup: %w; restore the original files or create a new VM", err)
+		}
+		f.Close()
+	}
+	tpm := filepath.Join(r.dir, vmdir.TPMDir)
+	if err := os.RemoveAll(tpm); err != nil {
+		return err
+	}
+	if err := os.Mkdir(tpm, 0o700); err != nil {
+		return err
+	}
+	if err := r.copyInitial(vm, dir, true); err != nil {
+		return fmt.Errorf("restoring the original disk and TPM for first boot: %w", err)
+	}
+	if err := disk.Settled(tmp); err != nil {
+		return err
+	}
+	vm.NeverBooted, vm.TPMInitialized = vm.Clone == nil, false
+	return vm.Save(r.dir)
+}
+
+func (r *runner) setupReply(m *machine, started <-chan struct{}, res provision.Result) error {
+	// The console can deliver both messages before the runner reads
+	// either one, including while QEMU is shutting down.
+	select {
+	case <-started:
+		r.logf(setupStarted)
+	default:
+	}
+	if res.Failure != "" {
+		res.Failure += "; correct the settings and create a new VM"
+	}
+	return r.finishSetup(m, res.Factory, res.Failure)
+}
+
+func (r *runner) finishSetup(m *machine, factory bool, failure string) error {
+	next := *m.vm
+	p := &next.Provisioning
+	if failure != "" {
+		p.Failure = failure
+	} else {
+		p.Complete = true
+		p.FactoryPassword = factory
+		p.IdentityRegenerated = next.Clone != nil
+		p.StartupConfigApplied = p.StartupConfig != ""
+	}
+	if err := next.Save(r.dir); err != nil {
+		return fmt.Errorf("recording first-boot setup: %w", err)
+	}
+	*m.vm = next
+	if err := os.RemoveAll(filepath.Join(m.rundir, setupDir)); err != nil {
+		return fmt.Errorf("removing the setup stick and original disk: %w", err)
+	}
+	r.logf("first boot: provisioning %s", p)
+	r.publish(func(s *vmdir.Status) {
+		s.ProvisioningState = provisioningState(*p)
+		if failure != "" {
+			s.Provisioning = p.String()
+		} else if p.Settings() {
+			s.Provisioning = "complete"
+		}
+	})
+	return nil
+}

@@ -15,7 +15,6 @@ import (
 	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -121,23 +120,9 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 	if err := s.CheckPorts(m); err != nil {
 		return nil, err
 	}
-	if err := s.CheckProvisioning(); err != nil {
+	startup, err := r.setupConfig(m, golden.Firmware.Version)
+	if err != nil {
 		return nil, err
-	}
-	if !s.OptOut {
-		if _, err := s.GuestHostname(r.node); err != nil {
-			return nil, err
-		}
-		// What is used is what is checked: the file may have changed
-		// since cloneConflict read it.
-		startup, err := s.LoadStartupConfig(provision.MaxStartupConfig)
-		if err != nil {
-			return nil, err
-		}
-		if err := config.CheckStartupConfig(startup, golden.Model, golden.Firmware.Version); err != nil {
-			return nil, err
-		}
-		r.prepared = startup
 	}
 	// The clone runs on this ogvm's QEMU and kernels, but on the golden
 	// image's BIOS, which its disk keys are sealed against.
@@ -241,16 +226,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 		Clone: &vmdir.Clone{Golden: s.Golden, InstanceID: golden.ID, DiskSHA256: golden.Golden.DiskSHA256,
 			DiskSize: before.Size(), DiskModTime: before.ModTime().UTC()},
 	}
-	if s.OptOut {
-		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
-		if s.AddressingSet() {
-			r.logf("note: %s", ignoredWithOptOut)
-		}
-	}
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())
-	}
-	if err := vmdir.Commit(r.dir, vm); err != nil {
+	if err := r.commit(ctx, work, vm, m, startup); err != nil {
 		return nil, err
 	}
 	r.logf("prepared %s in %s: instance %s, a clone of the golden image %s (instance %s, %s)",
@@ -260,8 +236,7 @@ func (r *runner) prepareClone(ctx context.Context) (*vmdir.VM, error) {
 
 // cloneConflict refuses settings that contradict what the golden image
 // fixed for its clones: its model may be set only to its own, as may its
-// CPUs and memory on the legacy BIOS (others must be in the model's range),
-// and a startup config must be for its firmware.
+// CPUs and memory on the legacy BIOS (others must be in the model's range).
 func (r *runner) cloneConflict(golden *vmdir.VM) error {
 	s := r.settings
 	if s.Model != "" && s.Model != golden.Model {
@@ -279,20 +254,8 @@ func (r *runner) cloneConflict(golden *vmdir.VM) error {
 	if err != nil {
 		return fmt.Errorf("the golden image: %w", err)
 	}
-	if _, _, err := r.resources(m.Spec(), golden); err != nil {
-		return err
-	}
-	if !s.OptOut {
-		// Its VERSION line, against the firmware the clone first boots.
-		startup, err := s.LoadStartupConfig(provision.MaxStartupConfig)
-		if err != nil {
-			return err
-		}
-		if err := config.CheckStartupConfig(startup, golden.Model, golden.Firmware.Version); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, _, err = r.resources(m.Spec(), golden)
+	return err
 }
 
 // checkClone takes a shared hold on the golden image of the clone vm

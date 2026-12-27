@@ -8,8 +8,9 @@
 #     included);
 #   - upgrade.raucb: the OM22xx bundle to upgrade to, a later version.
 #
-# Once og1 has logged "provisioning complete" (docker logs -f clab-upgrade-og1),
-# upgrade it from its console as root (password Opengear1):
+# Once og1 has logged "the Opengear is ready" (docker logs -f clab-upgrade-og1),
+# sign in on its console as root with the factory password, default. Change
+# the password when prompted, then upgrade the firmware:
 #
 #   docker exec -it clab-upgrade-og1 ogvm console
 #   puginstall http://10.0.1.1/upgrade.raucb

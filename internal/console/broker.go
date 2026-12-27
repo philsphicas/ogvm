@@ -7,15 +7,13 @@
 //     to each QEMU it starts while the guest is still paused, so it sees
 //     every byte of every boot.
 //   - It writes everything it reads to the current boot's serial log.
-//   - First-boot provisioning takes the console exclusively (AttachHeld). While
-//     it holds it, a client sees the output but its input is discarded.
+//   - While making a golden image or waiting for USB setup, a client
+//     sees the output but its input is discarded.
 //   - It serves one external client at a time on the console socket. Another
 //     client is told the console is busy and is disconnected at once.
 //   - A client stays attached across guest reboots and QEMU relaunches;
 //     while no QEMU is running, its input is discarded.
-//   - Input is delivered only to the owner it was typed for: input that a
-//     client typed before provisioning took the console, or before a reboot,
-//     is discarded, never delivered afterwards.
+//   - Input typed while held or before a reboot is never delivered later.
 //   - A slow client never stalls the console: output it cannot take in time
 //     is dropped. Notices about ownership are always delivered.
 //   - The broker creates the console socket, by the rules of package
@@ -37,14 +35,13 @@ import (
 // Broker is the console broker.
 type Broker struct {
 	// HeldNotice and ReleasedNotice, if set before the broker is used,
-	// tell clients that a session holds the console, and that it released
-	// it, in place of the notices about first-boot provisioning.
+	// replace the notices about first-boot setup.
 	HeldNotice, ReleasedNotice string
 
 	mu       sync.Mutex
 	guest    net.Conn
 	client   *client
-	session  *Session
+	held     bool
 	listener *listener.Listener
 	// listening is set by the first Listen: a broker listens once.
 	listening bool
@@ -175,7 +172,7 @@ func (b *Broker) admit(l *listener.Listener, conn net.Conn) {
 	}
 	c := &client{conn: conn, out: make(chan []byte, clientBuffer), signal: make(chan struct{}, 1), done: make(chan struct{})}
 	b.client = c
-	if b.session != nil {
+	if b.held {
 		c.notify(b.heldNotice())
 	}
 	go b.write(c)
@@ -183,8 +180,8 @@ func (b *Broker) admit(l *listener.Listener, conn net.Conn) {
 }
 
 const (
-	provisioningNotice = "\r\n[ogvm] First-boot provisioning is using the console; your input is discarded until it finishes.\r\n"
-	releasedNotice     = "\r\n[ogvm] First-boot provisioning finished; the console is yours.\r\n"
+	provisioningNotice = "\r\n[ogvm] Waiting for USB setup; your input is discarded until it finishes.\r\n"
+	releasedNotice     = "\r\n[ogvm] USB setup has ended; the console is yours. Press Enter for a login prompt.\r\n"
 )
 
 // write passes notices and output to client c. Output a client does not
@@ -236,7 +233,7 @@ func (b *Broker) read(c *client) {
 			b.mu.Unlock()
 			// Input the guest does not take in time, or that is no
 			// longer the client's to give, is dropped.
-			_, _ = b.deliver(nil, c, epoch, buf[:n])
+			_, _ = b.deliver(c, epoch, buf[:n])
 		}
 		if err != nil {
 			b.drop(c)
@@ -265,24 +262,15 @@ const guestWriteTimeout = 5 * time.Second
 // errNotOwner means the input's owner no longer holds the console.
 var errNotOwner = errors.New("the console has changed hands")
 
-// deliver writes data to the guest if its owner still holds the console:
-// session owner, or (with a nil owner) client c, if nothing changed since
-// epoch.
-func (b *Broker) deliver(owner *Session, c *client, epoch uint64, data []byte) (int, error) {
+// deliver writes client input only if nothing changed since epoch.
+func (b *Broker) deliver(c *client, epoch uint64, data []byte) (int, error) {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	b.mu.Lock()
-	guest, current, attached, now := b.guest, b.session, b.client, b.epoch
+	guest, held, attached, now := b.guest, b.held, b.client, b.epoch
 	b.mu.Unlock()
-	switch {
-	case owner != nil && owner.isGone():
-		return 0, ErrGuestGone
-	case owner != nil && current != owner:
+	if held || guest == nil || attached != c || now != epoch {
 		return 0, errNotOwner
-	case owner == nil && (current != nil || attached != c || now != epoch):
-		return 0, errNotOwner
-	case guest == nil:
-		return 0, ErrGuestGone
 	}
 	guest.SetWriteDeadline(time.Now().Add(guestWriteTimeout))
 	return guest.Write(data)
@@ -290,30 +278,15 @@ func (b *Broker) deliver(owner *Session, c *client, epoch uint64, data []byte) (
 
 // Attach makes conn, a new QEMU's console, the guest console, and log the
 // serial log, until conn ends. It returns a channel that closes then.
-func (b *Broker) Attach(conn net.Conn, log io.Writer) <-chan struct{} {
-	done, _ := b.attach(conn, log, false)
-	return done
-}
-
-// AttachHeld is Attach with the console held for a session, which it
-// returns, from the start: no client input reaches the new guest before the
-// session does.
-func (b *Broker) AttachHeld(conn net.Conn, log io.Writer) (<-chan struct{}, *Session) {
-	return b.attach(conn, log, true)
-}
-
-func (b *Broker) attach(conn net.Conn, log io.Writer, hold bool) (<-chan struct{}, *Session) {
+// With hold set, clients can only watch until Release.
+func (b *Broker) Attach(conn net.Conn, log io.Writer, hold bool) <-chan struct{} {
 	b.writeMu.Lock()
 	b.mu.Lock()
 	b.guest = conn
 	b.epoch++
-	// A session belongs to the guest it was taken for.
-	if b.session != nil {
-		b.session.detach()
-	}
-	var held *Session
-	if hold {
-		held = b.newSession()
+	b.held = hold
+	if hold && b.client != nil {
+		b.client.notify(b.heldNotice())
 	}
 	b.mu.Unlock()
 	b.writeMu.Unlock()
@@ -331,13 +304,8 @@ func (b *Broker) attach(conn net.Conn, log io.Writer, hold bool) (<-chan struct{
 					_, _ = log.Write(data)
 				}
 				b.mu.Lock()
-				if b.guest == conn {
-					if b.session != nil && !b.session.isGone() {
-						b.session.feed(data)
-					}
-					if b.client != nil {
-						b.client.send(data)
-					}
+				if b.guest == conn && b.client != nil {
+					b.client.send(data)
 				}
 				b.mu.Unlock()
 			}
@@ -350,27 +318,12 @@ func (b *Broker) attach(conn net.Conn, log io.Writer, hold bool) (<-chan struct{
 		if b.guest == conn {
 			b.guest = nil
 			b.epoch++
-			if b.session != nil {
-				b.session.detach()
-			}
 		}
 		b.mu.Unlock()
 		b.writeMu.Unlock()
 		conn.Close()
 	}()
-	return done, held
-}
-
-// newSession makes a new session the console's owner. b.writeMu and b.mu
-// are held.
-func (b *Broker) newSession() *Session {
-	s := &Session{b: b, gone: make(chan struct{}), signal: make(chan struct{}, 1)}
-	b.session = s
-	b.epoch++
-	if b.client != nil {
-		b.client.notify(b.heldNotice())
-	}
-	return s
+	return done
 }
 
 func (b *Broker) heldNotice() string {
@@ -380,102 +333,16 @@ func (b *Broker) heldNotice() string {
 	return provisioningNotice
 }
 
-// ErrGuestGone means the guest's console closed: QEMU exited.
-var ErrGuestGone = errors.New("the guest console closed")
-
-// sessionBuffer bounds the output a session keeps unread; beyond it, the
-// oldest half is dropped. A session looks for prompts at the end of the
-// output, so only the newest output matters.
-const sessionBuffer = 1 << 20
-
-// Session is exclusive use of the console.
-type Session struct {
-	b        *Broker
-	mu       sync.Mutex
-	buf      []byte
-	signal   chan struct{}
-	gone     chan struct{}
-	goneOnce sync.Once
-}
-
-// feed queues guest output.
-func (s *Session) feed(data []byte) {
-	s.mu.Lock()
-	s.buf = append(s.buf, data...)
-	if len(s.buf) > sessionBuffer {
-		s.buf = append([]byte(nil), s.buf[len(s.buf)-sessionBuffer/2:]...)
-	}
-	s.mu.Unlock()
-	select {
-	case s.signal <- struct{}{}:
-	default:
-	}
-}
-
-func (s *Session) detach() { s.goneOnce.Do(func() { close(s.gone) }) }
-
-func (s *Session) isGone() bool {
-	select {
-	case <-s.gone:
-		return true
-	default:
-		return false
-	}
-}
-
-func (s *Session) take() []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	data := s.buf
-	s.buf = nil
-	return data
-}
-
-// Read returns the guest output received since the last Read, waiting at
-// most timeout for some. It returns os.ErrDeadlineExceeded if there is
-// none, and ErrGuestGone once the guest is gone and all output is read.
-func (s *Session) Read(timeout time.Duration) ([]byte, error) {
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	for {
-		if data := s.take(); len(data) > 0 {
-			return data, nil
-		}
-		select {
-		case <-s.signal:
-		case <-s.gone:
-			if data := s.take(); len(data) > 0 {
-				return data, nil
-			}
-			return nil, ErrGuestGone
-		case <-timer.C:
-			return nil, os.ErrDeadlineExceeded
-		}
-	}
-}
-
-// Write sends input to the guest. It fails once the session is released or
-// the guest is gone, and returns how much was written.
-func (s *Session) Write(data []byte) (int, error) {
-	select {
-	case <-s.gone:
-		return 0, ErrGuestGone
-	default:
-	}
-	return s.b.deliver(s, nil, 0, data)
-}
-
 // Release returns the console to clients.
-func (s *Session) Release() {
-	b := s.b
+func (b *Broker) Release() {
 	b.writeMu.Lock()
 	defer b.writeMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.session != s {
+	if !b.held {
 		return
 	}
-	b.session = nil
+	b.held = false
 	b.epoch++
 	if b.client != nil {
 		notice := releasedNotice

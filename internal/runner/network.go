@@ -11,7 +11,6 @@ import (
 
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -41,31 +40,35 @@ func (r *runner) hello() {
 	if r.links == nil {
 		return
 	}
-	name := r.settings.Model
-	var provisioning vmdir.Provisioning
+	name, version := r.settings.Model, ""
+	newVM := true
 	if vm, err := vmdir.Load(r.dir); err == nil {
 		if vm.Golden != nil {
 			// A golden image never runs; one being made that is still
 			// running is refused by the lock.
 			return
 		}
-		if checkTPM(r.dir, vm) != nil {
+		if vm.Provisioning.Pending() {
+			if vm.Schema != vmdir.SetupSchema {
+				return
+			}
+		} else if checkTPM(r.dir, vm) != nil {
 			return
 		}
-		name, provisioning = vm.Model, vm.Provisioning
+		name, newVM = vm.Model, false
 	} else if r.settings.Golden != "" {
 		golden, err := loadGolden(r.settings.Golden)
 		if err != nil || r.cloneConflict(golden) != nil {
 			return
 		}
-		name = golden.Model
+		name, version = golden.Model, golden.Firmware.Version
 	}
 	m, err := model.Lookup(name)
 	if err != nil || r.settings.CheckPorts(m) != nil {
 		return
 	}
-	if !provisioning.Complete && !r.optingOut(provisioning) {
-		if _, err := r.provisioningPlan(provisioning, m); err != nil {
+	if newVM {
+		if _, err := r.setupConfig(m, version); err != nil {
 			return
 		}
 	}
@@ -120,11 +123,11 @@ func (r *runner) wire(m *machine) error {
 // usual 10.0.2.0/24 and skip any /24 containing a static address or gateway
 // set by provisioning (at most four addresses and one gateway).
 func (m *machine) privateSubnet() netip.Prefix {
-	addrs := append(progressOf(m.vm.Provisioning).Addresses, m.plan.Addresses...)
 	for n := byte(2); ; n++ {
 		subnet := netip.PrefixFrom(netip.AddrFrom4([4]byte{10, 0, n, 0}), 24)
-		if !slices.ContainsFunc(addrs, func(a provision.Address) bool {
-			return subnet.Contains(a.Prefix.Addr()) || subnet.Contains(a.Gateway)
+		if !slices.ContainsFunc(m.vm.Provisioning.Addresses, func(a vmdir.Address) bool {
+			prefix, gw, _ := a.Parse() // checked at creation or load
+			return subnet.Contains(prefix.Addr()) || subnet.Contains(gw)
 		}) {
 			return subnet
 		}
@@ -288,19 +291,8 @@ func (m *machine) carrierHold() string {
 	if m.accessPort != "" {
 		return m.accessPort
 	}
-	if p.AddressesDone {
-		return ""
-	}
 	factory := m.model.FactoryStatic
-	if p.Addresses != nil {
-		for _, a := range p.Addresses {
-			if a.Port == factory && !a.Applied {
-				return factory
-			}
-		}
-		return ""
-	}
-	for _, a := range m.plan.Addresses {
+	for _, a := range p.Addresses {
 		if a.Port == factory {
 			return factory
 		}
@@ -311,7 +303,7 @@ func (m *machine) carrierHold() string {
 // carrierHeld reports whether port's carrier is being held for first-boot
 // provisioning.
 func (m *machine) carrierHeld(port string) bool {
-	return port == m.hold && !m.provisioned
+	return port == m.hold
 }
 
 // setCarrier sets each port's carrier with QMP set_link: on for a linked

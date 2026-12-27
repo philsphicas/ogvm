@@ -224,8 +224,8 @@ func testVM(t *testing.T) *VM {
 func TestVMRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	vm := testVM(t)
-	vm.Provisioning = Provisioning{RootPassword: "Opengear1", Addresses: []Address{
-		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}, {Port: "net1", Address: "172.16.0.5/24"}}}
+	vm.Provisioning = Provisioning{Complete: true, FactoryPassword: true, Addresses: []Address{
+		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}, {Port: "net1", Address: "172.16.0.5/24"}}}
 	vm.Resources.MemoryMiB = 3072
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
@@ -246,7 +246,6 @@ func TestVMRoundTrip(t *testing.T) {
 		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.2.1"}},
 		{{Port: "net1", Address: "10.0.1.2/30"}, {Port: "net1", Address: "10.0.2.2/30"}},
 		{{Port: "net1", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}, {Port: "net2", Address: "10.0.2.2/30", Gateway: "10.0.2.1"}},
-		{{Port: "net1", Address: "10.0.1.2/30", Connection: "conn; rm -rf /"}},
 	} {
 		vm.Provisioning.Addresses = bad
 		if err := vm.Save(dir); err == nil {
@@ -274,7 +273,7 @@ func TestCM8100RoundTrip(t *testing.T) {
 
 func TestLoadRejects(t *testing.T) {
 	for name, edit := range map[string]func(*VM){
-		"schema":            func(vm *VM) { vm.Schema = Schema + 1 },
+		"schema":            func(vm *VM) { vm.Schema = SetupSchema + 1 },
 		"schema 2":          func(vm *VM) { vm.Schema = 2 },
 		"no resources":      func(vm *VM) { vm.Resources = nil },
 		"ID":                func(vm *VM) { vm.ID = "../x" },

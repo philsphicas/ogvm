@@ -56,11 +56,7 @@ var renamed = map[string]string{
 	"OGVM_FORWARD_ADDRESS":            "it is not supported",
 }
 
-// DefaultRootPassword is the root password set on first boot unless
-// OGVM_ROOT_PASSWORD says otherwise.
-const DefaultRootPassword = "Opengear1"
-
-// maxPasswordBytes bounds a password typed at the console.
+// maxPasswordBytes bounds a password supplied for the first boot.
 const maxPasswordBytes = 128
 
 // Settings are the values of ogvm's environment variables.
@@ -69,13 +65,9 @@ type Settings struct {
 	Model string
 	// Firmware is OGVM_FIRMWARE, or empty.
 	Firmware string
-	// RootPassword is the password first boot sets, unless OptOut.
+	// RootPassword and Hostname are set only when supplied.
 	RootPassword string
-	// OptOut is true when OGVM_ROOT_PASSWORD is set but empty: first boot
-	// provisions nothing.
-	OptOut bool
-	// Hostname is OGVM_HOSTNAME; empty (or unset) for the node name.
-	Hostname string
+	Hostname     string
 	// CPUs and MemoryMiB are OGVM_CPUS and OGVM_MEMORY, or 0 for the
 	// model's spec.
 	CPUs, MemoryMiB int
@@ -83,7 +75,7 @@ type Settings struct {
 	// line break, else the path of one; empty for none.
 	StartupConfig string
 	// GoldenMake is OGVM_GOLDEN_MAKE=1: make a golden image, a VM in its
-	// factory state, provisioned with nothing. It implies OptOut.
+	// factory state, provisioned with nothing.
 	GoldenMake bool
 	// Golden is OGVM_GOLDEN, an absolute path: the golden image that a VM
 	// is created as a clone of; empty for none.
@@ -118,10 +110,7 @@ func Parse(env map[string]string) (Settings, []string, error) {
 	warnings := Check(env)
 	s.Model = env[EnvModel]
 	s.Firmware = env[EnvFirmware]
-	s.RootPassword = DefaultRootPassword
-	if password, ok := env[EnvRootPassword]; ok {
-		s.OptOut, s.RootPassword = password == "", password
-	}
+	s.RootPassword = env[EnvRootPassword]
 	s.Hostname = env[EnvHostname]
 	s.StartupConfig = env[EnvStartupConfig]
 	if value, ok := env[EnvGoldenMake]; ok {
@@ -130,15 +119,12 @@ func Parse(env map[string]string) (Settings, []string, error) {
 		}
 		// A golden image holds nothing lab-specific: its clones provision
 		// themselves.
-		for _, name := range []string{EnvHostname, EnvStartupConfig} {
-			if _, set := env[name]; set {
+		for _, name := range []string{EnvRootPassword, EnvHostname, EnvStartupConfig} {
+			if env[name] != "" {
 				return s, warnings, fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset %s (its clones use it)", EnvGoldenMake, name)
 			}
 		}
-		if password, set := env[EnvRootPassword]; set && password != "" {
-			return s, warnings, fmt.Errorf("%s makes a golden image, which is provisioned with nothing: unset %s (its clones use it)", EnvGoldenMake, EnvRootPassword)
-		}
-		s.GoldenMake, s.OptOut, s.RootPassword = true, true, ""
+		s.GoldenMake = true
 	}
 	if value, ok := env[EnvGolden]; ok {
 		switch {
@@ -177,12 +163,13 @@ func positive(env map[string]string, name string) (int, error) {
 	return n, nil
 }
 
+// ProvisioningSet reports whether the user has requested any first-boot settings.
+func (s Settings) ProvisioningSet() bool {
+	return s.RootPassword != "" || s.Hostname != "" || s.AddressingSet() || s.StartupConfig != ""
+}
+
 // CheckProvisioning checks the settings that first-boot provisioning uses.
-// With the opt-out, nothing is provisioned, so nothing is checked.
 func (s Settings) CheckProvisioning() error {
-	if s.OptOut {
-		return nil
-	}
 	if err := validPassword(s.RootPassword); err != nil {
 		return err
 	}
@@ -199,7 +186,7 @@ func validPassword(password string) error {
 	case !utf8.ValidString(password):
 		return fmt.Errorf("%s is not valid UTF-8", EnvRootPassword)
 	case strings.ContainsFunc(password, unicode.IsControl):
-		return fmt.Errorf("%s contains a control character, which cannot be typed at a password prompt", EnvRootPassword)
+		return fmt.Errorf("%s contains a control character", EnvRootPassword)
 	}
 	return nil
 }
@@ -377,16 +364,4 @@ func NodeName(env map[string]string) (string, error) {
 		return "", fmt.Errorf("the node name %q cannot name a directory", name)
 	}
 	return name, nil
-}
-
-// GuestHostname returns the guest hostname to set: OGVM_HOSTNAME, else the node
-// name, which must then be a valid hostname.
-func (s Settings) GuestHostname(node string) (string, error) {
-	if s.Hostname != "" {
-		return s.Hostname, nil
-	}
-	if !ValidHostname(node) {
-		return "", fmt.Errorf("the node name %q is not a valid hostname; set %s", node, EnvHostname)
-	}
-	return node, nil
 }

@@ -67,11 +67,6 @@ type runner struct {
 	// links is the connection to the privileged supervisor, if any,
 	// until the ports are wired.
 	links *net.UnixConn
-	// prepared is the startup config that prepare checked against the
-	// bundle, if it prepared the VM: the one first boot applies.
-	prepared []byte
-	// fresh is true only when this run prepared the VM or clone.
-	fresh bool
 
 	// logMu serializes log lines, written from several goroutines.
 	logMu sync.Mutex
@@ -363,7 +358,6 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		}
 		fallthrough
 	case vmdir.Empty:
-		r.fresh = true
 		if r.settings.Golden != "" {
 			return r.prepareClone(ctx)
 		}
@@ -375,14 +369,24 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 	if err := r.checkIdentity(vm); err != nil {
 		return nil, err
 	}
-	// Before the boot environment, the networking or QEMU are touched.
-	if err := checkTPM(r.dir, vm); err != nil {
-		return nil, err
-	}
 	if vm.Clone != nil {
 		if err := r.checkClone(vm); err != nil {
 			return nil, err
 		}
+	}
+	if vm.Provisioning.Pending() {
+		if vm.Schema != vmdir.SetupSchema {
+			return nil, errors.New("first-boot provisioning by an older ogvm did not finish; finish it with that version or create a new VM")
+		}
+		if err := r.restartSetup(vm); err != nil {
+			return nil, err
+		}
+	} else if err := os.RemoveAll(filepath.Join(r.dir, vmdir.TmpDir, setupDir)); err != nil {
+		// An interruption just after saving the result.
+		return nil, err
+	}
+	if err := checkTPM(r.dir, vm); err != nil {
+		return nil, err
 	}
 	return vm, nil
 }
@@ -393,7 +397,9 @@ func checkTPM(dir string, vm *vmdir.VM) error {
 	// For a VM from an ogvm that did not record its TPM's initialization:
 	// the guest has run if it has booted (or the ogvm did not record that
 	// either), or a boot's log shows it was launched.
-	if !vm.NeedsTPMState() && vm.NeverBooted && !launched(filepath.Join(dir, vmdir.LogsDir)) {
+	// A fresh disk restored for a retry can have logs from earlier boots.
+	freshSetup := vm.Schema == vmdir.SetupSchema && vm.Provisioning.Pending()
+	if vm.NeverBooted && !vm.NeedsTPMState() && (freshSetup || !launched(filepath.Join(dir, vmdir.LogsDir))) {
 		return nil
 	}
 	path := filepath.Join(dir, vmdir.TPMDir, vmdir.TPMStateFile)
@@ -473,37 +479,23 @@ func (r *runner) checkIdentity(vm *vmdir.VM) error {
 	if !p.Complete {
 		return nil
 	}
-	_, setPassword := r.env[config.EnvRootPassword]
-	switch {
-	case p.OptedOut && setPassword && !s.OptOut:
-		r.logf("note: %s is ignored: this VM was created with provisioning opted out", config.EnvRootPassword)
-	case !p.OptedOut && s.OptOut:
-		r.logf("note: %s is ignored: first-boot provisioning was already done", config.EnvRootPassword)
-	case !p.OptedOut && setPassword:
-		r.logf("note: %s is ignored: first-boot provisioning already set the root password", config.EnvRootPassword)
+	if s.RootPassword != "" {
+		r.logf("note: %s is ignored: it applies only on first boot", config.EnvRootPassword)
 	}
-	if s.Hostname != "" && !p.OptedOut && s.Hostname != p.Hostname {
-		r.logf("note: %s is ignored: first-boot provisioning already set the hostname to %s", config.EnvHostname, p.Hostname)
+	if s.Hostname != "" && s.Hostname != p.Hostname {
+		r.logf("note: %s is ignored: it applies only on first boot", config.EnvHostname)
 	}
-	if s.StartupConfig != "" {
-		switch {
-		case p.OptedOut:
-			r.logf("note: %s is ignored: this VM was created with provisioning opted out", config.EnvStartupConfig)
-		case !p.StartupConfigApplied || r.startupConfigSum() != p.StartupConfig:
-			done := ""
-			if text := startupConfigText(p); text != "" {
-				done = " and " + text
-			}
-			r.logf("note: %s is ignored: first-boot provisioning was already done%s", config.EnvStartupConfig, done)
+	if s.StartupConfig != "" && (!p.StartupConfigApplied || r.startupConfigSum() != p.StartupConfig) {
+		done := ""
+		if text := startupConfigText(p); text != "" {
+			done = " and " + text
 		}
+		r.logf("note: %s is ignored: first-boot provisioning was already done%s", config.EnvStartupConfig, done)
 	}
 	// Invalid ones count too: they no longer matter, but are not used.
 	if s.AddressingSet() {
 		requested := addressesText(toRecorded(s.Addressing()))
-		switch {
-		case p.OptedOut:
-			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: this VM was created with provisioning opted out")
-		case s.CheckAddressing() != nil || requested != addressesText(p.Addresses):
+		if s.CheckAddressing() != nil || requested != addressesText(p.Addresses) {
 			r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gave %s", orNone(addressesText(p.Addresses)))
 		}
 	}
@@ -532,9 +524,6 @@ func startupConfigText(p vmdir.Provisioning) string {
 	}
 	return ""
 }
-
-// ignoredWithOptOut notes addressing that the opt-out leaves unapplied.
-const ignoredWithOptOut = "OGVM_NETn_ADDR and _GATEWAY are ignored: provisioning is opted out"
 
 // toRecorded converts requested addresses for vm.json.
 func toRecorded(addrs []config.Address) []vmdir.Address {
@@ -656,18 +645,10 @@ type machine struct {
 	// poweringOff: the golden image being made has come to its login prompt
 	// and was asked to power off.
 	poweringOff bool
-	// plan is what first-boot provisioning sets, while it is pending.
-	plan provision.Plan
-	// held is a provisioning session that may have left a root shell on
-	// the console; the boot's cleanup releases it once the guest is gone.
-	held *console.Session
 	// ports are the network ports' wiring.
 	ports []port
 	// accessPort is the port on the private network, if any.
 	accessPort string
-	// provisioned is whether first-boot provisioning is done, as the boot
-	// loop knows it: the provisioning goroutine updates vm.
-	provisioned bool
 	// making: this run makes a golden image, which it powers off at its
 	// first login prompt.
 	making bool
@@ -713,13 +694,16 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if err := r.settings.CheckPorts(m.model); err != nil {
 		return err
 	}
-	if err := r.planProvisioning(m); err != nil {
-		return err
-	}
 	p := m.vm.Provisioning
 	r.publish(func(s *vmdir.Status) {
 		s.ProvisioningState, s.StartupConfigPartial = provisioningState(p), p.StartupConfigPartial
+		if p.Failure != "" {
+			s.Provisioning = p.String()
+		}
 	})
+	if p.Failure != "" {
+		r.logf("first boot: provisioning %s", p)
+	}
 	if err := r.wire(m); err != nil {
 		return err
 	}
@@ -859,10 +843,10 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		!slices.ContainsFunc(m.ports, func(p port) bool { return p.state.Present }) {
 		r.logf("this container can take network links, so ogvm leaves all ports for them and does not listen on 443 or 22; to use docker run -p, omit --privileged and --cap-add NET_ADMIN")
 	}
-	if m.model.Cellular && !vm.Provisioning.Complete {
+	if m.model.Cellular && vm.NeverBooted {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
-	failures := 0
+	failures, retries := 0, 0
 	for boot := 1; ; boot++ {
 		if ctx.Err() != nil && m.making {
 			return fmt.Errorf("stopped before the golden image was made: remove %s and make it again", r.dir)
@@ -889,6 +873,19 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		case action == actionPoweroff:
 			r.logf("the guest powered off")
 			return nil
+		case action == actionStopSetup:
+			r.logf("first boot: restarting the Opengear without the setup stick")
+			continue
+		case action == actionRetrySetup:
+			retries++
+			if retries >= 3 {
+				return errors.New("the guest rebooted three times before USB setup finished; stopping" + m.slowFirstBoot())
+			}
+			if err := r.restartSetup(m.vm); err != nil {
+				return err
+			}
+			failures = 0
+			continue
 		}
 		good, err := disk.MarkedGood(ctx, m.disk, m.rundir, slot, m.tools)
 		if err != nil {
@@ -940,51 +937,6 @@ func (m *machine) slowFirstBoot() string {
 		"give the VM more CPUs, or start fewer at the same time"
 }
 
-// planProvisioning settles first-boot provisioning before the guest
-// starts: an opt-out is recorded at once; otherwise the password and
-// hostname to set are checked now, not after the guest has booted.
-func (r *runner) planProvisioning(m *machine) error {
-	p := m.vm.Provisioning
-	if p.Complete {
-		return nil
-	}
-	if r.optingOut(p) {
-		r.logf("first boot: %s is empty: provisioning nothing", config.EnvRootPassword)
-		if r.settings.AddressingSet() {
-			r.logf("note: %s", ignoredWithOptOut)
-		}
-		if r.settings.StartupConfig != "" {
-			r.logf("note: %s is ignored: provisioning is opted out", config.EnvStartupConfig)
-		}
-		m.vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
-		return m.vm.Save(r.dir)
-	}
-	// Once the addresses are recorded, or given, a changed request is not
-	// used.
-	if (p.AddressesDone || p.Addresses != nil) && r.settings.AddressingSet() &&
-		(r.settings.CheckAddressing() != nil || addressesText(toRecorded(r.settings.Addressing())) != addressesText(p.Addresses)) {
-		r.logf("note: OGVM_NETn_ADDR and _GATEWAY are ignored: first-boot provisioning already gives %s", orNone(addressesText(p.Addresses)))
-	}
-	if (p.StartupConfigApplied || p.StartupConfigPartial) && r.settings.StartupConfig != "" && r.startupConfigSum() != p.StartupConfig {
-		r.logf("note: %s is ignored: first-boot provisioning already %s", config.EnvStartupConfig, startupConfigText(p))
-	}
-	plan, err := r.provisioningPlan(p, m.model)
-	if err != nil {
-		return err
-	}
-	plan.RegenerateIdentity = m.vm.Clone != nil
-	plan.FactoryFirst = r.fresh && m.model.Name == "CM8148-10G"
-	if len(plan.StartupConfig) > 0 && m.vm.Schema != vmdir.Schema {
-		// Saved in this ogvm's schema, so that an ogvm without startup
-		// configs does not take over its first boot.
-		if err := m.vm.Save(r.dir); err != nil {
-			return err
-		}
-	}
-	m.plan = plan
-	return nil
-}
-
 // linksEnded takes the links' end, if the supervisor's connection has
 // ended: their last states, then the loss.
 func (r *runner) linksEnded(m *machine) {
@@ -1009,72 +961,14 @@ func (r *runner) lostLinks(m *machine) {
 // provisioning p as vm.json records it.
 func provisioningState(p vmdir.Provisioning) string {
 	switch {
+	case p.Failure != "":
+		return vmdir.ProvisioningFailed
 	case p.OptedOut:
 		return vmdir.ProvisioningOptedOut
 	case p.Complete:
 		return vmdir.ProvisioningComplete
 	}
 	return vmdir.ProvisioningPending
-}
-
-// optingOut reports whether provisioning p is to be opted out of: that is
-// possible only before a password change has started.
-func (r *runner) optingOut(p vmdir.Provisioning) bool {
-	return r.settings.OptOut && p.RootPassword == "" && p.PendingRootPassword == ""
-}
-
-// provisioningPlan returns what pending first-boot provisioning p, not
-// opted out of, sets on a guest of model mod, from its records and the
-// settings, which it checks. A startup config's VERSION line is checked
-// only as the VM is prepared, with the bundle it first boots: an upgrade
-// may change it since, which the firmware's own check then sees.
-func (r *runner) provisioningPlan(p vmdir.Provisioning, mod model.Model) (provision.Plan, error) {
-	// Only the steps still to do need their settings.
-	plan := provision.Plan{RootPassword: p.RootPassword, Hostname: p.Hostname, FactoryStatic: mod.FactoryStatic}
-	if !p.AddressesDone && p.Addresses == nil {
-		if err := r.settings.CheckAddressing(); err != nil {
-			return provision.Plan{}, err
-		}
-		for _, a := range r.settings.Addressing() {
-			plan.Addresses = append(plan.Addresses, provision.Address{Port: a.Port, Prefix: a.Prefix, Gateway: a.Gateway})
-		}
-	}
-	if plan.RootPassword == "" {
-		check := r.settings
-		check.Hostname = ""
-		if err := check.CheckProvisioning(); err != nil {
-			return provision.Plan{}, err
-		}
-		plan.RootPassword = r.settings.RootPassword
-		if r.settings.OptOut {
-			// A change already started finishes with its password.
-			plan.RootPassword = p.PendingRootPassword
-		}
-	}
-	if plan.Hostname == "" {
-		hostname, err := r.settings.GuestHostname(r.node)
-		if err != nil {
-			return provision.Plan{}, err
-		}
-		if !config.ValidHostname(hostname) {
-			return provision.Plan{}, fmt.Errorf("%s=%q is not a valid hostname", config.EnvHostname, hostname)
-		}
-		plan.Hostname = hostname
-	}
-	if !p.StartupConfigApplied && !p.StartupConfigPartial {
-		startup, err := r.prepared, error(nil)
-		if startup == nil {
-			startup, err = r.settings.LoadStartupConfig(provision.MaxStartupConfig)
-		}
-		if err != nil {
-			return provision.Plan{}, err
-		}
-		if err := config.CheckStartupConfig(startup, mod.Name, ""); err != nil {
-			return provision.Plan{}, err
-		}
-		plan.StartupConfig = startup
-	}
-	return plan, nil
 }
 
 // resources returns the CPUs and memory of a run: the settings', each
@@ -1109,6 +1003,8 @@ const (
 	actionStop action = iota
 	actionPoweroff
 	actionReboot
+	actionStopSetup
+	actionRetrySetup
 )
 
 // disposition is what a boot's cleanup does with the boot attempt, as the
@@ -1152,15 +1048,14 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		}
 	}
 	// A reboot before the VM's first boot finished gives the slot its trial
-	// back (as Unwind does, if the firmware did not mark it). Read now:
-	// provisioning replaces m.vm while the guest runs.
+	// back (as Unwind does, if the firmware did not mark it).
 	neverBooted := m.vm.NeverBooted
 	stamp := time.Now().UTC().Format("20060102T150405.000000Z")
 	logs := filepath.Join(r.dir, vmdir.LogsDir)
 	defer pruneLogs(logs, 10)
 
 	// The cleanup runs in this order: stop QEMU and swtpm; let the broker
-	// read the console to its end; wait for provisioning; then dispose of
+	// read the console to its end; then dispose of
 	// the boot attempt as the boot ended (on a host stop, at the next
 	// start).
 	var (
@@ -1169,14 +1064,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		processes    *processLog
 		guestConsole net.Conn
 		attached     <-chan struct{}
-		provisioned  <-chan provisioning
+		started      <-chan struct{}
+		setupResult  <-chan provision.Result
+		setupTimeout string
 		disp         disposition
 	)
 	defer func() {
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
 		if disp != notStarted {
 			// Between boots, or before the run's end.
-			r.publish(func(s *vmdir.Status) { s.State = vmdir.StateStarting })
+			r.publish(func(s *vmdir.Status) { s.State, s.Login = vmdir.StateStarting, "" })
 		}
 		// Within the container runtime's grace period, after QEMU's stop.
 		if processes != nil && !processes.Close(500*time.Millisecond) {
@@ -1194,16 +1091,20 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			guestConsole.Close()
 			<-attached
 		}
-		if provisioned != nil {
-			for res := range provisioned {
-				r.finishProvisioning(res, m)
+		// A final message can arrive after QMP closed. Only retry on a
+		// fresh disk if the stick went in and no result came back.
+		select {
+		case res := <-setupResult:
+			err = errors.Join(err, r.setupReply(m, started, res))
+		default:
+			if setupTimeout != "" {
+				err = errors.Join(err, r.finishSetup(m, false, setupTimeout))
+			} else if result == actionReboot && setupResult != nil {
+				result = actionRetrySetup
 			}
 		}
-		// The guest is gone, so a console held for a possible root shell
-		// can go back to clients, before the next boot takes it again.
-		if m.held != nil {
-			m.held.Release()
-			m.held = nil
+		if m.making || !m.vm.Provisioning.Pending() {
+			m.broker.Release()
 		}
 		var undo error
 		// The TPM state went while the guest ran: the disk is left as it
@@ -1260,6 +1161,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	machine := qemu.Machine{Name: "ogvm-" + m.vm.ID, Model: m.model, CPUs: m.cpus, MemoryMiB: m.mem, Disk: m.disk, RunDir: m.rundir,
 		Kernel: sel.Kernel, Append: sel.Options, Serial: m.vm.Serial(), SerialSockets: m.serialPorts != nil}
+	setupID := ""
+	if m.vm.Provisioning.Pending() {
+		setupID = m.vm.ID
+		machine.Setup = filepath.Join(m.rundir, setupDir, stick)
+	}
 	for i := range m.model.Ports {
 		machine.MACs = append(machine.MACs, m.vm.MAC(i))
 	}
@@ -1349,8 +1255,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}
 	defer q.Close()
 	// QEMU has connected to the TPM, which made its state as it started;
-	// the guest has not run yet. Provisioning is not running either: it
-	// starts below, and the last boot's has finished.
+	// the guest has not run yet.
 	if !m.vm.TPMInitialized {
 		if err := tpmInitialized(r.dir, m.vm); err != nil {
 			return 0, "", err
@@ -1364,7 +1269,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log"), maxSerialLog, ""); err != nil {
 		return 0, "", err
 	}
-	consoleLog := &watchedLog{watch: m.output, log: serialLog,
+	firstLogin := m.vm.AwaitingLogin || setupID != ""
+	watch := provision.Observe(setupID, m.making || firstLogin)
+	consoleLog := &watchedLog{watch: io.MultiWriter(m.output, watch), log: serialLog,
 		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 	// QMP calls give way to a stop.
 	call := func(command string, arguments any) (json.RawMessage, error) {
@@ -1410,8 +1317,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if _, err := call("set-action", map[string]string{"reboot": "shutdown", "shutdown": "poweroff", "panic": "exit-failure"}); err != nil {
 		return fail(err)
 	}
-	// No provisioning runs yet.
-	m.provisioned = m.vm.Provisioning.Complete
 	m.hold = m.carrierHold()
 	r.updateLinks(m)
 	if err := r.setCarrier(m, call); err != nil {
@@ -1426,29 +1331,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if m.serialPorts != nil {
 		m.serialPorts.Attach(m.rundir)
 	}
-	// A pending provisioning takes the console as the guest is attached,
-	// before any client input can reach it.
-	var prompted chan error
-	switch {
-	case m.making:
-		// No client may touch the console of a golden image being made:
-		// it stays in its factory state. The boot's cleanup releases it.
-		var session *console.Session
-		attached, session = m.broker.AttachHeld(guestConsole, consoleLog)
-		m.held = session
-		prompted = make(chan error, 1)
-		timeout := provision.DefaultTimeouts.Boot
-		if !m.spec.KVM() {
-			timeout = provision.EmulatedTimeouts.Boot
-		}
-		go func() { prompted <- provision.AwaitLoginPrompt(session, timeout) }()
-	case m.vm.Provisioning.Complete:
-		attached = m.broker.Attach(guestConsole, consoleLog)
-	default:
-		var session *console.Session
-		attached, session = m.broker.AttachHeld(guestConsole, consoleLog)
-		provisioned = r.startProvisioning(m, session)
-	}
+	attached = m.broker.Attach(guestConsole, consoleLog, m.making || setupID != "")
 	if ctx.Err() != nil {
 		return stop()
 	}
@@ -1492,6 +1375,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	r.publish(func(s *vmdir.Status) {
 		s.State, s.Boots, s.Slot, s.FirmwareVersion, s.Error = vmdir.StateRunning, n, sel.Slot, sel.Version, ""
 		s.BootNote, s.OtherSlot = sel.Note, other
+		if setupID != "" {
+			s.ProvisioningState = vmdir.ProvisioningInProgress
+			if m.vm.Provisioning.Settings() {
+				s.Provisioning = "waiting for USB setup"
+			}
+		}
 	})
 	note := ""
 	if sel.Note != "" {
@@ -1504,9 +1393,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if !m.linksLost {
 		linksChanged, linksDone = m.links.Changed(), m.links.Done()
 	}
-	// follow applies the links' latest states, and their carrier. Its
-	// error, but for a stop, is QMP's refusal: QMP closing or stuck is
-	// closed, its end handled below either way.
 	// carrier sets the ports' carrier, and reports whether it did. Its
 	// error, but for a stop, is QMP's refusal: QMP closing (as when the
 	// guest resets) or stuck is ended, its end handled below either way.
@@ -1556,28 +1442,141 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}()
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
-	var stopAccess func()
+	prompt := watch.Prompt
+	limit := setupLimit
+	if !m.spec.KVM() {
+		limit = 45 * time.Minute
+	}
+	var deadline, slowUSB <-chan time.Time
+	var observing <-chan struct{}
+	if m.making {
+		deadline = time.After(limit)
+	} else if firstLogin {
+		deadline = time.After(promptWarning)
+	}
+	if m.making || setupID != "" {
+		observing = attached
+	}
+	if setupID != "" {
+		r.logf("first boot: waiting for the Opengear's login prompt before plugging in the setup stick")
+	}
+	// A disabled console must not lock people out on later boots.
+	canLogin := !m.making && !firstLogin
+	var access *vmdir.Access
+	ready := false
 	for {
-		// Only after the factory password is gone, or the user explicitly
-		// opted out. A reboot starts a new QEMU with new loopback ports.
-		if m.accessPort != "" && m.provisioned && stopAccess == nil {
-			stopAccess = r.serveAccess(ctx, m, call)
-			defer stopAccess()
+		if access == nil && canLogin && m.vm.Provisioning.Complete {
+			access = m.access()
+			if access.Via != "" {
+				stop := r.serveAccess(ctx, access, prompt != nil, call)
+				defer stop()
+			}
+		}
+		if !ready && canLogin && prompt == nil {
+			ready = true
+			login := "console only: sign in as root (setup failed; the password may have changed)"
+			if access != nil {
+				login = access.Login()
+			} else {
+				// After a failure the console is the only way in. It may
+				// have closed while we were unplugging the stick.
+				select {
+				case <-attached:
+					continue
+				default:
+					observing = attached
+				}
+			}
+			r.publish(func(s *vmdir.Status) { s.Login = login })
+			if access == nil {
+				r.logf("%s", login)
+			} else if access.Via == "" || !firstLogin {
+				r.logf("the Opengear is ready: %s", login)
+			}
 		}
 		// linkErr: setting the carrier failed, which ends the boot.
 		var linkErr error
 		select {
-		case err := <-prompted:
-			prompted = nil
-			if errors.Is(err, console.ErrGuestGone) {
-				// QEMU is exiting: its end is handled below, unless it
-				// lost only its console and keeps running.
-				consoleLost = time.After(time.Minute)
+		case <-started:
+			started, slowUSB = nil, nil
+			deadline = time.After(limit)
+			r.logf(setupStarted)
+			if m.vm.Provisioning.Settings() {
+				r.publish(func(s *vmdir.Status) { s.Provisioning = "running USB setup" })
+			}
+		case res := <-setupResult:
+			setupResult, deadline, slowUSB = nil, nil, nil
+			observing, consoleLost = nil, nil
+			// The guest may reset before QEMU replies to device_del.
+			if err := r.setupReply(m, started, res); err != nil {
+				return 0, "", err
+			}
+			started = nil
+			if _, err := call("device_del", map[string]string{"id": "ogvm-setup"}); err != nil {
+				var refused *qemu.Error
+				if !errors.As(err, &refused) {
+					endQMP(ctx, q)
+					continue
+				}
+				return fail(fmt.Errorf("unplugging the setup stick: %w", err))
+			}
+			m.broker.Release()
+			if res.Failure != "" {
+				canLogin = true
 				continue
 			}
-			if err != nil {
-				return 0, "", fmt.Errorf("making the golden image: %w", err)
+			if m.hold != "" {
+				held := m.hold
+				m.hold = ""
+				if set, err := carrier(); !set {
+					if err != nil {
+						return fail(err)
+					}
+					continue
+				}
+				if slices.ContainsFunc(m.ports, func(p port) bool { return p.name == held && p.carrier }) {
+					r.logf("%s: the link has carrier", held)
+				}
 			}
+			canLogin = true
+		case <-prompt:
+			prompt, deadline = nil, nil
+			if m.vm.AwaitingLogin {
+				m.vm.AwaitingLogin = false
+				if err := m.vm.Save(r.dir); err != nil {
+					return 0, "", fmt.Errorf("recording the first login prompt: %w", err)
+				}
+				canLogin = true
+			}
+			if m.vm.Provisioning.Pending() {
+				// A stick present at power-on can stall early disk
+				// discovery. The console is still held at this prompt.
+				usb := map[string]string{"driver": "usb-storage", "id": "ogvm-setup", "bus": "usb.0", "drive": "setup"}
+				if _, err := call("device_add", usb); err != nil {
+					var refused *qemu.Error
+					if !errors.As(err, &refused) {
+						// Without a reply the stick may already be in.
+						started, setupResult = watch.Started, watch.Result
+						endQMP(ctx, q)
+						continue
+					}
+					observing, consoleLost = nil, nil
+					if err := r.finishSetup(m, false, "could not plug in the setup stick: "+err.Error()+"; create a new VM"); err != nil {
+						return fail(err)
+					}
+					m.broker.Release()
+					canLogin = true
+					continue
+				}
+				r.logf("first boot: plugged in the setup stick; waiting for the Opengear to run its script")
+				started, setupResult = watch.Started, watch.Result
+				slowUSB, deadline = time.After(stickWarning), time.After(stickTimeout)
+				continue
+			}
+			if !m.making {
+				continue
+			}
+			observing = nil
 			r.logf("golden image: the first boot reached its login prompt; powering it off")
 			if err := pressPower(); err != nil {
 				if ctx.Err() != nil {
@@ -1593,8 +1592,40 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			powerOffBy, poweredOff = time.Now().Add(wait), time.After(wait)
 			press = time.NewTicker(goldenPress)
 			pressAgain = press.C
+		case <-observing:
+			observing = nil
+			if m.vm.Provisioning.Failure != "" {
+				r.publish(func(s *vmdir.Status) { s.Login = "" })
+				continue
+			}
+			// Usually QEMU is exiting too. Allow its shutdown to arrive.
+			consoleLost = time.After(time.Minute)
 		case <-consoleLost:
-			return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
+			if m.making {
+				return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
+			}
+			setupTimeout = "the console closed before the Opengear reported the USB setup result; create a new VM"
+			return actionStopSetup, sel.Slot, nil
+		case <-slowUSB:
+			slowUSB = nil
+			r.logf("first boot: still waiting for the Opengear to run the USB setup script; on a busy host it can take several minutes. See %s", serialLog.path)
+		case <-deadline:
+			if m.making {
+				return 0, "", fmt.Errorf("making the golden image: timed out waiting for the login prompt; see the serial log %s", serialLog.path)
+			}
+			if prompt != nil {
+				r.logf("still waiting for the Opengear's login prompt; check the console or %s. If the boot has stalled, restart the container with CPU to spare", serialLog.path)
+				deadline = nil
+				continue
+			}
+			message := "the Opengear did not run the USB setup script after the stick was plugged in"
+			if started == nil {
+				message = "the USB setup script started but did not report its result"
+			}
+			// Unplugging alone doesn't stop a script the guest has
+			// already started. Stop it before releasing the console.
+			setupTimeout = message + "; create a new VM with CPU to spare"
+			return actionStopSetup, sel.Slot, nil
 		case <-pressAgain:
 			// The guest may be shutting down already: QEMU may be gone.
 			_ = pressPower()
@@ -1624,22 +1655,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 		case <-linksChanged:
 			linkErr = follow()
-		case res, more := <-provisioned:
-			if !more {
-				provisioned = nil
-				continue
-			}
-			before := m.provisioned
-			r.finishProvisioning(res, m)
-			// The provisioning goroutine is done with vm.
-			m.provisioned = m.vm.Provisioning.Complete
-			if m.provisioned && !before && slices.ContainsFunc(m.ports, func(p port) bool { return p.linked && p.name == m.hold }) {
-				set, err := carrier()
-				if set {
-					r.logf("%s: the link has carrier", m.hold)
-				}
-				linkErr = err
-			}
 		case <-tpmDone:
 			tpmDone = nil
 			if reason == "" && !vm.Exited() {
@@ -1961,179 +1976,6 @@ func stampDisk(path string) (diskStamp, error) {
 		return diskStamp{}, fmt.Errorf("cannot tell whether the guest writes to its disk: %w", err)
 	}
 	return diskStamp{info.ModTime(), info.Size()}, nil
-}
-
-// provisioning is what a provisioning attempt reports: its end, which gives
-// its session back, or before that, without the session, that it is
-// complete.
-type provisioning struct {
-	err     error
-	session *console.Session
-}
-
-// A guest can reboot during provisioning. Only the first attempt can
-// assume a factory password, even if no progress was recorded.
-func (m *machine) nextProvisioningPlan() provision.Plan {
-	plan := m.plan
-	m.plan.FactoryFirst = false
-	return plan
-}
-
-// startProvisioning starts the pending first-boot provisioning in session,
-// which holds the console from before the guest starts. The attempt's outcome
-// arrives on the returned channel, which then closes.
-func (r *runner) startProvisioning(m *machine, session *console.Session) <-chan provisioning {
-	p := m.vm.Provisioning
-	r.publish(func(s *vmdir.Status) {
-		s.Provisioning, s.ProvisioningState = "in progress", vmdir.ProvisioningInProgress
-	})
-	results := make(chan provisioning, 2)
-	// Called by the provisioning goroutine alone, in turn.
-	record := func(progress provision.Progress) error {
-		next := *m.vm
-		next.Provisioning = recorded(next.Provisioning, progress)
-		if err := next.Save(r.dir); err != nil {
-			return err
-		}
-		*m.vm = next
-		partial := next.Provisioning.StartupConfigPartial
-		r.publish(func(s *vmdir.Status) { s.StartupConfigPartial = partial })
-		if progress.Complete {
-			// Nothing is recorded after this.
-			results <- provisioning{}
-		}
-		return nil
-	}
-	progress := progressOf(p)
-	plan := m.nextProvisioningPlan()
-	go func() {
-		defer close(results)
-		timeouts := provision.DefaultTimeouts
-		if !m.spec.KVM() {
-			timeouts = provision.EmulatedTimeouts
-		}
-		err := provision.Run(session, plan, progress, timeouts, record, r.logf)
-		results <- provisioning{err: err, session: session}
-	}()
-	return results
-}
-
-// progressOf is provisioning's progress, as vm.json records it.
-func progressOf(p vmdir.Provisioning) provision.Progress {
-	progress := provision.Progress{PendingRootPassword: p.PendingRootPassword, RootPassword: p.RootPassword, Hostname: p.Hostname,
-		AddressesDone: p.AddressesDone, StartupConfig: p.StartupConfig, StartupConfigApplied: p.StartupConfigApplied,
-		StartupConfigPartial: p.StartupConfigPartial, ImportCrashed: p.ImportCrashed, RestoreCrashed: p.RestoreCrashed,
-		CrashedStartupConfig: p.CrashedStartupConfig, StartupConfigCrash: p.StartupConfigCrash, IdentityRegenerated: p.IdentityRegenerated}
-	for _, a := range p.Addresses {
-		// vm.json's addresses were checked when it was loaded.
-		prefix, gateway, _ := a.Parse()
-		progress.Addresses = append(progress.Addresses, provision.Address{Port: a.Port, Prefix: prefix, Gateway: gateway,
-			Connection: a.Connection, Applied: a.Applied})
-	}
-	return progress
-}
-
-// recorded is p updated with progress, for vm.json.
-func recorded(p vmdir.Provisioning, progress provision.Progress) vmdir.Provisioning {
-	p.PendingRootPassword = progress.PendingRootPassword
-	p.RootPassword = progress.RootPassword
-	p.Hostname = progress.Hostname
-	p.AddressesDone = progress.AddressesDone
-	p.StartupConfig = progress.StartupConfig
-	p.StartupConfigApplied = progress.StartupConfigApplied
-	p.StartupConfigPartial = progress.StartupConfigPartial
-	p.ImportCrashed, p.RestoreCrashed = progress.ImportCrashed, progress.RestoreCrashed
-	p.CrashedStartupConfig, p.StartupConfigCrash = progress.CrashedStartupConfig, progress.StartupConfigCrash
-	p.IdentityRegenerated = progress.IdentityRegenerated
-	p.Addresses = nil
-	for _, a := range progress.Addresses {
-		v := vmdir.Address{Port: a.Port, Address: a.Prefix.String(), Connection: a.Connection, Applied: a.Applied}
-		if a.Gateway.IsValid() {
-			v.Gateway = a.Gateway.String()
-		}
-		p.Addresses = append(p.Addresses, v)
-	}
-	p.Complete = progress.Complete
-	if progress.Complete {
-		p.DefaultPassword = p.RootPassword == config.DefaultRootPassword && p.StartupConfig == ""
-		// The password is needed only to resume provisioning.
-		p.RootPassword, p.PendingRootPassword = "", ""
-	}
-	return p
-}
-
-// finishProvisioning reports a provisioning attempt and returns the console
-// to clients, unless it may hold a root shell while the guest runs: then
-// the console stays closed to clients until this QEMU exits (the boot's
-// cleanup releases it after waiting for the attempt).
-func (r *runner) finishProvisioning(res provisioning, m *machine) {
-	var open *provision.ShellOpenError
-	var refused *provision.ConfigRefusedError
-	// An attempt that is complete was reported before its end.
-	reported := m.provisioned
-	// The outcome is published with what it changes: the ports' carrier
-	// hold, which the boot loop then releases.
-	m.provisioned = m.vm.Provisioning.Complete
-	publish := func(text, state string) {
-		ports, wiring, partial := m.portStatus(), m.wiring(), m.vm.Provisioning.StartupConfigPartial
-		r.publish(func(s *vmdir.Status) {
-			s.Provisioning, s.ProvisioningState, s.StartupConfigPartial, s.Ports, s.Wiring = text, state, partial, ports, wiring
-		})
-	}
-	switch {
-	case reported && errors.As(res.err, &open) && !errors.Is(res.err, console.ErrGuestGone):
-		r.logf("warning: first boot: after provisioning, %v; the console stays closed to clients until the guest reboots", open.Err)
-		m.held = res.session
-		return
-	case reported:
-	case res.err == nil:
-		p := m.vm.Provisioning
-		given := ""
-		if text := addressesText(p.Addresses); text != "" {
-			given = ", " + text
-		}
-		if p.IdentityRegenerated {
-			given = ", SSH keys, HTTPS certificate and machine ID made anew" + given
-		}
-		given += ", hostname " + p.Hostname
-		if text := startupConfigText(p); text != "" {
-			given += ", " + text
-		}
-		r.logf("first boot: provisioning complete: root password set%s; console logged out", given)
-		switch {
-		case p.StartupConfigPartial && p.StartupConfig == p.CrashedStartupConfig:
-			r.logf("warning: first boot: the guest may hold part of the startup config sha256 %s: the firmware's ogcli import crashed on it twice (%s), "+
-				"and what it applied could not be undone: recreate the VM with a fixed one", p.StartupConfig, p.StartupConfigCrash)
-		case p.StartupConfigPartial:
-			r.logf("warning: first boot: the guest may hold only part of the startup config sha256 %s, whose import was interrupted: recreate the VM to apply it whole", p.StartupConfig)
-		}
-		publish("complete", vmdir.ProvisioningComplete)
-	case errors.Is(res.err, console.ErrGuestGone):
-		r.logf("first boot: provisioning was interrupted (QEMU stopped); it resumes at the next boot")
-		publish("interrupted; it resumes at the next boot", vmdir.ProvisioningPending)
-	case errors.As(res.err, &open):
-		r.logf("warning: first-boot provisioning failed: %v; the console stays closed to clients until the guest reboots; provisioning resumes then", res.err)
-		publish("failed; it resumes when the guest reboots: "+res.err.Error(), vmdir.ProvisioningFailed)
-		// Released by the boot's cleanup, once the guest is gone.
-		m.held = res.session
-		return
-	case errors.As(res.err, &refused):
-		undone := "the firmware rolled it back"
-		if refused.Crashed {
-			undone = "ogvm undoes what it applied, at the next boot if it has not yet, and does not import that startup config again"
-		}
-		r.logf("warning: first-boot provisioning failed: %v; %s; fix %s, then start ogvm again: "+
-			"restart the container if it names a file, or recreate it if the config is its value "+
-			"(a new container continues this VM only if %s is in a volume or folder that it mounts too); provisioning applies it then",
-			res.err, undone, config.EnvStartupConfig, r.dir)
-		publish("failed; fix "+config.EnvStartupConfig+", then start ogvm again: "+res.err.Error(), vmdir.ProvisioningFailed)
-	default:
-		r.logf("warning: first-boot provisioning failed: %v; it resumes at the next boot", res.err)
-		publish("failed; it resumes at the next boot: "+res.err.Error(), vmdir.ProvisioningFailed)
-	}
-	if res.session != nil {
-		res.session.Release()
-	}
 }
 
 // awaitSocket waits for child to create the socket at path.

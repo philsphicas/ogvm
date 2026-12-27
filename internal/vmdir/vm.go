@@ -20,7 +20,9 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 )
 
-// Schema is the version of vm.json this ogvm writes. It also reads
+// Schema is the version of vm.json for a finished VM. SetupSchema keeps
+// older runners from taking over unfinished USB setup on the console.
+// This ogvm also reads
 // AddressesSchema, which v0.1.0 writes and which has no startup config: an
 // ogvm that predates them must not take over a first boot that is
 // applying one; and StartupConfigSchema, which has no golden images: an
@@ -29,13 +31,14 @@ import (
 // v0.1.0, are refused: such a VM is to be recreated.
 const (
 	Schema              = 5
+	SetupSchema         = 6
 	StartupConfigSchema = 4
 	AddressesSchema     = 3
 )
 
 // readable reports whether this ogvm reads vm.json's schema.
 func readable(schema int) bool {
-	return schema >= AddressesSchema && schema <= Schema
+	return schema >= AddressesSchema && schema <= SetupSchema
 }
 
 // VM is vm.json: state that ogvm writes, never configuration. It holds the
@@ -58,6 +61,10 @@ type VM struct {
 	// whose signature was checked: the slot keeps its trial. A vm.json
 	// from an ogvm that did not record this is taken as booted.
 	NeverBooted bool `json:"never_booted,omitempty"`
+	// AwaitingLogin is set on a new VM without USB setup until its first
+	// login prompt, which can come after the slot is marked booted.
+	// Older VMs may already have their local console disabled.
+	AwaitingLogin bool `json:"awaiting_login,omitempty"`
 	// TPMInitialized: the software TPM has made its state (TPMStateFile),
 	// which the guest may have sealed its disk keys to. From then on, the
 	// VM cannot run without that state.
@@ -148,50 +155,70 @@ type Resources struct {
 	MemoryMiB int `json:"memory_mib"`
 }
 
-// Provisioning is the progress of first-boot provisioning. Each step is
-// applied once; afterwards the guest owns its result.
+// Provisioning records what was put on the setup stick and its outcome.
+// A password, even while being set, is never part of vm.json.
 type Provisioning struct {
-	// OptedOut: OGVM_ROOT_PASSWORD was empty, so nothing is provisioned.
+	// OptedOut: no setup was requested.
 	OptedOut bool `json:"opted_out,omitempty"`
-	// PendingRootPassword is the password being set, recorded before the
-	// guest is asked to take it, so an interrupted change can be resumed.
-	PendingRootPassword string `json:"pending_root_password,omitempty"`
-	// RootPassword is the password the root password step set, kept until
-	// provisioning is complete.
-	RootPassword string `json:"root_password,omitempty"`
-	// DefaultPassword: provisioning used ogvm's public default and
-	// imported no startup config that could have replaced it.
-	DefaultPassword bool `json:"default_password,omitempty"`
-	// Addresses are the static addresses the address step gives, recorded
-	// as it starts; each records whether it was given.
+	// FactoryPassword: setup left the factory password in place.
+	FactoryPassword bool `json:"factory_password,omitempty"`
+	// Failure records the reason and what to do next. It is permanent,
+	// but the VM can still be used on the console.
+	Failure   string    `json:"failure,omitempty"`
 	Addresses []Address `json:"addresses,omitempty"`
-	// AddressesDone: the address step is done.
-	AddressesDone bool `json:"addresses_done,omitempty"`
-	// Hostname is the hostname the hostname step set.
-	Hostname string `json:"hostname,omitempty"`
-	// StartupConfig is the SHA256 of the startup config whose import
-	// started, recorded as it starts.
-	StartupConfig string `json:"startup_config,omitempty"`
-	// StartupConfigApplied: its import succeeded.
-	StartupConfigApplied bool `json:"startup_config_applied,omitempty"`
-	// StartupConfigPartial: its import was interrupted and could not be
-	// applied again, so the guest may hold only part of it.
+	Hostname  string    `json:"hostname,omitempty"`
+	// StartupConfig is the SHA256 of the startup config.
+	StartupConfig        string `json:"startup_config,omitempty"`
+	StartupConfigApplied bool   `json:"startup_config_applied,omitempty"`
+	// StartupConfigPartial is a record from older versions of ogvm.
 	StartupConfigPartial bool `json:"startup_config_partial,omitempty"`
-	// ImportCrashed is the SHA256 of a startup config that ogcli import
-	// crashed on once; RestoreCrashed: ogcli restore crashed as it undid an
-	// interrupted import. Each is tried once more.
-	ImportCrashed  string `json:"import_crashed,omitempty"`
-	RestoreCrashed bool   `json:"restore_crashed,omitempty"`
-	// CrashedStartupConfig is the SHA256 of a startup config ogcli import
-	// crashed on twice, which is not imported again; StartupConfigCrash is
-	// the exception it crashed with.
-	CrashedStartupConfig string `json:"crashed_startup_config,omitempty"`
-	StartupConfigCrash   string `json:"startup_config_crash,omitempty"`
 	// IdentityRegenerated: a clone made its own SSH keys, HTTPS
 	// certificate and machine ID, in place of its golden image's.
 	IdentityRegenerated bool `json:"identity_regenerated,omitempty"`
-	// Complete: every step is done and the console was logged out.
-	Complete bool `json:"complete,omitempty"`
+	Complete            bool `json:"complete,omitempty"`
+}
+
+// Pending reports whether this VM still needs its setup stick.
+func (p Provisioning) Pending() bool { return !p.Complete && p.Failure == "" }
+
+// Settings reports whether the user supplied settings, besides any clone identity work.
+func (p Provisioning) Settings() bool {
+	return !p.OptedOut && (!p.FactoryPassword || p.Hostname != "" || len(p.Addresses) != 0 || p.StartupConfig != "")
+}
+
+func (p Provisioning) String() string {
+	switch {
+	case p.Failure != "":
+		return "failed: " + p.Failure
+	case !p.Complete:
+		return "pending"
+	case p.OptedOut:
+		return "none (factory settings)"
+	}
+	password := "root password set"
+	if p.FactoryPassword {
+		password = "factory root password"
+	}
+	if p.StartupConfigPartial {
+		password = "root password may have changed"
+	}
+	result := "complete: " + password
+	if p.IdentityRegenerated {
+		result += ", SSH keys, HTTPS certificate and machine ID made anew"
+	}
+	for _, a := range p.Addresses {
+		result += ", " + a.String()
+	}
+	if p.Hostname != "" {
+		result += ", hostname " + p.Hostname
+	}
+	switch {
+	case p.StartupConfigApplied:
+		result += ", startup config applied (sha256 " + p.StartupConfig + ")"
+	case p.StartupConfigPartial:
+		result += ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
+	}
+	return result
 }
 
 // String describes the address, as in "net3 10.0.1.2/30 via 10.0.1.1".
@@ -209,10 +236,6 @@ type Address struct {
 	Address string `json:"address"`
 	// Gateway is the IPv4 gateway, if any.
 	Gateway string `json:"gateway,omitempty"`
-	// Connection is the guest's connection being updated, if any.
-	Connection string `json:"connection,omitempty"`
-	// Applied: the guest has it.
-	Applied bool `json:"applied,omitempty"`
 }
 
 // Parse returns the address and gateway (invalid if none).
@@ -244,9 +267,6 @@ func checkAddresses(addrs []Address, m model.Model) error {
 			return fmt.Errorf("%s has two addresses", a.Port)
 		}
 		ports[a.Port] = true
-		if !connectionPattern.MatchString(a.Connection) {
-			return fmt.Errorf("%s: invalid connection id %q", a.Port, a.Connection)
-		}
 		prefix, gw, err := a.Parse()
 		if err == nil {
 			err = config.CheckHost(prefix)
@@ -265,9 +285,6 @@ func checkAddresses(addrs []Address, m model.Model) error {
 	return nil
 }
 
-// connectionPattern is what a guest connection's id can be.
-var connectionPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{0,64}$`)
-
 var (
 	idPattern     = regexp.MustCompile(`^[0-9a-f]{24}$`)
 	buildPattern  = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}$`)
@@ -285,10 +302,10 @@ func NewID() (string, error) {
 
 // NeedsTPMState reports whether vm.json shows that the VM cannot run
 // without its TPM state: its TPM was initialized or, for a VM from an ogvm
-// that did not record that, provisioning got past the guest's login.
+// that did not record that, provisioning finished.
 func (vm *VM) NeedsTPMState() bool {
 	p := vm.Provisioning
-	return vm.TPMInitialized || p.PendingRootPassword != "" || p.RootPassword != "" || p.Complete && !p.OptedOut
+	return vm.TPMInitialized || p.Complete && !p.OptedOut
 }
 
 // Serial is the serial number. A clone of a golden image on the legacy
@@ -323,7 +340,7 @@ func Load(dir string) (*VM, error) {
 	case vm.Schema > 0 && vm.Schema < AddressesSchema:
 		return nil, fmt.Errorf("%s has schema %d, from a build of ogvm before v0.1.0, which this ogvm does not read: recreate this VM", path, vm.Schema)
 	case !readable(vm.Schema):
-		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d to %d)", path, vm.Schema, AddressesSchema, Schema)
+		return nil, fmt.Errorf("%s has schema %d, which this ogvm does not read (it reads %d to %d)", path, vm.Schema, AddressesSchema, SetupSchema)
 	}
 	if err := vm.validate(); err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
@@ -334,7 +351,7 @@ func Load(dir string) (*VM, error) {
 func (vm *VM) validate() error {
 	switch {
 	case !readable(vm.Schema):
-		return fmt.Errorf("schema %d is not %d to %d", vm.Schema, AddressesSchema, Schema)
+		return fmt.Errorf("schema %d is not %d to %d", vm.Schema, AddressesSchema, SetupSchema)
 	case vm.Resources == nil:
 		return errors.New("no resources")
 	case !idPattern.MatchString(vm.ID):
@@ -359,11 +376,15 @@ func (vm *VM) validate() error {
 	}
 	if p := vm.Provisioning; p.StartupConfig != "" && (!sha256Pattern.MatchString(p.StartupConfig) || p.OptedOut || vm.Schema < StartupConfigSchema) ||
 		p.StartupConfig == "" && (p.StartupConfigApplied || p.StartupConfigPartial) || p.StartupConfigApplied && p.StartupConfigPartial ||
-		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial ||
-		p.CrashedStartupConfig != "" && !sha256Pattern.MatchString(p.CrashedStartupConfig) ||
-		p.ImportCrashed != "" && !sha256Pattern.MatchString(p.ImportCrashed) ||
-		(p.CrashedStartupConfig == "") != (p.StartupConfigCrash == "") || len(p.StartupConfigCrash) > 1024 {
+		p.Complete && p.StartupConfig != "" && !p.StartupConfigApplied && !p.StartupConfigPartial {
 		return errors.New("invalid startup config progress")
+	}
+	if p := vm.Provisioning; vm.Schema == SetupSchema && (p.Complete || p.OptedOut) ||
+		p.Failure != "" && vm.Schema != SetupSchema {
+		return errors.New("invalid USB setup state")
+	}
+	if vm.AwaitingLogin && (!vm.Provisioning.OptedOut || !vm.Provisioning.Complete || vm.Golden != nil || vm.Clone != nil) {
+		return errors.New("only a new VM without setup can be waiting for its first login prompt")
 	}
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
@@ -425,8 +446,9 @@ func (vm *VM) validateGolden() error {
 
 // Save atomically replaces dir's vm.json.
 func (vm *VM) Save(dir string) error {
-	// What this ogvm writes is its own schema.
-	if readable(vm.Schema) {
+	// Even the TPM and boot records must keep the temporary schema until
+	// setup succeeds. After that, 0.3.2 can run the VM again.
+	if readable(vm.Schema) && (vm.Schema != SetupSchema || vm.Provisioning.Complete) {
 		vm.Schema = Schema
 	}
 	if err := vm.validate(); err != nil {

@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -402,21 +401,41 @@ func TestPrepareCloneSettings(t *testing.T) {
 	}
 	// The golden image's own bundle, and a startup config for its firmware,
 	// which first boot applies.
-	r, vm, err := prepare(map[string]string{config.EnvFirmware: bundle, config.EnvStartupConfig: startup})
-	if err != nil || string(r.prepared) != startup || vm.Provisioning.Complete {
-		t.Fatalf("%v, prepared %q, %+v", err, r.prepared, vm)
+	_, vm, err := prepare(map[string]string{config.EnvFirmware: bundle, config.EnvStartupConfig: startup})
+	if err != nil || vm.Provisioning.StartupConfig != fmt.Sprintf("%x", sha256.Sum256([]byte(startup))) || vm.Provisioning.Complete {
+		t.Fatalf("%v, %+v", err, vm)
 	}
-	// Opted out: complete as it is, with the golden image's identity.
-	r, vm, err = prepare(map[string]string{config.EnvRootPassword: ""})
+	// Even without settings the clone must make its own identity.
+	r, vm, err := prepare(map[string]string{config.EnvRootPassword: ""})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded, err := vmdir.Load(r.dir); err != nil || !reflect.DeepEqual(loaded.Provisioning, vmdir.Provisioning{OptedOut: true, Complete: true}) || loaded.Clone == nil {
+	if loaded, err := vmdir.Load(r.dir); err != nil || !loaded.Provisioning.Pending() || loaded.Provisioning.Settings() || loaded.Clone == nil {
 		t.Fatalf("%+v, %v", loaded, err)
 	}
-	m := &machine{vm: vm}
-	if err := r.planProvisioning(m); err != nil || m.plan.RegenerateIdentity {
-		t.Fatalf("%v, %+v", err, m.plan)
+	if _, err := os.Stat(filepath.Join(r.dir, vmdir.TmpDir, setupDir, stick)); err != nil {
+		t.Fatal(err)
+	}
+	// A partial setup can have changed both the overlay and the TPM.
+	diskFile := filepath.Join(r.dir, vmdir.DiskFile)
+	tpm := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
+	before, err := os.ReadFile(diskFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{diskFile, tpm} {
+		if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := r.restartSetup(vm); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(tpm); err != nil || string(data) != "TPM state" {
+		t.Fatalf("restored TPM state %q: %v", data, err)
+	}
+	if data, err := os.ReadFile(diskFile); err != nil || !slices.Equal(data, before) {
+		t.Fatalf("wrong overlay after retry: %v", err)
 	}
 	// What contradicts the golden image.
 	other := filepath.Join(t.TempDir(), "other.raucb")

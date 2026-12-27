@@ -30,7 +30,7 @@ property on ARM, or its QEMU firmware entry and VM serial number on x86.
 ogvm selects the slot from the GRUB environment. The guest mounts that
 slot's SquashFS, keeps settings on the boot partition, marks the slot good
 and starts a login prompt on the system console. `ogcli` implements just the
-requests and fields in ogvm's provisioning exchange. The serial cards echo
+commands and fields used by the setup script and tests. The serial cards echo
 bytes back on the same port; there is no terminal server.
 
 After showing its first login prompt, an unconfigured guest with a USB
@@ -59,9 +59,10 @@ hostname, slot, version, addresses and default route from the guest itself.
 The [access checks](../e2e/access.sh) run on Docker's default bridge, without
 `NET_ADMIN` or `/dev/net/tun`. Docker publishes 443 and 22 on free host
 loopback ports. The tests watch for premature replies, listeners or `access`
-in `status.json` during setup. They check that only the public default
-password is reported, and not with a startup config. Opting out gives
-immediate access. Making a golden image opens neither port.
+in `status.json` during setup. A VM with no settings keeps the factory
+login, whether `OGVM_ROOT_PASSWORD` is unset or empty. Only the factory
+password is reported, never one set by the user or a startup config.
+Making a golden image opens neither port.
 
 On `net4` (CM) or `net3` (OM), BusyBox `udhcpc` gets a lease without a
 gateway or DNS. On that address `tcpsvd` reports the DHCP options and
@@ -121,9 +122,11 @@ leave the golden image's disk, TPM state and metadata unchanged.
 
 The [startup config test](../e2e/startup-config.sh) uses the repository's
 [example](../../examples/containerlab/startup-config.cfg). On one OM2248-10G
-it checks refusal of a bad setting, then interrupts the corrected import
-after the address on `net1` answers a ping. The next run must restore the
-saved settings before retrying: adding the address twice would fail.
+it checks that a refused setting leaves the console available and that
+restarting with a corrected file doesn't repeat setup. On a new VM it
+interrupts the import after the address on `net1` answers a ping. The next
+run gets a link on `net2` to let the import finish. It must start from a
+fresh disk with the same identity: adding the address twice would fail.
 The test checks both users on the console, the addresses, gateway, LLDP
 setting and config digest. It checks both logins and the settings again
 after a restart and after recreating the container with a changed file
