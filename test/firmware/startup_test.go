@@ -27,6 +27,9 @@ func TestStartupConfig(t *testing.T) {
 	}
 	t.Parallel()
 	good := exampleConfig(t) + "\n# fixture: interrupt\n"
+	// Keep LabRoot-2026 but use explicit rounds. Operator still uses the default.
+	const rootWithRounds = `users[0].hashed_password="$6$rounds=6500$ogvmLabRoot2026$sOvPUYBODpovjnZtwNzQuRtQPXdLSax8q6Xh/./V.9Ky42QnMPgV12fulH9LlBW6.5j.vmaItvJqN1DmTFmF/0"`
+	good = regexp.MustCompile(`users\[0\]\.hashed_password="[^"]+"`).ReplaceAllLiteralString(good, rootWithRounds)
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(good)))
 	path := filepath.Join(t.TempDir(), "startup.cfg")
 	data := t.TempDir()
