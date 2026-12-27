@@ -397,11 +397,11 @@ func (r *runner) open(ctx context.Context) (*vmdir.VM, error) {
 		if vm.Schema != vmdir.SetupSchema {
 			return nil, errors.New("first-boot provisioning by an older ogvm did not finish; finish it with that version or create a new VM")
 		}
-		if err := r.restartSetup(vm); err != nil {
+		if err := r.restartSetup(vm, "setup was interrupted"); err != nil {
 			return nil, err
 		}
 	case vm.AwaitingLogin && noFreshDisk == nil:
-		if err := r.restartSetup(vm); err != nil {
+		if err := r.restartSetup(vm, "the Opengear was stopped before its first login prompt"); err != nil {
 			return nil, err
 		}
 	default:
@@ -888,7 +888,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 	if m.model.Cellular && vm.NeverBooted {
 		r.logf("note: the %s's cellular modem is not emulated: its first boot waits five minutes for it", vm.Model)
 	}
-	failures, retries := 0, 0
+	failures, retries, startedOver := 0, 0, false
 	for boot := 1; ; boot++ {
 		if ctx.Err() != nil && m.making {
 			return fmt.Errorf("stopped before the golden image was made: remove %s and make it again", r.dir)
@@ -923,7 +923,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 			if retries >= 3 {
 				return errors.New("the guest rebooted three times before USB setup finished; stopping" + m.slowFirstBoot() + m.startsOver())
 			}
-			if err := r.restartSetup(m.vm); err != nil {
+			if err := r.restartSetup(m.vm, "setup was interrupted"); err != nil {
 				return err
 			}
 			failures = 0
@@ -951,6 +951,13 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 				}
 			}
 			r.logf("the guest rebooted; starting it again")
+		case failures+1 >= 3 && !startedOver && m.startsOver() != "":
+			// The firmware may have stopped while making its configuration
+			// database, after which every boot fails the same way.
+			startedOver, failures = true, 0
+			if err := r.restartSetup(m.vm, "the Opengear restarted three times before its first login prompt"); err != nil {
+				return err
+			}
 		case failures+1 >= 3:
 			return errors.New("the guest rebooted three times without marking its boot slot good; stopping" + m.slowFirstBoot() + m.startsOver())
 		case m.retried:

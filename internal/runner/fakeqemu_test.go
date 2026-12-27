@@ -1021,13 +1021,19 @@ func TestTwoFailedBootsUseUpBothSlots(t *testing.T) {
 
 func TestThreeFailedFirstBootsStop(t *testing.T) {
 	// Each retries the slot, which keeps its trial; the third stops. A VM
-	// awaiting its first login prompt starts over on its next start.
+	// awaiting its first login prompt starts over on its fresh disk once
+	// first, and again on its next start.
 	failing := fakeBoot{Say: "Loading...\n"}
 	for _, awaiting := range []bool{false, true} {
+		boots, startsOver := []fakeBoot{failing, failing, failing}, 0
+		if awaiting {
+			boots, startsOver = append(boots, failing, failing, failing), 1
+		}
 		dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted, vm.AwaitingLogin = true, awaiting },
-			failing, failing, failing, fakeBoot{Say: "Welcome\n", Poweroff: true})
-		if err == nil || !strings.Contains(err.Error(), "rebooted three times without marking its boot slot good") || strings.Count(qemu, "launch") != 3 ||
-			strings.Contains(log, "booting platypus_1") || strings.Contains(err.Error(), "starts the first boot over on a fresh disk") != awaiting {
+			append(boots, fakeBoot{Say: "Welcome\n", Poweroff: true})...)
+		if err == nil || !strings.Contains(err.Error(), "rebooted three times without marking its boot slot good") || strings.Count(qemu, "launch") != len(boots) ||
+			strings.Contains(log, "booting platypus_1") || strings.Contains(err.Error(), "starts the first boot over on a fresh disk") != awaiting ||
+			strings.Count(log, "restarted three times before its first login prompt; starting again on a fresh disk") != startsOver {
 			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 		}
 		// The trial kept, and settled.

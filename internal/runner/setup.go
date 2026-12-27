@@ -178,14 +178,13 @@ func (r *runner) copyInitial(vm *vmdir.VM, dir string, restore bool) error {
 	return nil
 }
 
-func (r *runner) restartSetup(vm *vmdir.VM) error {
-	files := []string{vmdir.DiskFile}
+// restartSetup starts the first boot over on the fresh disk, logging why.
+func (r *runner) restartSetup(vm *vmdir.VM, why string) error {
+	files, settings := []string{vmdir.DiskFile}, ""
 	if vm.Provisioning.Pending() {
-		r.logf("first boot: setup was interrupted; starting again on a fresh disk with the same instance ID and the original settings")
-		files = append(files, stick)
-	} else {
-		r.logf("first boot: the Opengear was stopped before its first login prompt; starting again on a fresh disk with the same instance ID")
+		files, settings = append(files, stick), " and the original settings"
 	}
+	r.logf("first boot: %s; starting again on a fresh disk with the same instance ID%s", why, settings)
 	tmp := filepath.Join(r.dir, vmdir.TmpDir)
 	dir := filepath.Join(tmp, setupDir)
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
