@@ -1493,7 +1493,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	// A disabled console must not lock people out on later boots.
 	canLogin := !m.making && !firstLogin
 	var usbBy <-chan time.Time
-	if m.usb != "" && canLogin && m.vm.Provisioning.Complete && !neverBooted {
+	if m.usb != "" && canLogin {
 		usbBy = time.After(promptWarning)
 	}
 	pendingUSB, noPrompt := m.usb != "", false

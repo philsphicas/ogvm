@@ -4,7 +4,6 @@ package provision
 import (
 	"context"
 	_ "embed"
-	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -73,23 +72,7 @@ func Make(ctx context.Context, work, path, id string, m model.Model, s config.Se
 	if err := write("setup.sh", sh.String()); err != nil {
 		return err
 	}
-	// mkfs copies the builder's UIDs. Restrict the root directory itself
-	// to guest root, even if the guest has a user with the builder's UID.
-	if err := usb.Format(ctx, path, dir, "8M"); err != nil {
-		return err
-	}
-	if _, err := tool.Run(ctx, nil, 0, "debugfs", "-w", "-R", "set_inode_field / mode 040700", path); err != nil {
-		return err
-	}
-	// debugfs can exit successfully even when the requested change failed.
-	out, err := tool.Run(ctx, nil, 0, "debugfs", "-R", "stat /", path)
-	if err != nil {
-		return err
-	}
-	if !strings.Contains(strings.Join(strings.Fields(string(out)), " "), "Mode: 0700") {
-		return errors.New("the setup stick's root directory is not private")
-	}
-	return nil
+	return usb.Format(ctx, path, dir, "8M")
 }
 
 const rootConfig = `ogcli merge users <<'END'

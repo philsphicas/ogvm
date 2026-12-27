@@ -24,8 +24,24 @@ func Format(ctx context.Context, path, dir, size string) error {
 	if err := image.Close(); err != nil {
 		return err
 	}
-	_, err = tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-E", "root_owner=0:0", "-d", dir, path, size)
-	return err
+	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-E", "root_owner=0:0", "-d", dir, path, size); err != nil {
+		return err
+	}
+	// mkfs copies the builder's UIDs. Restrict the root directory itself
+	// to guest root, even if the guest has a user with the builder's UID.
+	if _, err := tool.Run(ctx, nil, 0, "debugfs", "-w", "-R", "set_inode_field / mode 040700", path); err != nil {
+		return err
+	}
+	// debugfs can exit successfully even when the requested change failed.
+	out, err := tool.Run(ctx, nil, 0, "debugfs", "-R", "stat /", path)
+	if err != nil {
+		return err
+	}
+	root := strings.Join(strings.Fields(string(out)), " ")
+	if !strings.Contains(root, "Mode: 0700") || !strings.Contains(root, "User: 0 Group: 0") {
+		return errors.New("the USB stick's root directory is not private")
+	}
+	return nil
 }
 
 // Leave room on the 2 GiB stick for filesystem overhead and guest writes.
@@ -39,6 +55,7 @@ const (
 type Folder struct {
 	Manifest bool
 	dir      string
+	root     os.FileInfo
 	files    []entry
 	size     int64
 }
@@ -66,7 +83,7 @@ func Inspect(ctx context.Context, dir string) (*Folder, error) {
 		return nil, err
 	}
 	defer func() { _ = root.Close() }()
-	folder := &Folder{dir: dir}
+	folder := &Folder{dir: dir, root: info}
 	err = fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -102,6 +119,19 @@ func Inspect(ctx context.Context, dir string) (*Folder, error) {
 		return nil, fmt.Errorf("checking %s: %w", dir, err)
 	}
 	return folder, nil
+}
+
+// HasDir recognizes the folder and its subdirectories even under bind mounts.
+func (f *Folder) HasDir(info os.FileInfo) bool {
+	if os.SameFile(info, f.root) {
+		return true
+	}
+	for _, e := range f.files {
+		if e.info.IsDir() && os.SameFile(info, e.info) {
+			return true
+		}
+	}
+	return false
 }
 
 // Make builds a writable stick for one run in the private work directory.

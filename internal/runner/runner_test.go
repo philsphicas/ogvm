@@ -145,6 +145,24 @@ func TestUSBConflicts(t *testing.T) {
 	}
 }
 
+func TestVMDirectoryThroughUSBAlias(t *testing.T) {
+	saved := containerUSB
+	t.Cleanup(func() { containerUSB = saved })
+	containerUSB = t.TempDir()
+	alias := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(containerUSB, alias); err != nil {
+		t.Fatal(err)
+	}
+	folder, err := usb.Inspect(t.Context(), containerUSB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := runner{dir: filepath.Join(alias, "new"), usb: folder}
+	if err := r.checkUSB(nil); err == nil || !strings.Contains(err.Error(), "separate folders") {
+		t.Fatalf("VM directory inside /usb: %v", err)
+	}
+}
+
 func TestConsoleDir(t *testing.T) {
 	r, _ := testRunner(t, map[string]string{})
 	saved := containerConsoles

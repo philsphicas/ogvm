@@ -732,6 +732,16 @@ func TestMountedUSBWaitsForSetup(t *testing.T) {
 	if copies, err := filepath.Glob(filepath.Join(dir, vmdir.TmpDir, "boot-usb-*")); err != nil || len(copies) != 0 {
 		t.Fatalf("left USB copies: %v, %v", copies, err)
 	}
+
+	// A failed setup can leave the slot unmarked. A later boot still
+	// gets the data stick, but must not open the forwarded ports.
+	_, log, qemu, err = fakeRun(t, fresh, func(vm *vmdir.VM) {
+		pendingSetup(vm)
+		vm.Provisioning.Failure = "import refused"
+	}, fakeBoot{Say: kernelSays, WaitFor: plugged, Poweroff: true})
+	if err != nil || !strings.Contains(qemu, `"drive":"stick"`) || strings.Contains(log, "cannot listen on container port") {
+		t.Fatalf("after setup failure: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
 }
 
 func TestSetupReplyAtShutdown(t *testing.T) {

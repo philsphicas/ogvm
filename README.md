@@ -552,8 +552,9 @@ empty VM directory. Restarting with a corrected file won't change the existing V
 
 Mount a folder or volume at `/usb`, for example `-v "$PWD/stick:/usb:ro"` in
 `docker run`. The Opengear gets a writable USB stick with a copy of those files,
-not a live view of the folder. Its writes survive a reboot of the Opengear but
-never go back to the folder. Restarting the **container** makes a fresh copy.
+not a live view of the folder. By default, only root on the Opengear can access
+the stick. Its writes survive a reboot of the Opengear but never go back to the
+folder. Restarting the **container** makes a fresh copy.
 
 To try [USB provisioning](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
 on a new VM, put `manifest.og` and your script in the folder, just as you would on

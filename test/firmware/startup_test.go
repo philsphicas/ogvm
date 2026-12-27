@@ -45,12 +45,22 @@ echo "Finished the user's USB script"
 	}
 	mount := dir + ":/usb:ro"
 	refused(t, "/usb/manifest.og", "-v", mount, "-e", "OGVM_HOSTNAME=lab")
+	// A bind mount can give a subdirectory of the stick another name.
+	nested := filepath.Join(dir, "nested")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	refused(t, "separate folders", "-v", mount, "-v", nested+":/data", "-e", "OGVM_DIR=/data/new")
+	if err := os.Remove(nested); err != nil {
+		t.Fatalf("VM preparation wrote into the USB folder: %v", err)
+	}
 	args := append(firmware("x86", "1.0.0"), "--network", "none", "-v", mount)
 	g := launch(t, t.TempDir(), args...)
 	// The login prompt does not mean the user's script has finished.
-	s := g.waitSerial(t, "", "Finished the user's USB script")
+	g.waitSerial(t, "", "Finished the user's USB script")
+	s := g.wait(t, "", "USB login advice", func(s *vmdir.Status) bool { return s.Access != nil && s.Login != "" })
 	if s.Provisioning != "" || s.ProvisioningState != vmdir.ProvisioningOptedOut ||
-		s.Access == nil || !s.Access.USBManifest || !strings.Contains(s.Login, "your USB stick") {
+		!s.Access.USBManifest || !strings.Contains(s.Login, "your USB stick") {
 		t.Fatalf("unexpected status for a user's script: %+v", s)
 	}
 	c := g.login(t, "LabRoot-2026")

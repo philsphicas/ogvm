@@ -57,6 +57,10 @@ func TestFolderStick(t *testing.T) {
 			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
 				t.Fatalf("image: %v, %v", info, err)
 			}
+			root := strings.Join(strings.Fields(read("stat /")), " ")
+			if !strings.Contains(root, "Mode: 0700") || !strings.Contains(root, "User: 0 Group: 0") {
+				t.Fatalf("guest root: %s", root)
+			}
 			if read("cat /sub/.hidden") != "before\x00\n" || !strings.Contains(read("stat /sub/empty"), "Size: 0") ||
 				read("cat /manifest.og") != "script=start.sh\n" || read("cat /start.sh") != "#!/bin/sh\n" || read("stat /setup.sh") != "" {
 				t.Fatal("guest did not get a private copy of just the mounted files")

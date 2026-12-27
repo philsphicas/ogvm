@@ -17,6 +17,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/listener"
 	"github.com/philsphicas/ogvm/internal/netwire"
+	"github.com/philsphicas/ogvm/internal/usb"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -65,6 +66,15 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	// being made, once its lock shows whether it is running.
 	if vm, err := vmdir.Load(dir); err == nil && vm.Golden != nil && vm.Golden.State == vmdir.GoldenMade {
 		return 1, refuseGolden(dir, vm)
+	}
+	// Don't create or take ownership of a directory on the user's stick.
+	// The runner inspects it again with its own permissions.
+	folder, err := usb.Inspect(context.Background(), containerUSB)
+	if err != nil {
+		return 1, err
+	}
+	if err := checkUSBDir(dir, folder); err != nil {
+		return 1, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return 1, err
