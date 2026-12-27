@@ -575,11 +575,16 @@ func TestGoldenPowersOff(t *testing.T) {
 	}
 }
 
+// The next start of a VM still awaiting its first login prompt begins on its
+// fresh disk, not on the other slot.
 func TestAQuietRestartWithoutDiskWritesStops(t *testing.T) {
-	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: kernelSays})
-	if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good, before printing anything but kernel messages or writing to its disk") ||
-		!strings.Contains(err.Error(), "Stopped so as not to use up the other slot's trial too") || strings.Count(qemu, "launch") != 1 {
-		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	for _, awaiting := range []bool{false, true} {
+		_, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.AwaitingLogin = awaiting }, fakeBoot{Say: kernelSays})
+		if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good, before printing anything but kernel messages or writing to its disk") ||
+			!strings.Contains(err.Error(), "Stopped so as not to use up the other slot's trial too") || strings.Count(qemu, "launch") != 1 ||
+			strings.Contains(err.Error(), "boots the other slot") == awaiting || strings.Contains(err.Error(), "first boot again on a fresh disk") != awaiting {
+			t.Fatalf("awaiting %t: Run: %v\nlog:\n%s\nQEMU:\n%s", awaiting, err, log, qemu)
+		}
 	}
 }
 

@@ -939,7 +939,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 				r.logf("the guest restarted without printing anything but kernel messages, but its disk changed during the boot: it likely got past its disk keys")
 			case !m.retried:
 				// Booting on would use up the other slot's trial the same way.
-				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, unsealCause(m.vm))
+				return quietRestartError(slot, filepath.Join(r.dir, vmdir.LogsDir), m.wrote, unsealCause(m.vm), m.startsOver() != "")
 			}
 		}
 		switch {
@@ -2031,17 +2031,22 @@ func tpmInitialized(dir string, vm *vmdir.VM) error {
 
 // quietRestartError explains a stop after a quiet restart, in which the
 // guest, as wrote says, did not write to its disk. changed is unsealCause's.
-func quietRestartError(slot, logs string, wrote diskWrites, changed string) error {
+// fresh: the next start begins the first boot again on its fresh disk.
+func quietRestartError(slot, logs string, wrote diskWrites, changed string, fresh bool) error {
 	what := "before printing anything but kernel messages or writing to its disk"
 	if wrote == diskUnknown {
 		what = "before printing anything but kernel messages (ogvm could not tell whether it wrote to its disk)"
+	}
+	next := "the next start boots the other slot if it is still good"
+	if fresh {
+		next = "the next start begins the first boot again on a fresh disk"
 	}
 	return fmt.Errorf("the guest restarted without marking %s good, %s; see the serial log in %s. "+
 		"Likely causes: the firmware could not unseal its disk keys from the TPM, because %s not what it was when it sealed them; "+
 		"or the firmware restarted itself early in its boot. "+
 		"Stopped so as not to use up the other slot's trial too. "+
-		"Check that the VM directory and its settings are as they were, then start it again: the next start boots the other slot if it is still good",
-		slot, what, logs, changed)
+		"Check that the VM directory and its settings are as they were, then start it again: %s",
+		slot, what, logs, changed, next)
 }
 
 // unsealCause says what, changed, would keep the firmware of vm from
