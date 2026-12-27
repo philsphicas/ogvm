@@ -45,6 +45,18 @@ status() {
 	fi
 	printf '%s' "$snap" | jq -e "$1" >/dev/null
 }
+provisioned() {
+	status '.provisioning_state == "complete"' && return 0
+	# Docker can accept TCP connections even with no listener in the container.
+	# Check for LISTEN (0A) on ports 443 (01BB) and 22 (0016) inside it.
+	sockets=$(docker exec "$vm" sh -c 'cat /proc/net/tcp*') || fail "cannot read TCP sockets"
+	if printf '%s\n' "$sockets" | awk '$4 == "0A" && $2 ~ /:(01BB|0016)$/ { found=1 } END { exit !found }'; then
+		# Provisioning may have finished between reading status and the sockets.
+		status '.provisioning_state == "complete"' || fail "listening before provisioning finished"
+		return 0
+	fi
+	return 1
+}
 https() {
 	code=$(curl --noproxy '*' -ks --max-time 10 -o /dev/null -w '%{http_code}' "https://$web/") || return 1
 	[ "$code" = 200 ]
@@ -60,16 +72,12 @@ check_access() {
 }
 
 wait_for 300 "first boot" status '.state == "running" and .provisioning_state == "in_progress"'
-status '.access == null and .ports[-1].held and (.ports[-1].carrier | not)' || fail "private link not held"
-# Docker can accept TCP connections even with no listener inside the container.
-# Check for LISTEN (0A) on ports 443 (01BB) and 22 (0016) in the container itself.
-sockets=$(docker exec "$vm" sh -c 'cat /proc/net/tcp*')
-if printf '%s\n' "$sockets" | awk '$4 == "0A" && $2 ~ /:(01BB|0016)$/ { found=1 } END { exit !found }'; then
-	fail "listening before provisioning finished"
-fi
+printf '%s' "$snap" | jq -e '.access == null and .ports[-1].held and (.ports[-1].carrier | not)' >/dev/null ||
+	fail "private link not held"
+wait_for 1200 "provisioning with neither port open" provisioned
 ready='.state == "running" and .provisioning_state == "complete" and
 	.access.via == .ports[-1].name and .access.https == 443 and .access.ssh == 22'
-wait_for 1200 "provisioning and forwarding" status "$ready"
+wait_for 60 "forwarding" status "$ready"
 check_access
 boots=$(printf '%s' "$snap" | jq -er .boots)
 guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &'
