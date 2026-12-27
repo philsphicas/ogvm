@@ -621,9 +621,10 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
 		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
 		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
-	}, fakeBoot{Say: "Loading...\n"}, fakeBoot{Say: prompt},
+	}, fakeBoot{Say: kernelSays, Write: true}, fakeBoot{Say: prompt},
 		fakeBoot{Say: prompt + "ogvm-0123456789abcdef01234567 factory\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "still waiting for the Opengear's login prompt; check the console or ") ||
+		!strings.Contains(log, "its disk changed during the boot") || strings.Count(log, "platypus_0 keeps its trial; starting it again") != 1 ||
 		strings.Count(qemu, "device_add") != 2 || !strings.Contains(qemu, "device_add on boot 2") ||
 		!strings.Contains(qemu, "device_add on boot 3") || !strings.Contains(qemu, "device_del on boot 3") ||
 		strings.Count(log, "cannot listen on container port 443") != 1 || strings.Count(log, "cannot listen on container port 22") != 1 {
@@ -636,15 +637,17 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 }
 
 func TestSetupStickIgnored(t *testing.T) {
-	saved := stickTimeout
-	t.Cleanup(func() { stickTimeout = saved })
-	stickTimeout = 10 * time.Millisecond
+	warning, timeout := stickWarning, stickTimeout
+	t.Cleanup(func() { stickWarning, stickTimeout = warning, timeout })
+	stickWarning, stickTimeout = 10*time.Millisecond, 100*time.Millisecond
 	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
 		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
 		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
 	}, fakeBoot{Say: "om2248-10g login: ", Poweroff: true})
 	if err != nil || !strings.Contains(qemu, "device_del") || strings.Contains(log, "cannot listen on container port") ||
-		!strings.Contains(log, "create a new VM") || !strings.Contains(log, "the guest powered off") {
+		!strings.Contains(log, "still waiting for the Opengear to run the USB setup script") ||
+		!strings.Contains(log, "create a new VM with CPU to spare") || strings.Contains(log, "correct the settings") ||
+		!strings.Contains(log, "the guest powered off") {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
 	vm, err := vmdir.Load(dir)

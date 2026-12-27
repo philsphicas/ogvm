@@ -254,11 +254,16 @@ Only root on the Opengear can read the setup stick. It carries a hash of
 container can still read its environment. Treat the startup config and the VM
 directory as private, too.
 
-If you stop the container during setup, the next start tries again on a fresh disk
-with the same instance ID and the original settings. If setup **fails**, `docker logs`
-and `ogvm show` say why. The VM keeps running and you can use its [console](#the-console),
-but ogvm doesn't open the web and SSH ports or retry a partly applied configuration.
-Correct the settings and [create a new VM](#keeping-a-vm).
+If the Opengear restarts before ogvm plugs in the stick, it keeps its progress.
+If it restarts during setup, or you stop the container before setup finishes,
+ogvm starts over on a fresh disk with the same instance ID and the original settings.
+
+On a busy host, the Opengear may take a while to run the script. ogvm logs a
+warning after two minutes and waits up to ten minutes for it to start. If setup
+**fails**, `docker logs` and `ogvm show` say why. The VM keeps running and you can
+use its [console](#the-console), but ogvm doesn't open the web and SSH ports or
+retry a partly applied configuration. [Create a new VM](#keeping-a-vm) after
+correcting the settings, or with CPU to spare if setup timed out.
 
 VMs that finished setup with 0.3.2 keep their settings. Finish an interrupted 0.3.2
 setup with that version before upgrading, or create a new VM. A VM that finished

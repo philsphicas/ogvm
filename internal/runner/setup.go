@@ -24,7 +24,8 @@ const (
 
 var (
 	promptWarning = 5 * time.Minute
-	stickTimeout  = 2 * time.Minute
+	stickWarning  = 2 * time.Minute
+	stickTimeout  = 10 * time.Minute
 )
 
 // setupConfig checks the first-boot settings and returns the exact bytes

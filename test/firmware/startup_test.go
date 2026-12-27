@@ -52,7 +52,7 @@ func TestStartupConfig(t *testing.T) {
 	vm := g.metadata(t)
 	if !strings.Contains(refusal.Provisioning, "the firmware refused the startup config") || !strings.Contains(refusal.Provisioning, "expected a boolean") ||
 		vm.Provisioning.Complete || vm.Provisioning.Failure == "" || vm.Provisioning.StartupConfigApplied ||
-		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "create a new VM") {
+		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "correct the settings and create a new VM") {
 		t.Fatalf("unexpected import refusal: %s", refusal.Provisioning)
 	}
 	command(t, g.login(t, password), `test ! -e /etc/net1 && test ! -e /etc/ogvm-before-startup-config`)

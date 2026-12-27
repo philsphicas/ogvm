@@ -158,7 +158,8 @@ type Provisioning struct {
 	OptedOut bool `json:"opted_out,omitempty"`
 	// FactoryPassword: setup left the factory password in place.
 	FactoryPassword bool `json:"factory_password,omitempty"`
-	// Failure is permanent. The VM can still be used on the console.
+	// Failure records the reason and what to do next. It is permanent,
+	// but the VM can still be used on the console.
 	Failure   string    `json:"failure,omitempty"`
 	Addresses []Address `json:"addresses,omitempty"`
 	Hostname  string    `json:"hostname,omitempty"`
@@ -184,7 +185,7 @@ func (p Provisioning) Settings() bool {
 func (p Provisioning) String() string {
 	switch {
 	case p.Failure != "":
-		return "failed: " + p.Failure + "; correct the settings and create a new VM"
+		return "failed: " + p.Failure
 	case !p.Complete:
 		return "pending"
 	case p.OptedOut:

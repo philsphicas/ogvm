@@ -92,7 +92,7 @@ func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 			SignerCertificate: string(bundle.EncodeCertificate(cert))},
 		Assets:       vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum},
 		Resources:    &vmdir.Resources{CPUs: 4, MemoryMiB: 8192},
-		Provisioning: vmdir.Provisioning{Hostname: "og1", StartupConfig: sum, Failure: "invalid username"}}
+		Provisioning: vmdir.Provisioning{Hostname: "og1", StartupConfig: sum, Failure: "invalid username; correct the settings and create a new VM"}}
 	dir := t.TempDir()
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
