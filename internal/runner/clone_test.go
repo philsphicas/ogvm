@@ -428,7 +428,7 @@ func TestPrepareCloneSettings(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := r.restartSetup(vm); err != nil {
+	if err := r.restartSetup(vm, "setup was interrupted"); err != nil {
 		t.Fatal(err)
 	}
 	if data, err := os.ReadFile(tpm); err != nil || string(data) != "TPM state" {

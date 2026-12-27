@@ -105,21 +105,28 @@ func (r *runner) setupConfig(m model.Model, version string) ([]byte, error) {
 // commit finishes preparing a new VM or clone. The Opengear only runs a
 // USB script while unconfigured. Once it has made even one change, the
 // only safe way to repeat an interrupted setup is on the original disk.
+// Without a setup, the firmware cannot finish its configuration database
+// if it was stopped while making it: that too starts over on this disk.
+// vm.json has SetupSchema until setup succeeds or, without one, until the
+// first login prompt: an older ogvm would leave this disk, and this one
+// would later go back to it.
 func (r *runner) commit(ctx context.Context, work string, vm *vmdir.VM, m model.Model, startup []byte) error {
 	s := r.settings
+	dir := filepath.Join(r.dir, vmdir.TmpDir, setupDir)
+	if vm.Golden == nil {
+		vm.Schema = vmdir.SetupSchema
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			return err
+		}
+	}
 	if vm.Clone == nil && !s.ProvisioningSet() {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
 		vm.AwaitingLogin = vm.Golden == nil
 	} else {
-		vm.Schema = vmdir.SetupSchema
 		p := &vm.Provisioning
 		p.FactoryPassword, p.Hostname, p.Addresses = s.RootPassword == "", s.Hostname, toRecorded(s.Addressing())
 		if len(startup) > 0 {
 			p.StartupConfig = fmt.Sprintf("%x", sha256.Sum256(startup))
-		}
-		dir := filepath.Join(r.dir, vmdir.TmpDir, setupDir)
-		if err := os.Mkdir(dir, 0o700); err != nil {
-			return err
 		}
 		image := filepath.Join(dir, stick)
 		if err := provision.Make(ctx, work, image, vm.ID, m, s, startup, vm.Clone != nil); err != nil {
@@ -128,6 +135,8 @@ func (r *runner) commit(ctx context.Context, work string, vm *vmdir.VM, m model.
 		if err := fsutil.SyncFile(image); err != nil {
 			return err
 		}
+	}
+	if vm.Golden == nil {
 		if err := r.copyInitial(vm, dir, false); err != nil {
 			return fmt.Errorf("keeping a fresh disk for first boot: %w", err)
 		}
@@ -169,15 +178,19 @@ func (r *runner) copyInitial(vm *vmdir.VM, dir string, restore bool) error {
 	return nil
 }
 
-func (r *runner) restartSetup(vm *vmdir.VM) error {
-	r.logf("first boot: setup was interrupted; starting again on a fresh disk with the same instance ID and the original settings")
+// restartSetup starts the first boot over on the fresh disk, logging why.
+func (r *runner) restartSetup(vm *vmdir.VM, why string) error {
+	files, settings := []string{vmdir.DiskFile}, ""
+	if vm.Provisioning.Pending() {
+		files, settings = append(files, stick), " and the original settings"
+	}
+	r.logf("first boot: %s; starting again on a fresh disk with the same instance ID%s", why, settings)
 	tmp := filepath.Join(r.dir, vmdir.TmpDir)
 	dir := filepath.Join(tmp, setupDir)
 	if info, err := os.Lstat(dir); err != nil || !info.IsDir() {
 		return fmt.Errorf("the first boot needs the original files in %s; restore them or create a new VM", dir)
 	}
 	// Check the recovery set before replacing either half of the old one.
-	files := []string{stick, vmdir.DiskFile}
 	if vm.Clone != nil {
 		files = append(files, vmdir.TPMStateFile)
 	}

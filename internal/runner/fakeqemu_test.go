@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -477,9 +478,18 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	if change != nil {
 		change(vm)
 	}
+	// As commit keeps them.
+	if vm.AwaitingLogin {
+		vm.Schema = vmdir.SetupSchema
+	}
 	if vm.Schema == vmdir.SetupSchema {
 		backup := filepath.Join(dir, vmdir.TmpDir, setupDir)
-		writeFile(t, filepath.Join(backup, stick), []byte("stick"), 0o600)
+		if err := os.MkdirAll(backup, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if vm.Provisioning.Pending() {
+			writeFile(t, filepath.Join(backup, stick), []byte("stick"), 0o600)
+		}
 		if err := (&runner{dir: dir}).copyInitial(vm, backup, false); err != nil {
 			t.Fatal(err)
 		}
@@ -565,10 +575,25 @@ func TestGoldenPowersOff(t *testing.T) {
 	}
 }
 
+// The next start of a VM still awaiting its first login prompt begins on its
+// fresh disk, not on the other slot.
 func TestAQuietRestartWithoutDiskWritesStops(t *testing.T) {
-	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: kernelSays})
-	if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good, before printing anything but kernel messages or writing to its disk") ||
-		!strings.Contains(err.Error(), "Stopped so as not to use up the other slot's trial too") || strings.Count(qemu, "launch") != 1 {
+	for _, awaiting := range []bool{false, true} {
+		_, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.AwaitingLogin = awaiting }, fakeBoot{Say: kernelSays})
+		if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good, before printing anything but kernel messages or writing to its disk") ||
+			!strings.Contains(err.Error(), "Stopped so as not to use up the other slot's trial too") || strings.Count(qemu, "launch") != 1 ||
+			strings.Contains(err.Error(), "boots the other slot") == awaiting || strings.Contains(err.Error(), "first boot again on a fresh disk") != awaiting {
+			t.Fatalf("awaiting %t: Run: %v\nlog:\n%s\nQEMU:\n%s", awaiting, err, log, qemu)
+		}
+	}
+}
+
+// A new VM's slot keeps its trial, so its quiet restarts are retried like
+// any other: its firmware also restarts early for reasons other than keys
+// it cannot unseal.
+func TestAQuietRestartOfANewVMIsRetried(t *testing.T) {
+	_, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true }, fakeBoot{Say: kernelSays}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "platypus_0 keeps its trial; starting it again") || strings.Count(qemu, "launch") != 2 {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
 	}
 }
@@ -676,8 +701,14 @@ func TestAccessWaitsForFirstLoginPromptOnly(t *testing.T) {
 		if tc.prompt {
 			_, messages, _ = strings.Cut(log, forwarding)
 		}
-		if err != nil || vm.AwaitingLogin != waiting || strings.Contains(messages, warning) != waiting {
-			t.Fatalf("boot %+v: want awaiting login and warning %t, load: %v\n%s", tc, waiting, err, log)
+		// Older runners refuse the VM until its first login prompt.
+		if err != nil || vm.AwaitingLogin != waiting || (vm.Schema == vmdir.SetupSchema) != waiting || strings.Contains(messages, warning) != waiting {
+			t.Fatalf("boot %+v: want awaiting login, the setup schema and warning %t, load: %v\n%s", tc, waiting, err, log)
+		}
+		// Its fresh disk, restored for this run, stays until the prompt.
+		_, err = os.Stat(filepath.Join(dir, vmdir.TmpDir, setupDir))
+		if strings.Contains(log, "starting again on a fresh disk") != tc.first || errors.Is(err, os.ErrNotExist) == waiting {
+			t.Fatalf("boot %+v: the fresh disk: %v\n%s", tc, err, log)
 		}
 		if s, err := vmdir.ReadStatus(dir); err != nil || s.Access != nil || s.Login != "" || s.State != vmdir.StateStopped {
 			t.Fatalf("after poweroff: %+v, %v", s, err)
@@ -994,17 +1025,27 @@ func TestTwoFailedBootsUseUpBothSlots(t *testing.T) {
 }
 
 func TestThreeFailedFirstBootsStop(t *testing.T) {
-	// Each retries the slot, which keeps its trial; the third stops.
+	// Each retries the slot, which keeps its trial; the third stops. A VM
+	// awaiting its first login prompt starts over on its fresh disk once
+	// first, and again on its next start.
 	failing := fakeBoot{Say: "Loading...\n"}
-	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true }, failing, failing, failing, fakeBoot{Say: "Welcome\n", Poweroff: true})
-	if err == nil || !strings.Contains(err.Error(), "rebooted three times without marking its boot slot good") || strings.Count(qemu, "launch") != 3 ||
-		strings.Contains(log, "booting platypus_1") {
-		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
-	}
-	// The trial kept, and settled.
-	got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
-	if recorded, _ := attempted(t, dir); !maps.Equal(got, fresh) || recorded {
-		t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, fresh, recorded)
+	for _, awaiting := range []bool{false, true} {
+		boots, startsOver := []fakeBoot{failing, failing, failing}, 0
+		if awaiting {
+			boots, startsOver = append(boots, failing, failing, failing), 1
+		}
+		dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted, vm.AwaitingLogin = true, awaiting },
+			append(boots, fakeBoot{Say: "Welcome\n", Poweroff: true})...)
+		if err == nil || !strings.Contains(err.Error(), "rebooted three times without marking its boot slot good") || strings.Count(qemu, "launch") != len(boots) ||
+			strings.Contains(log, "booting platypus_1") || strings.Contains(err.Error(), "starts the first boot over on a fresh disk") != awaiting ||
+			strings.Count(log, "restarted three times before its first login prompt; starting again on a fresh disk") != startsOver {
+			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+		}
+		// The trial kept, and settled.
+		got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
+		if recorded, _ := attempted(t, dir); !maps.Equal(got, fresh) || recorded {
+			t.Fatalf("the GRUB environment %v, want %v; attempt recorded %v", got, fresh, recorded)
+		}
 	}
 }
 

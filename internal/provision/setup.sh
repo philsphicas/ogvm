@@ -5,10 +5,13 @@ set -eu
 umask 077
 
 # Rolling back a refused import stops the USB service and all its children.
-# Run separately so we can still report the Opengear's reason.
+# Run separately so we can still report the Opengear's reason. The second
+# argument names the USB service, found from this process's cgroup.
 if [ "${1-}" != apply ] && command -v systemd-run >/dev/null; then
-	exec systemd-run --wait --quiet --collect --working-directory="$PWD" /bin/sh ./setup.sh apply
+	exec systemd-run --wait --quiet --collect --working-directory="$PWD" \
+		/bin/sh ./setup.sh apply "$(sed -n 's|^0::.*/||p' /proc/self/cgroup)"
 fi
+service=${2-}
 
 begin() {
 	marker=$1
@@ -38,8 +41,15 @@ report() {
 		result="failed $step: ${reason:-the setup script stopped early}"
 	fi
 	rm -f "$work/output" "$work/conns"
-	rmdir "$work"
+	# ogvm unplugs the stick when it sees the result, and systemd then kills
+	# the USB service if it is still running. So report once it has ended.
+	if [ -n "$service" ] && printf '\n%s %s\n' "$marker" "$result" >"$work/result" &&
+		systemd-run --no-block --quiet --collect -p After="$service" \
+			/bin/sh -c 'cat "$0/result" >/dev/console; rm -r "$0"' "$work"; then
+		return
+	fi
 	printf '\n%s %s\n' "$marker" "$result" >/dev/console
+	rm -r "$work"
 }
 
 run() {

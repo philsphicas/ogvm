@@ -295,6 +295,13 @@ directory as private, too.
 If the Opengear restarts before ogvm plugs in the stick, it keeps its progress.
 If it restarts during setup, or you stop the container before setup finishes,
 ogvm starts over on a fresh disk with the same instance ID and the original settings.
+A new VM without settings starts over the same way if you stop the container before
+its first login prompt: the firmware cannot finish setting up its configuration if
+it was stopped in the middle. Either VM also starts over once by itself if the
+Opengear restarts three times in a row before its first login prompt. Starting over
+discards anything changed on the old disk, for example over a lab link. So before you
+change anything, wait until ogvm says how to sign in, in its log or
+[in `status.json`](#waiting-for-a-vm).
 
 On a busy host, the Opengear may take a while to run the script. ogvm logs a
 warning after two minutes and waits up to ten minutes for it to start. If setup
@@ -306,16 +313,19 @@ retry a partly applied configuration. [Create a new VM](#keeping-a-vm) after
 correcting the settings, or with CPU to spare if setup timed out.
 
 VMs that finished setup with 0.3.2 keep their settings. Finish an interrupted 0.3.2
-setup with that version before upgrading, or create a new VM. A VM that finished
-setup with this version can run on 0.3.2 again.
+setup with that version before upgrading, or create a new VM. A VM made with this
+version can run on 0.3.2 again once it has finished setup or, without settings,
+reached its first login prompt.
 
 ### CPUs and memory
 
 Leave the host CPU to spare for the first boot. The firmware restarts when one of the
 services that set up its configuration takes longer than its time limit, 2 or 10 minutes,
-as on a slow host or with many VMs booting at once. ogvm starts it again, but gives up
-after the third restart in a row: then give the VM more CPUs, or start fewer at the same
-time.
+as on a slow host or with many VMs booting at once. It may then leave its configuration
+half made, so that every boot ends the same way. ogvm starts it again. After the third
+restart in a row, it starts the first boot over once on a fresh disk, and after three
+more it gives up: then give the VM more CPUs, or start fewer at the same time. Starting
+the container again starts the first boot over on a fresh disk.
 
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
@@ -655,9 +665,10 @@ UID 1000.
 
 ogvm prepares a VM only in an empty directory, staging its work inside it and writing
 `vm.json` last. If preparation is interrupted, the next `ogvm run` cleans up its own
-files and starts again; a directory holding anything else is refused. During
-[first-boot setup](#first-boot) ogvm keeps the setup stick and a fresh disk in
-`tmp/first-boot/`, with a matching TPM state for a clone, to start over if interrupted.
+files and starts again; a directory holding anything else is refused. Until a new VM's
+first login prompt, or until its [first-boot setup](#first-boot) finishes, ogvm keeps a
+fresh disk in `tmp/first-boot/`, with the setup stick and, for a clone, a matching TPM
+state, to start over if interrupted.
 
 ## Waiting for a VM
 

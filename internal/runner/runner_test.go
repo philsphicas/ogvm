@@ -786,7 +786,7 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote, false, "the VM's TPM state is")
+		err := quietRestartError("platypus_0", "/data/logs", wrote, "the VM's TPM state is", false)
 		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") ||
 			!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
 			t.Errorf("%v: %v", wrote, err)
@@ -810,13 +810,6 @@ func TestUnsealCause(t *testing.T) {
 	vm.Platform, vm.Model, vm.Assets.BIOSSHA256 = "cm8100", "CM8148-10G", ""
 	if got := unsealCause(vm); got != "the VM's TPM state is" {
 		t.Errorf("CM8100: %q", got)
-	}
-}
-
-func TestQuietRestartErrorAfterARetry(t *testing.T) {
-	err := quietRestartError("platypus_0", "/data/logs", diskUnwritten, true, "the VM's TPM state is")
-	if !strings.Contains(err.Error(), "never booted, so platypus_0 kept its trial") || strings.Contains(err.Error(), "other slot") {
-		t.Fatal(err)
 	}
 }
 
@@ -1040,6 +1033,77 @@ func TestInterruptedSetup(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("setup files left behind: %v", err)
+	}
+}
+
+// commit keeps a new VM's fresh disk for its first boot, but not a golden
+// image's, which that boot makes.
+func TestCommitKeepsAFreshDisk(t *testing.T) {
+	m, err := model.Lookup("OM2248-10G")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, golden := range []bool{false, true} {
+		r, _ := testRunner(t, map[string]string{})
+		var vm *vmdir.VM
+		savedVM(t, r, func(v *vmdir.VM) {
+			v.NeverBooted, v.Provisioning, vm = true, vmdir.Provisioning{OptedOut: true, Complete: true}, v
+			if golden {
+				v.Golden = &vmdir.Golden{State: vmdir.GoldenMaking}
+			}
+		})
+		if err := os.Mkdir(filepath.Join(r.dir, vmdir.TmpDir), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.commit(t.Context(), t.TempDir(), vm, m, nil); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(filepath.Join(r.dir, vmdir.TmpDir, setupDir, vmdir.DiskFile))
+		saved, loadErr := vmdir.Load(r.dir)
+		if vm.AwaitingLogin == golden || errors.Is(err, os.ErrNotExist) != golden || !golden && string(data) != "disk" ||
+			loadErr != nil || (saved.Schema == vmdir.SetupSchema) == golden {
+			t.Fatalf("golden %t: awaiting login %t, the fresh disk %q, %v; saved %+v, %v", golden, vm.AwaitingLogin, data, err, saved, loadErr)
+		}
+	}
+}
+
+// A new VM without settings stopped before its first login prompt starts
+// over on its fresh disk: the firmware cannot finish its configuration
+// database if it was stopped while making it.
+func TestStoppedBeforeTheFirstLoginPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name                     string
+		awaiting, kept, restored bool
+	}{
+		{"awaiting the prompt", true, true, true},
+		{"from an ogvm that kept no fresh disk", true, false, false},
+		{"after the prompt", false, true, false},
+	} {
+		r, log := testRunner(t, map[string]string{})
+		savedVM(t, r, func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.TPMInitialized, vm.AwaitingLogin = true, true, tc.awaiting
+			vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		})
+		kept := filepath.Join(r.dir, vmdir.TmpDir, setupDir)
+		if tc.kept {
+			writeFile(t, filepath.Join(kept, vmdir.DiskFile), []byte("fresh"), 0o600)
+		}
+		state := filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile)
+		writeFile(t, state, []byte("state"), 0o600)
+		writeFile(t, filepath.Join(r.dir, vmdir.LogsDir, "20261215T231606.441115Z-serial.log"), []byte("started"), 0o600)
+		vm, err := r.open(t.Context())
+		r.publishLast(err)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		disk, _ := os.ReadFile(filepath.Join(r.dir, vmdir.DiskFile))
+		_, stateErr := os.Stat(state)
+		_, keptErr := os.Stat(kept)
+		// The fresh disk stays for another stop, until the prompt.
+		if (string(disk) == "fresh") != tc.restored || vm.TPMInitialized == tc.restored || errors.Is(stateErr, os.ErrNotExist) != tc.restored ||
+			strings.Contains(log.String(), "starting again on a fresh disk") != tc.restored || errors.Is(keptErr, os.ErrNotExist) == tc.restored {
+			t.Fatalf("%s: disk %q, TPM initialized %t, its state %v, the fresh disk %v\n%s", tc.name, disk, vm.TPMInitialized, stateErr, keptErr, log)
+		}
 	}
 }
 

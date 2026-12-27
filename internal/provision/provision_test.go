@@ -2,6 +2,7 @@ package provision
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,13 +65,37 @@ func TestSetupStick(t *testing.T) {
 }
 
 func TestRefusedImport(t *testing.T) {
+	// It stands in for systemd-run, which runs the command once the
+	// service named by After= has ended, and fails for broken.service.
+	const systemdRun = `#!/bin/sh
+for arg; do
+	case $arg in
+	After=broken.service) exit 1 ;;
+	After=*) echo "$arg" >after ;;
+	-*) ;;
+	*) break ;;
+	esac
+	shift
+done
+exec "$@"
+`
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "systemd-run"), []byte(systemdRun), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// A rollback can end the whole script rather than just the command.
 	for _, stop := range []string{"return 1", "exit 0"} {
-		t.Run(stop, func(t *testing.T) {
-			dir := t.TempDir()
-			sh := strings.NewReplacer("\r\n", "\n", "/dev/console", "console", "/tmp/", "./").Replace(script)
-			sh += `
+		// Without systemd, with the USB service the script runs in, with a
+		// systemd-run that fails, and without room for the result to wait
+		// in: the last two report directly.
+		for _, service := range []string{"", "ztp-over-usb@sda.service", "broken.service", "full.service"} {
+			t.Run(stop+" "+service, func(t *testing.T) {
+				dir := t.TempDir()
+				sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./").Replace(script)
+				sh += `
 ogcli() {
+	[ "$service" != full.service ] || mkdir "$work/result"
 	printf 'Running import\rhashed_password="hidden"\nInvalid value for enabled\nRollback successful\n'
 	` + stop + `
 }
@@ -78,15 +103,27 @@ begin ogvm-test
 run 'the firmware refused the startup config' ogcli --no-color import ./startup-config.cfg
 finish
 `
-			_, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply")
-			if (err != nil) != (stop == "return 1") {
-				t.Fatalf("script: %v", err)
-			}
-			got, err := os.ReadFile(filepath.Join(dir, "console"))
-			if err != nil || strings.TrimSpace(string(got)) != "ogvm-test failed the firmware refused the startup config: Invalid value for enabled" {
-				t.Fatalf("console: %q, %v", got, err)
-			}
-		})
+				_, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", service)
+				if (err != nil) != (stop == "return 1") {
+					t.Fatalf("script: %v", err)
+				}
+				const console = "\nogvm-test started\n\nogvm-test failed the firmware refused the startup config: Invalid value for enabled\n"
+				got, err := os.ReadFile(filepath.Join(dir, "console"))
+				if err != nil || string(got) != console {
+					t.Fatalf("console: %q, %v", got, err)
+				}
+				want := ""
+				if service == "ztp-over-usb@sda.service" {
+					want = "After=" + service + "\n"
+				}
+				if after, _ := os.ReadFile(filepath.Join(dir, "after")); string(after) != want {
+					t.Fatalf("ordered %q, not %q", after, want)
+				}
+				if _, err := os.Stat(filepath.Join(dir, "ogvm-test")); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("work directory left behind: %v", err)
+				}
+			})
+		}
 	}
 }
 
