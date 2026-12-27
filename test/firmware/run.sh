@@ -35,8 +35,13 @@ docker run --rm --network none -e CGO_ENABLED=0 \
 		go test -c -o /out/firmware.test ./test/firmware
 	' sh "$version" "$commit"
 
-# The image runs the VM as 1000:1000, not necessarily the caller. The test
-# needs its private VM files and sockets, as well as access to Docker. Keep
-# all peer interfaces and HTTP listeners in a network namespace of our own.
-sudo env TMPDIR="$work" unshare --net -- "$work/firmware.test" \
-	-test.v -test.timeout=10m -test.parallel=3 -image "$image" -fixtures "$work"
+# Only TestAccess needs the host loopback where Docker publishes ports.
+# Keep all veth peers and update servers in a network namespace of our own.
+# Wait for both processes before removing their shared fixtures.
+tests=("$work/firmware.test" -test.v -test.timeout=10m -image "$image" -fixtures "$work")
+sudo env TMPDIR="$work" "${tests[@]}" -test.run '^TestAccess$' &
+access=$!
+status=0
+sudo env TMPDIR="$work" unshare --net -- "${tests[@]}" -test.parallel=3 -test.skip '^TestAccess$' || status=$?
+wait "$access" || status=$?
+exit "$status"

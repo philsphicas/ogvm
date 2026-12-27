@@ -1016,8 +1016,9 @@ CI builds [small test bundles](test/firmware) from source and boots a CM8148-10G
 and an OM2248-10G in the image it just built. It checks first-boot provisioning,
 all 48 serial ports by loopback, a restart with the same VM and an upgrade.
 On both models it checks carrier and ping as links come and go and after a
-guest reboot. On the CM8148-10G the upgrade must switch to the ogvm kernel
-for the new release.
+guest reboot. In containers that cannot wire links it checks forwarding through
+Docker's published ports 443 and 22, using TCP echo rather than HTTPS or SSH. On the
+CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.

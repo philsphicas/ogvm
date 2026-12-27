@@ -57,7 +57,7 @@ func mountIDs() bool {
 
 func run(t *testing.T, args ...string) string {
 	t.Helper()
-	args = append([]string{"run", "-d", "--network", "none"}, args...)
+	args = append([]string{"run", "-d"}, args...)
 	id := docker(t, append(args, *image)...)
 	t.Cleanup(func() {
 		defer docker(t, "rm", "-fv", id)
@@ -70,7 +70,7 @@ func run(t *testing.T, args ...string) string {
 
 func refused(t *testing.T, reason string, args ...string) {
 	t.Helper()
-	id := run(t, args...)
+	id := run(t, append(args, "--network", "none")...)
 	exit := docker(t, "wait", id)
 	if exit == "0" || !strings.Contains(docker(t, "logs", id), reason) {
 		t.Fatalf("exit %s, want refusal: %s", exit, reason)
@@ -99,13 +99,18 @@ type guest struct {
 // there if data is empty, so that its VM is kept in the container.
 func start(t *testing.T, data string, args ...string) guest {
 	t.Helper()
+	return launch(t, data, append(args, "--network", "none", "-e", "OGVM_ROOT_PASSWORD="+password)...)
+}
+
+func launch(t *testing.T, data string, args ...string) guest {
+	t.Helper()
 	ports := t.TempDir()
 	if data != "" {
 		args = append(args, "-v", data+":/data")
 	}
 	args = append(args, "-v", *fixtures+"/ogvm:/usr/local/bin/ogvm:ro",
 		"-v", ports+":/ports", "-e", "OGVM_CONSOLES=/ports", "-e", "OGVM_MEMORY=2048",
-		"-e", "OGVM_HOSTNAME=fixture-lab", "-e", "OGVM_ROOT_PASSWORD="+password)
+		"-e", "OGVM_HOSTNAME=fixture-lab")
 	return guest{run(t, args...), data, ports}
 }
 
@@ -366,6 +371,11 @@ func TestBoot(t *testing.T) {
 			if vm.ID != g.metadata(t).ID || strings.Contains(strings.TrimPrefix(docker(t, "logs", g.id), log), "first boot:") {
 				t.Fatal("restart changed the VM's identity or repeated provisioning")
 			}
+			// After a restart the container can take links but has none yet.
+			g.checkClosed(t, nil)
+			g.wire(t, "net2", "peer2", "10.2.2.1/24")
+			g.carrier(t, c, "net2", true, true)
+			g.checkClosed(t, nil)
 		})
 	}
 }
