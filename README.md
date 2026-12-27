@@ -285,6 +285,8 @@ applies the root password, static addresses and hostname you supplied, then the
 and deletes its copy. Later starts keep the Opengear's configuration, even if you
 change those environment variables.
 
+To try your own setup script instead, [mount a folder at `/usb`](#your-own-usb-stick).
+
 Only root on the Opengear can read the setup stick. It carries a hash of
 `OGVM_ROOT_PASSWORD`, not the password itself. People who can inspect the Docker
 container can still read its environment. Treat the startup config and the VM
@@ -341,9 +343,10 @@ Watch `docker logs -f og1` for the line with the container ports and login, or r
 Sign in as **`root` with password `default`** and choose a new password when asked,
 unless you set one with `OGVM_ROOT_PASSWORD` or in a startup config.
 
-On first boot, ogvm waits for the Opengear's login prompt and for any
+On first boot, ogvm waits for the Opengear's login prompt and for its own
 [setup](#first-boot) to finish before it opens the ports and announces the
-login. On later boots, forwarding starts right away, even if the console no
+login. It doesn't wait for a [script of yours](#your-own-usb-stick).
+On later boots, forwarding starts right away, even if the console no
 longer shows a login prompt. Allow time for the Opengear to boot. Making a
 golden image opens neither port.
 
@@ -545,6 +548,36 @@ If neither sets it, use `default` and change it at first login. `ogvm show` repo
 SHA256 of the config applied. If the firmware refuses it, fix the config and use an
 empty VM directory. Restarting with a corrected file won't change the existing VM.
 
+## Your own USB stick
+
+Mount a folder or volume at `/usb`, for example `-v "$PWD/stick:/usb:ro"` in
+`docker run`. The Opengear gets a writable USB stick with a copy of those files,
+not a live view of the folder. Its writes survive a reboot of the Opengear but
+never go back to the folder. Restarting the **container** makes a fresh copy.
+
+To try [USB provisioning](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
+on a new VM, put `manifest.og` and your script in the folder, just as you would on
+a physical stick. For example, `script=start.sh` in `manifest.og` names `start.sh`
+in that folder. The script can run `ogcli --no-color import ./startup.cfg` to set
+root's password from a [startup config](#startup-config) on the stick. Use a hash:
+the Opengear can print the script's commands on the console.
+
+Only an unconfigured Opengear runs the script. **Wait for it to finish before
+signing in.** Unlike [ogvm's setup](#first-boot), your script runs without ogvm
+holding the console or waiting to open the published ports. Keep them private.
+
+Use `manifest.og` **or** first-boot settings, not both. A new clone needs ogvm's
+stick for its own keys, so it can't take your manifest. Nor can a VM whose setup
+failed or was interrupted. Without a manifest, you can use `/usb` alongside
+first-boot settings: ogvm plugs in your stick after it unplugs its own.
+Leave `/usb` out when making a golden image.
+
+ogvm plugs in the stick at the login prompt on each boot. On later boots, if the
+console is disabled, it plugs it in after five minutes. Use a separate folder
+readable by the [container user](#in-the-container), with regular files and
+directories only (no symlinks), at most 16,384 entries and 1 GiB of files. The
+temporary stick is a sparse 2 GiB ext4 image in the VM directory.
+
 ## Keeping a VM
 
 ogvm keeps the VM in `/data`, and what is there decides how long the VM lasts:
@@ -652,8 +685,8 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `startup_config_partial` | An older ogvm was interrupted during import, so the guest may hold only part of the startup config. |
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
 | `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning, for the private link or to replace the factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
-| `access` | For [web GUI and SSH](#web-gui-and-ssh) forwarding: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for the factory password, `initial_password`. These are the listeners, not a check of the guest's services. |
-| `login` | How to sign in, once this boot has reached the console login prompt and any setup has finished. After a setup failure, ogvm offers only the console. If the console login is disabled, check the service you want instead. |
+| `access` | For [web GUI and SSH](#web-gui-and-ssh) forwarding: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for the factory password, `initial_password`. `usb_manifest` is true if you supplied [your own manifest](#your-own-usb-stick). These are the listeners, not a check of the guest's services or your script. |
+| `login` | How to sign in, once this boot has reached the console login prompt and ogvm's own setup has finished. After a setup failure, ogvm offers only the console. If the console login is disabled, check the service you want instead. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 
 `provisioning`, `boot_note` and each port's `link` describe the same things for people.
@@ -663,7 +696,7 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 
 `ogvm run` is the only reader of the VM's console. It records every boot in `logs/` and
 serves one client at a time on `console.sock`; another client is told the console is
-busy. A client stays attached across guest reboots. During USB setup or while making a
+busy. A client stays attached across guest reboots. During ogvm's USB setup or while making a
 golden image, a client sees the output but its input is discarded. ogvm watches for
 the setup result and login prompt; it never types on the console.
 

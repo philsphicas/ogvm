@@ -24,11 +24,38 @@ const (
 )
 
 var (
+	containerUSB  = "/usb"
 	promptWarning = 5 * time.Minute
 	stickWarning  = 2 * time.Minute
 	stickTimeout  = 10 * time.Minute
 	setupLimit    = 15 * time.Minute
 )
+
+// checkUSB runs before hello changes the container's links, then again
+// with the VM directory locked, before retrying an interrupted setup.
+func (r *runner) checkUSB(vm *vmdir.VM) error {
+	if r.usb == nil {
+		return nil
+	}
+	if r.settings.GoldenMake {
+		return errors.New("cannot mount /usb while making a golden image; mount it on a clone instead")
+	}
+	if !separate(r.dir, containerUSB) || inside(containerUSB, r.dir) {
+		return errors.New("use separate folders for /usb and the VM directory")
+	}
+	if !r.usb.Manifest {
+		return nil
+	}
+	switch {
+	case r.settings.ProvisioningSet():
+		return errors.New("the Opengear takes only one setup stick: use /usb/manifest.og or first-boot settings (OGVM_ROOT_PASSWORD, OGVM_HOSTNAME, OGVM_NETn_ADDR, OGVM_NETn_GATEWAY or OGVM_STARTUP_CONFIG), not both")
+	case vm == nil && r.settings.Golden != "":
+		return errors.New("a new clone needs ogvm's setup stick for its own keys and machine ID; remove /usb/manifest.og or create a VM from a firmware bundle instead")
+	case vm != nil && !vm.Provisioning.Complete:
+		return errors.New("this VM did not finish ogvm's first-boot setup; remove /usb/manifest.og or use a new VM")
+	}
+	return nil
+}
 
 // setupConfig checks the first-boot settings and returns the exact bytes
 // checked for this model and, if already known, firmware version.

@@ -30,6 +30,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
 	"github.com/philsphicas/ogvm/internal/serial"
+	"github.com/philsphicas/ogvm/internal/usb"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -110,6 +111,37 @@ func TestCheckIdentity(t *testing.T) {
 	}
 	if !strings.Contains(log.String(), "OGVM_ROOT_PASSWORD is ignored") || !strings.Contains(log.String(), "OGVM_HOSTNAME is ignored") {
 		t.Fatalf("log %q", log.String())
+	}
+}
+
+func TestUSBConflicts(t *testing.T) {
+	saved := containerUSB
+	t.Cleanup(func() { containerUSB = saved })
+	containerUSB = t.TempDir()
+	failed := &vmdir.VM{Provisioning: vmdir.Provisioning{Failure: "import refused"}}
+	for _, tc := range []struct {
+		setting, value string
+		vm             *vmdir.VM
+		manifest       bool
+		want           string
+	}{
+		{config.EnvRootPassword, "", nil, true, ""},
+		{config.EnvHostname, "og1", nil, false, ""},
+		{config.EnvHostname, "og1", nil, true, "first-boot settings"},
+		{config.EnvRootPassword, "Example123", testVM(), true, "first-boot settings"},
+		{config.EnvGolden, "/golden", nil, true, "new clone"},
+		{config.EnvGolden, "/golden", &vmdir.VM{Clone: &vmdir.Clone{}, Provisioning: vmdir.Provisioning{Complete: true}}, true, ""},
+		{config.EnvGoldenMake, "1", nil, false, "making a golden image"},
+		{config.EnvRootPassword, "", &vmdir.VM{}, true, "did not finish"},
+		{config.EnvRootPassword, "", failed, true, "did not finish"},
+		{config.EnvRootPassword, "", failed, false, ""},
+	} {
+		r, _ := testRunner(t, map[string]string{tc.setting: tc.value})
+		r.usb = &usb.Folder{Manifest: tc.manifest}
+		err := r.checkUSB(tc.vm)
+		if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s, manifest %t: want %q, got %v", tc.setting, tc.manifest, tc.want, err)
+		}
 	}
 }
 

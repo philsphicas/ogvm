@@ -21,6 +21,44 @@ func exampleConfig(t *testing.T) string {
 	return regexp.MustCompile(`(?m)^VERSION=.*$`).ReplaceAllString(string(b), `VERSION="1.0.0"`)
 }
 
+func TestUSBManifest(t *testing.T) {
+	if *fixtures == "" {
+		t.Skip("use test/firmware/run.sh")
+	}
+	t.Parallel()
+	dir := filepath.Join(t.TempDir(), "stick")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const script = `#!/bin/sh
+set -e
+test ! -e setup.sh
+test ! -e lost+found
+ogcli --no-color import ./.config
+ogcli update system/hostname 'hostname="fixture-lab"'
+echo "Finished the user's USB script"
+`
+	for name, text := range map[string]string{"manifest.og": "script=start.sh\n", "start.sh": script, ".config": exampleConfig(t)} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mount := dir + ":/usb:ro"
+	refused(t, "/usb/manifest.og", "-v", mount, "-e", "OGVM_HOSTNAME=lab")
+	args := append(firmware("x86", "1.0.0"), "--network", "none", "-v", mount)
+	g := launch(t, t.TempDir(), args...)
+	// The login prompt does not mean the user's script has finished.
+	s := g.waitSerial(t, "", "Finished the user's USB script")
+	if s.Provisioning != "" || s.ProvisioningState != vmdir.ProvisioningOptedOut ||
+		s.Access == nil || !s.Access.USBManifest || !strings.Contains(s.Login, "your USB stick") {
+		t.Fatalf("unexpected status for a user's script: %+v", s)
+	}
+	c := g.login(t, "LabRoot-2026")
+	if got := command(t, c, "hostname"); got != "fixture-lab" {
+		t.Fatalf("hostname after USB setup: %s", got)
+	}
+}
+
 func TestStartupConfig(t *testing.T) {
 	if *fixtures == "" {
 		t.Skip("use test/firmware/run.sh")

@@ -33,6 +33,8 @@ type Machine struct {
 	Disk string
 	// Setup is a read-only USB stick for the first boot only.
 	Setup string
+	// USB is this run's writable copy of the folder mounted at /usb.
+	USB string
 	// RunDir holds the sockets.
 	RunDir string
 	// BIOS is SeaBIOS-VPD, and VPD the file with the VPD blob that it
@@ -127,6 +129,9 @@ func (m Machine) Args() ([]string, error) {
 	if m.Setup != "" {
 		paths = append(paths, m.Setup)
 	}
+	if m.USB != "" {
+		paths = append(paths, m.USB)
+	}
 	switch m.Model.Platform {
 	case model.OM2200:
 		paths = append(paths, m.BIOS, m.VPD)
@@ -197,12 +202,17 @@ func (m Machine) Args() ([]string, error) {
 		"-chardev", "socket,id=chrtpm,path="+run(TPMSocket),
 		"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
 		"-device", spec.TPMDevice+",tpmdev=tpm0")
-	if m.Setup != "" {
-		// Prepare the controller and drive, but not the USB device:
+	if m.Setup != "" || m.USB != "" {
+		// Prepare the controller and drives, but not the USB devices:
 		// discovering a stick during early boot can hang the guest.
-		args = append(args,
-			"-device", "qemu-xhci,id=usb,bus=pcie.0,addr=0x11",
-			"-drive", "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on")
+		args = append(args, "-device", "qemu-xhci,id=usb,bus=pcie.0,addr=0x11")
+	}
+	if m.Setup != "" {
+		args = append(args, "-drive", "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on")
+	}
+	if m.USB != "" {
+		// A full host disk should fail a write, not pause the whole VM.
+		args = append(args, "-drive", "file="+m.USB+",format=raw,if=none,id=stick,werror=report")
 	}
 	rundir := ""
 	if m.SerialSockets {

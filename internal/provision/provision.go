@@ -14,6 +14,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/tool"
+	"github.com/philsphicas/ogvm/internal/usb"
 )
 
 // MaxStartupConfig bounds the startup config on the stick.
@@ -74,14 +75,7 @@ func Make(ctx context.Context, work, path, id string, m model.Model, s config.Se
 	}
 	// mkfs copies the builder's UIDs. Restrict the root directory itself
 	// to guest root, even if the guest has a user with the builder's UID.
-	image, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
-	}
-	if err := image.Close(); err != nil {
-		return err
-	}
-	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-E", "root_owner=0:0", "-d", dir, path, "8M"); err != nil {
+	if err := usb.Format(ctx, path, dir, "8M"); err != nil {
 		return err
 	}
 	if _, err := tool.Run(ctx, nil, 0, "debugfs", "-w", "-R", "set_inode_field / mode 040700", path); err != nil {
