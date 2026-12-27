@@ -6,6 +6,11 @@ if [ ! -s /etc/hostname ]; then
 	echo '192.168.0.1 255.255.255.0' >/etc/net3
 	echo false >/etc/lldp
 fi
+if [ ! -s /etc/shadow ]; then
+	hash=$(printf 'default\n' | cryptpw -m sha512)
+	printf 'root:%s:0:0:99999:7:::\n' "$hash" >/etc/shadow.new
+	mv /etc/shadow.new /etc/shadow
+fi
 hostname -F /etc/hostname
 if [ -x /usr/bin/identity ]; then
 	ln -s /usr/lib /lib64

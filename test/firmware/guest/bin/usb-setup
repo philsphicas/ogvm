@@ -1,0 +1,42 @@
+#!/bin/sh
+set -eu
+
+unconfigured() {
+	[ ! -e /etc/configured ] && grep -q '^root:[^:]*:0:' /etc/shadow
+}
+
+run_script() (
+	cd /tmp/usb
+	[ -f manifest.og ] && [ ! -L manifest.og ] || exit 0
+	script=$(sed -n 's/^script=//p' manifest.og | tr -d '\r')
+	case "$script" in ''|*/*) exit 0 ;; esac
+	if [ ! -f "$script" ] || [ -L "$script" ]; then
+		echo 'Fixture: USB script not found' >&2
+		exit 0
+	fi
+	unconfigured || exit 0
+	printf '\n'
+	sh "./$script" || echo "Fixture: USB script exited $?" >&2
+	: >/etc/configured
+	sync
+)
+
+# Only whole USB disks, never the OM's SATA disk or a partition on the
+# stick. A different stick can appear under the same name.
+mkdir /tmp/usb
+last=
+while unconfigured; do
+	for node in /sys/block/sd*; do
+		dev=/dev/${node##*/}
+		[ -b "$dev" ] || continue
+		case "$(readlink "$node")" in */usb[0-9]*/*) ;; *) continue ;; esac
+		seq=$(cat "$node/diskseq") || continue
+		[ "$seq" != "$last" ] || continue
+		last=$seq
+		mount -t ext4,vfat -o ro,nodev,nosuid "$dev" /tmp/usb || continue
+		run_script
+		umount /tmp/usb
+		[ ! -e /etc/configured ] || exit 0
+	done
+	sleep 1
+done

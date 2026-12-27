@@ -8,9 +8,15 @@ secret() {
 	printf '\n'
 }
 
+first=true
 while :; do
 	stty echo
 	printf '\n%s login: ' "$(hostname)"
+	# ogvm plugs in the stick only after seeing the first prompt.
+	if "$first" && [ -d /sys/bus/usb/devices/usb1 ]; then
+		usb-setup </dev/null >/dev/console 2>&1 &
+	fi
+	first=false
 	IFS= read -r user
 	[ -n "$user" ] || continue
 	stty -echo
@@ -19,27 +25,27 @@ while :; do
 		echo 'Login incorrect'
 		continue
 	fi
-	if [ -s /etc/shadow ]; then
-		hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
-		salt=$(printf %s "$hash" | cut -d'$' -f3)
-		if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
-			echo 'Login incorrect'
-			continue
-		fi
-	else
-		if [ "$user" != root ] || [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
+	hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
+	salt=$(printf %s "$hash" | cut -d'$' -f3)
+	if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
+		echo 'Login incorrect'
+		continue
+	fi
+	if [ "$user" = root ] && grep -q '^root:[^:]*:0:' /etc/shadow; then
+		old=$answer
 		secret 'Current password'
-		if [ "$answer" != default ]; then echo 'Login incorrect'; continue; fi
+		if [ "$answer" != "$old" ]; then echo 'Login incorrect'; continue; fi
 		secret 'New password'
 		new=$answer
 		secret 'Retype new password'
 		if [ -z "$new" ] || [ "$answer" != "$new" ]; then echo 'Passwords do not match'; continue; fi
 		hash=$(printf '%s\n' "$new" | cryptpw -m sha512)
-		printf 'root:%s:1:0:99999:7:::\n' "$hash" >/etc/shadow.new
+		now=$(date +%s)
+		printf 'root:%s:%s:0:99999:7:::\n' "$hash" "$((now / 86400))" >/etc/shadow.new
 		mv /etc/shadow.new /etc/shadow
 		sync
 	fi
-	unset answer new hash salt
+	unset answer old new hash salt
 	if [ "$user" = operator ]; then
 		echo 'Fixture: operator authenticated'
 		continue

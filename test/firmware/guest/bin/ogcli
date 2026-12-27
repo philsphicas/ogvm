@@ -1,7 +1,9 @@
 #!/bin/sh
 # Just the requests and fields used in the first-boot transaction.
 set -eu
-case "$1 $2" in
+if [ "$1" = --no-color ]; then shift; fi
+verb=$1
+case "$verb $2" in
 	'update system/hostname')
 		name=${3#hostname=\"}
 		hostname "${name%\"}"
@@ -9,22 +11,21 @@ case "$1 $2" in
 		printf 'hostname="%s"\n' "$(hostname)" ;;
 	'get system/hostname')
 		printf 'hostname="%s"\n' "$(hostname)" ;;
-	'--no-color export')
+	'export '*)
 		cd /etc
-		tar -cf "$3" shadow net[1-4] lldp ;;
-	'--no-color restore')
+		tar -cf "$2" shadow net[1-4] lldp ;;
+	'restore '*)
 		cd /etc
 		rm -f shadow.new
 		for port in net[1-4]; do
 			ifconfig "$port" 0.0.0.0
 			rm -f "$port"
 		done
-		tar -xf "$3"
+		tar -xf "$2"
 		for port in net[1-4]; do apply-address "$port"; done
-		sync
 		echo restored >/tmp/restored ;;
-	'--no-color import')
-		exec import-config "$3" ;;
+	'import '*)
+		import-config "$2" ;;
 	'get services/lldp')
 		printf 'enabled=%s\n' "$(cat /etc/lldp)" ;;
 	'get conns')
@@ -37,7 +38,6 @@ case "$1 $2" in
 			printf '  ipv4_static_settings.gateway="%s"\n' "$gateway"
 		done ;;
 	'create conn'|'update conn')
-		verb=$1
 		shift 2
 		if [ "$verb" = update ]; then port=$1; shift; fi
 		gateway=
@@ -58,4 +58,9 @@ case "$1 $2" in
 		printf '%s %s %s\n' "$address" "$mask" "$gateway" >"/etc/$port"
 		apply-address "$port" ;;
 	*) echo 'Unsupported fixture request' >&2; exit 1 ;;
+esac
+case "$verb" in
+	create|update|restore|import)
+		: >/etc/configured
+		sync ;;
 esac

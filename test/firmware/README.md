@@ -33,6 +33,18 @@ and starts a login prompt on the system console. `ogcli` implements just the
 requests and fields in ogvm's provisioning exchange. The serial cards echo
 bytes back on the same port; there is no terminal server.
 
+After showing its first login prompt, an unconfigured guest with a USB
+controller watches for a stick with ext4 or FAT32 on the whole disk. The
+console stays available while it waits. Of the [USB provisioning options](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
+it reads only `script=NAME` in `manifest.og`. It mounts the stick read-only
+and runs that file with `sh` as root, in the stick's root directory, with
+output on the console. A finished script, an `ogcli` change or a root
+password change prevents another run, even after a restart. The console
+still requires a password change unless the script set root's password
+with `ogcli import` (`merge users` with a SHA-512 crypt `hashed_password`).
+Root's last-change field in `/etc/shadow` is zero until either method sets
+the password, then the day of the change.
+
 The test checks that the normal image refuses each bundle, then provisions
 the VM with the test executable, checks the serial sockets, stops it and
 checks that the normal image also refuses the saved VM without a bundle.
@@ -112,6 +124,11 @@ setting and config digest. It checks both logins and the settings again
 after a restart and after recreating the container with a changed file
 that ogvm must ignore. The guest reads only the example's fields as data.
 It does not execute the file or run an LLDP service.
+
+With `# fixture: interrupt` in the startup config, the import pauses after
+the first address unless a snapshot was restored. For a USB retry on a
+fresh disk, plug in `net2` on the second attempt to release the pause
+without changing the read-only stick.
 
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 
