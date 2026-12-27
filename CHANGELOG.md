@@ -18,7 +18,7 @@ After about 2½ minutes, the web GUI is at `https://localhost:8443`, and `ssh -p
 
 ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p` is enough to reach them. `OGVM_FIRMWARE` and `OGVM_MODEL` are no longer needed: ogvm finds the firmware at `/firmware.raucb` or in the folder `/firmware`, and creates the largest model for it, here an OM2248-10G. With a CM81xx file, you get a CM8148-10G and can leave out `--device /dev/kvm`.
 
-**Deleting a container now deletes the Opengear in it,** unless a volume or folder is mounted at `/data`. Until now, Docker put the Opengear into a volume with a random name, which stayed behind. Stopping and starting the container still keeps it. See [Keeping a VM](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm).
+**Deleting a container now deletes the Opengear in it,** unless you keep it in a volume or folder, usually mounted at `/data`. Until now, Docker put the Opengear into a volume with a random name, which stayed behind. Stopping and starting the container still keeps it. See [Keeping a VM](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm).
 
 **ogvm now comes only as a container image.** Releases no longer contain the program as a separate file.
 
