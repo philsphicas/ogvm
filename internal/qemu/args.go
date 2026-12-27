@@ -31,6 +31,8 @@ type Machine struct {
 	CPUs, MemoryMiB int
 	// Disk is the qcow2 disk.
 	Disk string
+	// Setup is a read-only USB stick for the first boot only.
+	Setup string
 	// RunDir holds the sockets.
 	RunDir string
 	// BIOS is SeaBIOS-VPD, and VPD the file with the VPD blob that it
@@ -122,6 +124,9 @@ const portsPerCard = 16
 func (m Machine) Args() ([]string, error) {
 	spec := m.Model.Spec()
 	paths := []string{m.Disk, m.RunDir, m.Kernel}
+	if m.Setup != "" {
+		paths = append(paths, m.Setup)
+	}
 	switch m.Model.Platform {
 	case model.OM2200:
 		paths = append(paths, m.BIOS, m.VPD)
@@ -192,6 +197,13 @@ func (m Machine) Args() ([]string, error) {
 		"-chardev", "socket,id=chrtpm,path="+run(TPMSocket),
 		"-tpmdev", "emulator,id=tpm0,chardev=chrtpm",
 		"-device", spec.TPMDevice+",tpmdev=tpm0")
+	if m.Setup != "" {
+		// Prepare the controller and drive, but not the USB device:
+		// discovering a stick during early boot can hang the guest.
+		args = append(args,
+			"-device", "qemu-xhci,id=usb,bus=pcie.0,addr=0x11",
+			"-drive", "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on")
+	}
 	rundir := ""
 	if m.SerialSockets {
 		rundir = m.RunDir

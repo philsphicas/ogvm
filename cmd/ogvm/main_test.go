@@ -71,7 +71,7 @@ func TestShowJSONPrintsTheStatus(t *testing.T) {
 	}
 }
 
-func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
+func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		t.Fatal(err)
@@ -86,14 +86,13 @@ func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
 		t.Fatal(err)
 	}
 	sum := strings.Repeat("ab", 32)
-	vm := &vmdir.VM{Schema: vmdir.Schema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
+	vm := &vmdir.VM{Schema: vmdir.SetupSchema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
 		Model: "OM2248-10G", Platform: "om2200",
 		Firmware: vmdir.Firmware{Version: "25.11.9", BundleSHA256: sum, SignerSHA256: bundle.CertPin(cert),
 			SignerCertificate: string(bundle.EncodeCertificate(cert))},
-		Assets:    vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum},
-		Resources: &vmdir.Resources{CPUs: 4, MemoryMiB: 8192},
-		Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1",
-			CrashedStartupConfig: sum, StartupConfigCrash: "UnboundLocalError: no key"}}
+		Assets:       vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: sum, BIOSSHA256: sum},
+		Resources:    &vmdir.Resources{CPUs: 4, MemoryMiB: 8192},
+		Provisioning: vmdir.Provisioning{Hostname: "og1", StartupConfig: sum, Failure: "invalid username"}}
 	dir := t.TempDir()
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
@@ -103,12 +102,11 @@ func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
 	if err := show(&out, dir); err != nil {
 		t.Fatal(err)
 	}
-	want := "ogcli import crashed twice on the startup config sha256 " + sum + " (UnboundLocalError: no key): it is not imported again"
+	want := "failed: invalid username; correct the settings and create a new VM"
 	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "Assets        BIOS abababababab, the VM's own; last used QEMU 9.2.4-0123456789ab\n") {
 		t.Fatalf("show:\n%s", out.String())
 	}
-	// Still shown once provisioning is complete: its undo failed.
-	vm.Provisioning.Complete, vm.Provisioning.StartupConfigPartial, vm.Provisioning.StartupConfig = true, true, sum
+	vm.Provisioning = vmdir.Provisioning{Complete: true, StartupConfigPartial: true, StartupConfig: sum}
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -116,7 +114,7 @@ func TestShowReportsAStartupConfigThatCrashedTheFirmware(t *testing.T) {
 	if err := show(&out, dir); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "complete: ") || !strings.Contains(out.String(), want+"; recreate the VM to apply a fixed one") {
+	if !strings.Contains(out.String(), "complete: ") || !strings.Contains(out.String(), "perhaps partly applied (sha256 "+sum+")") {
 		t.Fatalf("show, complete:\n%s", out.String())
 	}
 }

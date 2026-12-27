@@ -56,8 +56,7 @@ jobs:
           image=$(sed -n 's/^ARG GO_IMAGE=//p' container/Dockerfile)
           test -n "$image"
           docker run --rm -v "$PWD:/src" -w /src "$image" sh -ec '
-            # gawk: the provisioning tests run the ogcli pipelines of the guest.
-            tdnf install -y -q e2fsprogs gawk squashfs-tools
+            tdnf install -y -q e2fsprogs gawk openssl squashfs-tools
             # The checkout belongs to another user; go build stamps it with git.
             git config --global --add safe.directory /src
             go version

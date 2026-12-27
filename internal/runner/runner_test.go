@@ -1,7 +1,6 @@
 package runner
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -21,7 +20,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -29,10 +27,8 @@ import (
 	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/bundle"
 	"github.com/philsphicas/ogvm/internal/config"
-	"github.com/philsphicas/ogvm/internal/console"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/serial"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -91,7 +87,7 @@ func TestResources(t *testing.T) {
 
 func testVM() *vmdir.VM {
 	return &vmdir.VM{Model: "OM2248-10G", Firmware: vmdir.Firmware{Version: "25.11.9", BundleSHA256: strings.Repeat("0", 64)},
-		Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Hostname: "og1", Complete: true}}
+		Provisioning: vmdir.Provisioning{Hostname: "og1", Complete: true}}
 }
 
 func TestCheckIdentity(t *testing.T) {
@@ -234,28 +230,6 @@ func TestPruneLogsKeepsWholeBoots(t *testing.T) {
 	}
 }
 
-func TestProvisioningIsCheckedBeforeBoot(t *testing.T) {
-	r, _ := testRunner(t, map[string]string{})
-	r.node = "my_vm"
-	m := &machine{vm: &vmdir.VM{}}
-	if err := r.planProvisioning(m); err == nil || !strings.Contains(err.Error(), config.EnvHostname) {
-		t.Fatalf("an invalid default hostname was accepted: %v", err)
-	}
-	// Opting out needs no hostname, and is recorded.
-	r, _ = testRunner(t, map[string]string{config.EnvRootPassword: ""})
-	r.node = "my_vm"
-	vm := testVM()
-	vm.Schema, vm.ID, vm.Platform = vmdir.Schema, "0123456789abcdef01234567", "om2200"
-	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
-	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
-	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
-	vm.Provisioning = vmdir.Provisioning{}
-	m = &machine{vm: vm}
-	if err := r.planProvisioning(m); err != nil || !m.vm.Provisioning.OptedOut {
-		t.Fatalf("%v, %+v", err, m.vm.Provisioning)
-	}
-}
-
 func trustSigner(t *testing.T, cert *x509.Certificate) {
 	t.Helper()
 	pins := bundle.TrustedSigners
@@ -283,136 +257,6 @@ func testCert(t *testing.T) (string, string) {
 	return string(bundle.EncodeCertificate(cert)), bundle.CertPin(cert)
 }
 
-func TestProvisioningChecksOnlyPendingSteps(t *testing.T) {
-	r, _ := testRunner(t, map[string]string{})
-	r.node = "my_vm"
-	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Hostname: "og1"}}}
-	if err := r.planProvisioning(m); err != nil || m.plan.Hostname != "og1" {
-		t.Fatalf("%v, %+v", err, m.plan)
-	}
-}
-
-func TestFactoryFirstProvisioning(t *testing.T) {
-	for _, tc := range []struct {
-		name, model        string
-		fresh, clone, want bool
-	}{
-		{"new", "CM8148-10G", true, false, true},
-		{"new clone", "CM8148-10G", true, true, true},
-		{"resume", "CM8148-10G", false, false, false},
-		{"resume clone", "CM8148-10G", false, true, false},
-		{"other SKU", "CM8148-10G-USB", true, false, false},
-		{"other CM", "CM8132-10G", true, false, false},
-		{"OM clone", "OM2248-10G", true, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			mod, err := model.Lookup(tc.model)
-			if err != nil {
-				t.Fatal(err)
-			}
-			r, _ := testRunner(t, nil)
-			r.fresh = tc.fresh
-			m := &machine{model: mod, vm: &vmdir.VM{}}
-			if tc.clone {
-				m.vm.Clone = &vmdir.Clone{Golden: "/golden"}
-			}
-			if err := r.planProvisioning(m); err != nil {
-				t.Fatal(err)
-			}
-			if got := m.nextProvisioningPlan().FactoryFirst; got != tc.want {
-				t.Fatalf("FactoryFirst = %t, want %t", got, tc.want)
-			}
-			if m.nextProvisioningPlan().FactoryFirst {
-				t.Fatal("retry after guest reboot still assumes factory state")
-			}
-		})
-	}
-}
-
-func TestOnlyClonesRegenerateTheirIdentity(t *testing.T) {
-	for _, clone := range []*vmdir.Clone{nil, {Golden: "/golden"}} {
-		r, _ := testRunner(t, map[string]string{})
-		m := &machine{vm: &vmdir.VM{Clone: clone, Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Hostname: "og1"}}}
-		if err := r.planProvisioning(m); err != nil || m.plan.RegenerateIdentity != (clone != nil) {
-			t.Fatalf("clone %v: %v, %+v", clone, err, m.plan)
-		}
-	}
-}
-
-func TestOptOutAfterAPasswordChangeStarted(t *testing.T) {
-	r, _ := testRunner(t, map[string]string{config.EnvRootPassword: ""})
-	m := &machine{vm: &vmdir.VM{Provisioning: vmdir.Provisioning{PendingRootPassword: "Opengear1"}}}
-	if err := r.planProvisioning(m); err != nil || m.vm.Provisioning.OptedOut || m.plan.RootPassword != "Opengear1" {
-		t.Fatalf("%v, %+v, %+v", err, m.vm.Provisioning, m.plan)
-	}
-}
-
-func TestStartupConfigIsCheckedBeforeBoot(t *testing.T) {
-	startup := "VERSION=\"25.11.9\"\nSKU=\"OM2248-10G\"\nogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
-	om, err := model.Lookup("OM2248-10G")
-	if err != nil {
-		t.Fatal(err)
-	}
-	machineFor := func(p vmdir.Provisioning) *machine {
-		return &machine{model: om, vm: &vmdir.VM{Schema: vmdir.Schema, Firmware: vmdir.Firmware{Version: "25.11.9"}, Provisioning: p}}
-	}
-	r, _ := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
-	m := machineFor(vmdir.Provisioning{})
-	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != startup {
-		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
-	}
-	// The startup config prepare checked is the one applied, even if the
-	// file has changed since.
-	r.prepared = []byte(startup + "# checked\n")
-	m = machineFor(vmdir.Provisioning{})
-	if err := r.planProvisioning(m); err != nil || string(m.plan.StartupConfig) != string(r.prepared) {
-		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
-	}
-	r.prepared = nil
-	// A vm.json of an earlier schema is saved in this one first.
-	vm := testVM()
-	vm.Schema, vm.ID, vm.Platform = vmdir.AddressesSchema, "0123456789abcdef01234567", "om2200"
-	vm.Resources = &vmdir.Resources{CPUs: 4, MemoryMiB: 8192}
-	vm.Firmware.SignerCertificate, vm.Firmware.SignerSHA256 = testCert(t)
-	vm.Assets = vmdir.Assets{QEMU: "9.2.4-0123456789ab", QEMUManifestSHA256: strings.Repeat("0", 64), BIOSSHA256: strings.Repeat("0", 64)}
-	vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
-	if err := r.planProvisioning(&machine{model: om, vm: vm}); err != nil {
-		t.Fatal(err)
-	}
-	if saved, err := vmdir.Load(r.dir); err != nil || saved.Schema != vmdir.Schema {
-		t.Fatalf("saved %+v, %v", saved, err)
-	}
-	// One for another model, or missing, stops the run before the guest
-	// boots.
-	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: strings.Replace(startup, "OM2248-10G", "OM2216", 1)})
-	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), "SKU") {
-		t.Fatalf("another model: %v", err)
-	}
-	r, _ = testRunner(t, map[string]string{config.EnvStartupConfig: filepath.Join(t.TempDir(), "missing.cfg")})
-	if err := r.planProvisioning(machineFor(vmdir.Provisioning{})); err == nil || !strings.Contains(err.Error(), config.EnvStartupConfig) {
-		t.Fatalf("missing: %v", err)
-	}
-	// Once applied, it is not read again.
-	sum := strings.Repeat("0", 64)
-	m = machineFor(vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1", StartupConfig: sum, StartupConfigApplied: true})
-	if err := r.planProvisioning(m); err != nil || m.plan.StartupConfig != nil {
-		t.Fatalf("%v, %q", err, m.plan.StartupConfig)
-	}
-	// Applied, with the logout still to confirm, a changed one is noted.
-	r, log := testRunner(t, map[string]string{config.EnvStartupConfig: startup})
-	if err := r.planProvisioning(m); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning already applied the startup config sha256 "+sum) {
-		t.Fatalf("%v, log %q", err, log.String())
-	}
-	// With the opt-out, it is ignored, with a note.
-	r, log = testRunner(t, map[string]string{config.EnvRootPassword: "", config.EnvStartupConfig: startup})
-	m = &machine{vm: testVM()}
-	m.vm.Provisioning = vmdir.Provisioning{}
-	_ = r.planProvisioning(m)
-	if !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: provisioning is opted out") {
-		t.Fatalf("log %q", log.String())
-	}
-}
-
 func TestStartupConfigIgnoredOnceProvisioned(t *testing.T) {
 	startup := "ogcli update services/lldp <<'END'\n  enabled=true\nEND\n"
 	sum := sha256.Sum256([]byte(startup))
@@ -429,19 +273,6 @@ func TestStartupConfigIgnoredOnceProvisioned(t *testing.T) {
 	r, log = testRunner(t, map[string]string{config.EnvStartupConfig: startup})
 	if err := r.checkIdentity(testVM()); err != nil || !strings.Contains(log.String(), "OGVM_STARTUP_CONFIG is ignored: first-boot provisioning was already done\n") {
 		t.Fatalf("none applied: %v, log %q", err, log.String())
-	}
-}
-
-func TestRefusedStartupConfigWithAShellOpenKeepsTheConsole(t *testing.T) {
-	// The startup config was refused, then the logout was not confirmed:
-	// the console is held until the guest is gone, not released (which a
-	// nil session would make panic).
-	r, log := testRunner(t, map[string]string{})
-	m := &machine{vm: testVM()}
-	err := &provision.ShellOpenError{Err: &provision.ConfigRefusedError{Reason: "no"}}
-	r.finishProvisioning(provisioning{err: err}, m)
-	if !strings.Contains(log.String(), "the console stays closed to clients") {
-		t.Fatalf("log %q", log.String())
 	}
 }
 
@@ -1047,7 +878,8 @@ func snapshot(t *testing.T, dir string) map[string]string {
 
 func TestProvisioningState(t *testing.T) {
 	for want, p := range map[string]vmdir.Provisioning{
-		vmdir.ProvisioningPending:  {RootPassword: "Opengear2"},
+		vmdir.ProvisioningPending:  {},
+		vmdir.ProvisioningFailed:   {Failure: "no setup stick"},
 		vmdir.ProvisioningComplete: {Complete: true, Hostname: "og1"},
 		// As a golden image's.
 		vmdir.ProvisioningOptedOut: {OptedOut: true, Complete: true},
@@ -1089,165 +921,6 @@ func TestHeartbeatStopsBeforeTheLastStatus(t *testing.T) {
 	}
 }
 
-func TestProvisioningOutcomesArePublished(t *testing.T) {
-	for _, c := range []struct {
-		name              string
-		err               error
-		complete, partial bool
-		state, text       string
-	}{
-		{"complete", nil, true, false, vmdir.ProvisioningComplete, "complete"},
-		{"complete, part of the startup config", nil, true, true, vmdir.ProvisioningComplete, "complete"},
-		{"interrupted", console.ErrGuestGone, false, false, vmdir.ProvisioningPending, "interrupted; it resumes at the next boot"},
-		{"a shell left open", &provision.ShellOpenError{Err: errors.New("no prompt")}, false, false, vmdir.ProvisioningFailed,
-			"failed; it resumes when the guest reboots: no prompt; the console may still hold a root shell"},
-		{"a refused startup config", &provision.ConfigRefusedError{Reason: "no"}, false, false, vmdir.ProvisioningFailed,
-			"failed; fix " + config.EnvStartupConfig + ", then start ogvm again: the firmware refused the startup config: no"},
-		{"another failure", errors.New("boom"), false, true, vmdir.ProvisioningFailed, "failed; it resumes at the next boot: boom"},
-	} {
-		r, _ := testRunner(t, map[string]string{})
-		r.publishing = true
-		vm := testVM()
-		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear2", Complete: c.complete, StartupConfig: strings.Repeat("a", 64),
-			StartupConfigApplied: !c.partial, StartupConfigPartial: c.partial}
-		m := &machine{vm: vm, hold: "net3", ports: []port{{name: "net3", linked: true}}}
-		guestEnd, _ := net.Pipe()
-		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
-		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
-		guestEnd.Close()
-		s, err := vmdir.ReadStatus(r.dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		// Held until provisioning is complete.
-		if s.ProvisioningState != c.state || s.Provisioning != c.text || s.StartupConfigPartial != c.partial ||
-			len(s.Ports) != 1 || s.Ports[0].Held == c.complete {
-			t.Errorf("%s: %+v", c.name, s)
-		}
-		// The boot's cleanup releases a session that may hold a shell.
-		if _, open := c.err.(*provision.ShellOpenError); (m.held == session) != open {
-			t.Errorf("%s: held %v", c.name, m.held)
-		}
-	}
-}
-
-// TestCompleteProvisioningKeepsTheConsole: provisioning is reported complete
-// before its end, which gives the console back to clients, unless getty did
-// not prompt.
-func TestCompleteProvisioningKeepsTheConsole(t *testing.T) {
-	for _, c := range []struct {
-		name string
-		err  error
-		held bool
-	}{
-		{"getty prompts", nil, false},
-		{"the guest is gone", &provision.ShellOpenError{Err: console.ErrGuestGone}, false},
-		{"getty does not prompt", &provision.ShellOpenError{Err: errors.New("no prompt")}, true},
-	} {
-		r, _ := testRunner(t, map[string]string{})
-		r.publishing = true
-		vm := testVM()
-		vm.Provisioning = vmdir.Provisioning{Complete: true}
-		m := &machine{vm: vm}
-		guestEnd, qemu := net.Pipe()
-		go func() { _, _ = io.Copy(io.Discard, qemu) }()
-		_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
-		has := func() bool {
-			_, err := session.Write([]byte("x"))
-			return err == nil
-		}
-		r.finishProvisioning(provisioning{}, m)
-		if !has() {
-			t.Errorf("%s: released before its end", c.name)
-		}
-		r.finishProvisioning(provisioning{err: c.err, session: session}, m)
-		s, err := vmdir.ReadStatus(r.dir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if has() != c.held || (m.held == session) != c.held || s.ProvisioningState != vmdir.ProvisioningComplete || s.Provisioning != "complete" {
-			t.Errorf("%s: held %v, status %+v", c.name, m.held, s)
-		}
-		guestEnd.Close()
-	}
-}
-
-// guestShell plays the console of a guest whose provisioning has little left
-// to do: getty, a login and a root shell. Once that has ended, getty prompts
-// when prompt closes.
-func guestShell(conn net.Conn, prompt <-chan struct{}) {
-	in := bufio.NewReader(conn)
-	io.WriteString(conn, "\r\nog1 login: ")
-	_, _ = in.ReadString('\r')
-	io.WriteString(conn, "root\r\nPassword: ")
-	_, _ = in.ReadString('\r')
-	for {
-		io.WriteString(conn, "\r\nroot@og1:~# ")
-		line, err := in.ReadString('\r')
-		if err != nil {
-			return
-		}
-		if typed, ok := strings.CutSuffix(line, "exit\r"); ok {
-			marker := strings.TrimPrefix(strings.TrimSuffix(typed, "; "), "ogvm=")
-			fmt.Fprintf(conn, "logout\r\n\r\n%s_EXIT\r\n", marker)
-			<-prompt
-			io.WriteString(conn, "\r\nog1 login: ")
-			return
-		}
-		// Every other line ends with: MARKER "$?".
-		if words := strings.Fields(line); len(words) > 1 {
-			fmt.Fprintf(conn, "\r\n%s_0_END\r\n", words[len(words)-2])
-		}
-	}
-}
-
-// TestProvisioningIsCompleteBeforeItsEnd: provisioning reports that it is
-// complete once its root shell has ended, and gives its session back once
-// getty prompts. Then there is no more to report.
-func TestProvisioningIsCompleteBeforeItsEnd(t *testing.T) {
-	r, _ := testRunner(t, map[string]string{})
-	savedVM(t, r, func(vm *vmdir.VM) {
-		vm.Provisioning = vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true, Hostname: "og1"}
-	})
-	vm, err := vmdir.Load(r.dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	m := &machine{vm: vm, plan: provision.Plan{RootPassword: "Opengear1", Hostname: "og1"}}
-	guestEnd, conn := net.Pipe()
-	defer conn.Close()
-	prompt := make(chan struct{})
-	gettyPrompts := sync.OnceFunc(func() { close(prompt) })
-	defer gettyPrompts()
-	go guestShell(conn, prompt)
-	_, session := (&console.Broker{}).AttachHeld(guestEnd, io.Discard)
-	results := r.startProvisioning(m, session)
-	next := func() (provisioning, bool) {
-		select {
-		case res, more := <-results:
-			return res, more
-		case <-time.After(10 * time.Second):
-			t.Fatal("nothing more is reported")
-			return provisioning{}, false
-		}
-	}
-	if res, _ := next(); res.session != nil || res.err != nil || !m.vm.Provisioning.Complete {
-		t.Fatalf("at the shell's end: %+v, provisioning %+v", res, m.vm.Provisioning)
-	}
-	select {
-	case res := <-results:
-		t.Fatalf("before getty's prompt: %+v", res)
-	case <-time.After(100 * time.Millisecond):
-	}
-	gettyPrompts()
-	if res, _ := next(); res.session != session || res.err != nil {
-		t.Fatalf("at getty's prompt: %+v", res)
-	}
-	if res, more := next(); more {
-		t.Fatalf("after its end: %+v", res)
-	}
-}
-
 // savedVM saves an OM2200's vm.json, made by change, and a disk in r.dir.
 func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
 	t.Helper()
@@ -1272,7 +945,62 @@ func savedVM(t *testing.T, r *runner, change func(*vmdir.VM)) {
 // initializedOnly makes a VM that only its record of the TPM's state shows
 // to have run.
 func initializedOnly(vm *vmdir.VM) {
-	vm.NeverBooted, vm.TPMInitialized, vm.Provisioning = true, true, vmdir.Provisioning{}
+	vm.NeverBooted, vm.TPMInitialized, vm.Provisioning = true, true, vmdir.Provisioning{OptedOut: true, Complete: true}
+}
+
+func TestInterruptedSetup(t *testing.T) {
+	r, _ := testRunner(t, map[string]string{config.EnvHostname: "different"})
+	savedVM(t, r, func(vm *vmdir.VM) {
+		vm.Schema, vm.TPMInitialized = vmdir.SetupSchema, true
+		vm.Provisioning = vmdir.Provisioning{Hostname: "og1", FactoryPassword: true}
+	})
+	tmp := filepath.Join(r.dir, vmdir.TmpDir)
+	dir := filepath.Join(tmp, setupDir)
+	writeFile(t, filepath.Join(dir, stick), []byte("stick"), 0o600)
+	writeFile(t, filepath.Join(dir, vmdir.DiskFile), []byte("fresh"), 0o600)
+	writeFile(t, filepath.Join(tmp, "attempt.json"), []byte("interrupted"), 0o600)
+	writeFile(t, filepath.Join(r.dir, vmdir.LogsDir, "20261215T231606.441115Z-serial.log"), []byte("started"), 0o600)
+	vm, err := r.open(t.Context())
+	defer r.publishLast(err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !vm.NeverBooted || vm.TPMInitialized || vm.Provisioning.Hostname != "og1" || vm.Schema != vmdir.SetupSchema {
+		t.Fatalf("did not restore the unbooted VM: %+v", vm)
+	}
+	if data, err := os.ReadFile(filepath.Join(r.dir, vmdir.DiskFile)); err != nil || string(data) != "fresh" {
+		t.Fatalf("disk %q, %v", data, err)
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "attempt.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("old boot attempt: %v", err)
+	}
+	writeFile(t, filepath.Join(r.dir, vmdir.TPMDir, vmdir.TPMStateFile), []byte("state"), 0o600)
+	if err := tpmInitialized(r.dir, vm); err != nil {
+		t.Fatal(err)
+	}
+	if saved, err := vmdir.Load(r.dir); err != nil || saved.Schema != vmdir.SetupSchema {
+		t.Fatalf("older runners could open the pending VM: %v", err)
+	}
+	if err := r.finishSetup(&machine{vm: vm, rundir: tmp}, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := vmdir.Load(r.dir)
+	if err != nil || saved.Schema != vmdir.Schema || !saved.Provisioning.Complete || saved.ID != "0123456789abcdef01234567" {
+		t.Fatalf("after setup: %+v, %v", saved, err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("setup files left behind: %v", err)
+	}
+}
+
+func TestUnfinishedLegacySetup(t *testing.T) {
+	r, _ := testRunner(t, nil)
+	savedVM(t, r, func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{} })
+	_, err := r.open(t.Context())
+	defer r.publishLast(err)
+	if err == nil || !strings.Contains(err.Error(), "finish it with that version or create a new VM") {
+		t.Fatalf("unfinished console setup: %v", err)
+	}
 }
 
 func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
@@ -1283,7 +1011,6 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		files map[string]string
 		ok    bool
 	}{
-		{"a new VM", func(vm *vmdir.VM) { vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{} }, nil, true},
 		{"a new VM opted out", func(vm *vmdir.VM) {
 			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{OptedOut: true, Complete: true}
 		}, map[string]string{vmdir.TPMDir + "/": ""}, true},
@@ -1299,9 +1026,6 @@ func TestTPMStateIsRequiredOnceInitialized(t *testing.T) {
 		// guest has run if it booted or got past provisioning's login.
 		{"booted, no tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} }, nil, false},
 		{"provisioned, no tpm/", func(vm *vmdir.VM) { vm.NeverBooted = true }, nil, false},
-		{"a password change started, no tpm/", func(vm *vmdir.VM) {
-			vm.NeverBooted, vm.Provisioning = true, vmdir.Provisioning{PendingRootPassword: "Opengear2"}
-		}, nil, false},
 		{"booted, opted out, an empty tpm/", func(vm *vmdir.VM) { vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true} },
 			map[string]string{vmdir.TPMDir + "/": ""}, false},
 		{"opted out, an empty logs/", func(vm *vmdir.VM) {

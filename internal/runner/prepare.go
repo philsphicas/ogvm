@@ -18,7 +18,6 @@ import (
 	"github.com/philsphicas/ogvm/internal/fdt"
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
@@ -84,7 +83,6 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err := config.CheckStartupConfig(startup, m.Name, manifest.Version); err != nil {
 		return nil, err
 	}
-	r.prepared = startup
 	if m.Platform == model.CM8100 {
 		// The firmware's kernel needs its ogvm kernel, checked before the
 		// disk is built.
@@ -115,7 +113,6 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := r.settings
 	vm := &vmdir.VM{
 		Schema: vmdir.Schema, ID: id, Created: time.Now().UTC(), CreatedBy: "ogvm " + r.version,
 		Model: m.Name, Platform: string(m.Platform),
@@ -125,19 +122,10 @@ func (r *runner) prepare(ctx context.Context) (*vmdir.VM, error) {
 		Resources:   &vmdir.Resources{CPUs: c.cpus, MemoryMiB: c.mem},
 		NeverBooted: true,
 	}
-	if s.OptOut {
-		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
-		if s.AddressingSet() {
-			r.logf("note: %s", ignoredWithOptOut)
-		}
-	}
-	if s.GoldenMake {
+	if r.settings.GoldenMake {
 		vm.Golden = &vmdir.Golden{State: vmdir.GoldenMaking}
 	}
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("stopped during preparation: %w", ctx.Err())
-	}
-	if err := vmdir.Commit(r.dir, vm); err != nil {
+	if err := r.commit(ctx, work, vm, m, startup); err != nil {
 		return nil, err
 	}
 	r.logf("prepared %s in %s: instance %s", r.dir, time.Since(start).Round(time.Second), vm.ID)
@@ -158,25 +146,13 @@ type creation struct {
 // plan checks the settings for a new VM of model m, and what it needs, so
 // that settings that would fail the run anyway fail it before the work.
 func (r *runner) plan(m model.Model) (*creation, error) {
-	s := r.settings
-	if err := s.CheckPorts(m); err != nil {
-		return nil, err
-	}
-	if err := s.CheckProvisioning(); err != nil {
+	if err := r.settings.CheckPorts(m); err != nil {
 		return nil, err
 	}
 	c := &creation{model: m}
 	var err error
-	if !s.OptOut {
-		if _, err := s.GuestHostname(r.node); err != nil {
-			return nil, err
-		}
-		if c.startup, err = s.LoadStartupConfig(provision.MaxStartupConfig); err != nil {
-			return nil, err
-		}
-		if err := config.CheckStartupConfig(c.startup, m.Name, ""); err != nil {
-			return nil, err
-		}
+	if c.startup, err = r.setupConfig(m, ""); err != nil {
+		return nil, err
 	}
 	if c.cpus, c.mem, err = r.resources(m.Spec(), nil); err != nil {
 		return nil, err

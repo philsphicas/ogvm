@@ -44,38 +44,44 @@ func TestStartupConfig(t *testing.T) {
 		return start(t, data, args...)
 	}
 
-	// A refusal must release the console and leave the VM ready for a
-	// corrected file, without repeating the earlier provisioning steps.
+	// A refusal must release the console without retrying a partial setup.
 	g := launch(strings.Replace(good, "  enabled=true", "  enabled=maybe", 1))
 	refusal := g.wait(t, "", "an import refusal", func(s *vmdir.Status) bool {
 		return s.ProvisioningState == vmdir.ProvisioningFailed
 	})
 	vm := g.metadata(t)
 	if !strings.Contains(refusal.Provisioning, "the firmware refused the startup config") || !strings.Contains(refusal.Provisioning, "expected a boolean") ||
-		vm.Provisioning.Complete || vm.Provisioning.StartupConfig != "" || vm.Provisioning.RootPassword == "" ||
-		!vm.Provisioning.AddressesDone || vm.Provisioning.Hostname != "fixture-lab" ||
-		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "pending: root password set") {
+		vm.Provisioning.Complete || vm.Provisioning.Failure == "" || vm.Provisioning.StartupConfigApplied ||
+		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "create a new VM") {
 		t.Fatalf("unexpected import refusal: %s", refusal.Provisioning)
 	}
 	command(t, g.login(t, password), `test ! -e /etc/net1 && test ! -e /etc/ogvm-before-startup-config`)
 	g.stop(t)
+	g = launch(good)
+	g.wait(t, refusal.RunID, "the recorded refusal", func(s *vmdir.Status) bool {
+		return s.ProvisioningState == vmdir.ProvisioningFailed && s.Provisioning == refusal.Provisioning
+	})
+	g.stop(t)
 
+	data = t.TempDir()
 	g = launch(good)
 	g.wire(t, "net1", "startup1", "10.1.1.1/24")
-	partial := g.waitSerial(t, refusal.RunID, "Fixture: first address imported")
+	partial := g.waitSerial(t, "", "Fixture: first address imported")
 	ping(t, "startup1", "10.1.1.2")
 	g.kill(t)
-	p := g.metadata(t).Provisioning
+	vm = g.metadata(t)
+	p := vm.Provisioning
 	if p.StartupConfig != sum || p.StartupConfigApplied || p.Complete {
 		t.Fatalf("missed the interruption: config %q, applied %t", p.StartupConfig, p.StartupConfigApplied)
 	}
 	docker(t, "start", g.id)
 	g.wire(t, "net1", "startup1", "10.1.1.1/24")
+	g.wire(t, "net2", "startup2", "")
 	resumed := g.ready(t, partial.RunID)
 	p = g.metadata(t).Provisioning
 	if p.StartupConfig != sum || !p.StartupConfigApplied || resumed.StartupConfigPartial ||
-		!strings.Contains(docker(t, "logs", g.id), "the import of the startup config (sha256 "+sum+") was interrupted; restoring the configuration from before it") {
-		t.Fatal("did not restore and reapply the interrupted config")
+		!strings.Contains(docker(t, "logs", g.id), "starting again on a fresh disk") {
+		t.Fatal("did not restart the interrupted setup from a fresh disk")
 	}
 	if !strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "startup config applied (sha256 "+sum+")") {
 		t.Fatal("show did not report the applied startup config")

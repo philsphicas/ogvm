@@ -46,7 +46,7 @@ RUN sh container/fetch-assets.sh /out/ogvm
 # The assets are x86-64 builds.
 FROM --platform=linux/amd64 ${BASE_IMAGE}
 RUN set -eu; \
-    tdnf install -y e2fsprogs openssl-libs shadow-utils squashfs-tools swtpm tini util-linux; \
+    tdnf install -y e2fsprogs openssl shadow-utils squashfs-tools swtpm tini util-linux; \
     tdnf clean all; \
     groupadd --gid 1000 ogvm; \
     useradd --uid 1000 --gid 1000 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ogvm; \

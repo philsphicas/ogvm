@@ -34,16 +34,15 @@ const Heartbeat = 10 * time.Second
 // First-boot provisioning states in the status snapshot.
 const (
 	// ProvisioningPending: not done, and not under way: the guest has not
-	// started, or an attempt was interrupted; it resumes at the next boot.
+	// started, or an attempt was interrupted; the next boot starts over.
 	ProvisioningPending = "pending"
 	// ProvisioningInProgress: under way in this boot.
 	ProvisioningInProgress = "in_progress"
 	// ProvisioningComplete: done.
 	ProvisioningComplete = "complete"
-	// ProvisioningOptedOut: nothing to do (OGVM_ROOT_PASSWORD was empty).
+	// ProvisioningOptedOut: nothing to do.
 	ProvisioningOptedOut = "opted_out"
-	// ProvisioningFailed: this run's last attempt failed; Provisioning
-	// says why, and whether it resumes.
+	// ProvisioningFailed: setup failed; Provisioning says why.
 	ProvisioningFailed = "failed"
 )
 
@@ -119,6 +118,8 @@ type Status struct {
 	Wiring string `json:"wiring,omitempty"`
 	// Ports are the network ports' wiring in this run.
 	Ports []PortStatus `json:"ports,omitempty"`
+	// Login is how to sign in, once this boot reaches its login prompt.
+	Login string `json:"login,omitempty"`
 	// Access describes the container ports ogvm forwards to the guest.
 	Access *Access `json:"access,omitempty"`
 }
@@ -129,8 +130,16 @@ type Access struct {
 	HTTPS int    `json:"https,omitempty"`
 	SSH   int    `json:"ssh,omitempty"`
 	User  string `json:"user"`
-	// InitialPassword is only ever ogvm's public default, never a user's.
+	// InitialPassword is only ever the factory password, never a user's.
 	InitialPassword string `json:"initial_password,omitempty"`
+}
+
+func (a Access) Login() string {
+	login := "sign in as " + a.User
+	if a.InitialPassword != "" {
+		login += " (initial password: " + a.InitialPassword + "; the Opengear asks you to change it at first login)"
+	}
+	return login
 }
 
 func (a Access) String() string {
@@ -142,13 +151,9 @@ func (a Access) String() string {
 		services = append(services, fmt.Sprintf("SSH on container port %d", a.SSH))
 	}
 	if len(services) == 0 {
-		return "neither HTTPS nor SSH could be forwarded; see the container log"
+		return "neither HTTPS nor SSH could be forwarded; see the container log; on the console, " + a.Login()
 	}
-	login := "sign in as " + a.User
-	if a.InitialPassword != "" {
-		login += " (initial password: " + a.InitialPassword + ")"
-	}
-	return strings.Join(services, " and ") + " via " + a.Via + "; " + login + "; after a restart, allow a minute for the Opengear to boot"
+	return strings.Join(services, " and ") + " via " + a.Via + "; " + a.Login()
 }
 
 // SlotStatus is a boot slot.

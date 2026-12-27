@@ -15,7 +15,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
@@ -170,7 +169,7 @@ func (g guest) checkAccess(t *testing.T, previous, state, via, initial string) *
 	t.Helper()
 	g.wait(t, previous, "forwarding", func(s *vmdir.Status) bool {
 		if state == vmdir.ProvisioningOptedOut && (s.ProvisioningState != state || !port(s, via).Carrier) {
-			t.Fatalf("opt-out did not start with the private link up: %+v", s)
+			t.Fatalf("a VM without settings did not start with the private link up: %+v", s)
 		}
 		return s.Access != nil
 	})
@@ -199,24 +198,21 @@ func TestAccess(t *testing.T) {
 	// Keep this guest as a live peer on the same Docker bridge.
 	args := append(firmware("arm", "1.0.0"), "-e", "OGVM_ROOT_PASSWORD=")
 	peer := launch(t, t.TempDir(), publish(args)...)
-	peer.checkAccess(t, "", vmdir.ProvisioningOptedOut, "net4", "")
+	if s := peer.checkAccess(t, "", vmdir.ProvisioningOptedOut, "net4", "default"); s.Provisioning != "" {
+		t.Fatalf("unexpected provisioning with no settings: %s", s.Provisioning)
+	}
 	ip := docker(t, "inspect", "-f", "{{.NetworkSettings.Networks.bridge.IPAddress}}", peer.id)
 
-	for _, tc := range []struct{ model, arch, via, initial string }{
-		{"CM8148-10G", "arm", "net4", ""},
-		{"OM2248-10G", "x86", "net3", config.DefaultRootPassword},
+	for _, tc := range []struct{ model, arch, via string }{
+		{"CM8148-10G", "arm", "net4"},
+		{"OM2248-10G", "x86", "net3"},
 	} {
 		t.Run(tc.model, func(t *testing.T) {
-			args := firmware(tc.arch, "1.0.0")
-			secret := tc.initial
-			if secret == "" {
-				secret = password
-				args = append(args, "-e", "OGVM_ROOT_PASSWORD="+secret)
-			}
+			args := append(firmware(tc.arch, "1.0.0"), "-e", "OGVM_ROOT_PASSWORD="+password, "-e", "OGVM_HOSTNAME=fixture-lab")
 			g := launch(t, t.TempDir(), publish(args)...)
 			g.waitForSetup(t, tc.via)
-			first := g.checkAccess(t, "", vmdir.ProvisioningComplete, tc.via, tc.initial)
-			c := g.login(t, secret)
+			first := g.checkAccess(t, "", vmdir.ProvisioningComplete, tc.via, "")
+			c := g.login(t, password)
 			if routes := command(t, c, "ip -4 route show default"); routes != "" {
 				t.Fatalf("unexpected default route: %s", routes)
 			}
@@ -229,10 +225,10 @@ func TestAccess(t *testing.T) {
 			command(t, c, "nc -w 2 10.0.2.15 443 </dev/null")
 			command(t, c, "ip route add "+ip+"/32 via 10.0.2.2 && ! nc -w 2 "+ip+" 443 </dev/null")
 			g.reboot(t, c)
-			g.checkAccess(t, "", vmdir.ProvisioningComplete, tc.via, tc.initial)
+			g.checkAccess(t, "", vmdir.ProvisioningComplete, tc.via, "")
 			g.stop(t)
 			docker(t, "start", g.id)
-			g.checkAccess(t, first.RunID, vmdir.ProvisioningComplete, tc.via, tc.initial)
+			g.checkAccess(t, first.RunID, vmdir.ProvisioningComplete, tc.via, "")
 		})
 	}
 	t.Run("startup-config", func(t *testing.T) {
@@ -240,7 +236,7 @@ func TestAccess(t *testing.T) {
 		if err := os.WriteFile(path, []byte(exampleConfig(t)), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		args := append(firmware("x86", "1.0.0"), "-v", path+":/startup.cfg:ro", "-e", "OGVM_STARTUP_CONFIG=/startup.cfg")
+		args := append(firmware("x86", "1.0.0"), "-v", path+":/startup.cfg:ro", "-e", "OGVM_STARTUP_CONFIG=/startup.cfg", "-e", "OGVM_HOSTNAME=fixture-lab")
 		g := launch(t, t.TempDir(), publish(args)...)
 		g.waitForSetup(t, "net3")
 		g.checkAccess(t, "", vmdir.ProvisioningComplete, "net3", "")

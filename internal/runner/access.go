@@ -29,11 +29,19 @@ var listenAccess = func(port int) (net.Listener, error) {
 	return net.Listen("tcp", ":"+strconv.Itoa(port))
 }
 
+func (m *machine) access() *vmdir.Access {
+	a := &vmdir.Access{Via: m.accessPort, User: "root"}
+	if p := m.vm.Provisioning; p.OptedOut || p.FactoryPassword {
+		a.InitialPassword = "default"
+	}
+	return a
+}
+
 // serveAccess listens for this boot only. If QEMU accepted the connections
 // itself it would pass on the client's address, often 172.17.0.1, which is
 // also the Opengear's own docker0. Coming from loopback instead, every
 // connection appears to come from the private network.
-func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, any) (json.RawMessage, error)) func() {
+func (r *runner) serveAccess(ctx context.Context, a *vmdir.Access, booting bool, call func(string, any) (json.RawMessage, error)) func() {
 	ctx, cancel := context.WithCancel(ctx)
 	var wg sync.WaitGroup
 	clients := make(chan struct{}, maxAccessClients)
@@ -46,7 +54,7 @@ func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, 
 			r.logf("warning: cannot listen on container port %d: %v", port, err)
 			return 0
 		}
-		addr, err := qemu.Forward(call, m.accessPort, port)
+		addr, err := qemu.Forward(call, a.Via, port)
 		if err != nil {
 			l.Close()
 			r.logf("warning: cannot forward container port %d: %v", port, err)
@@ -69,12 +77,13 @@ func (r *runner) serveAccess(ctx context.Context, m *machine, call func(string, 
 		})
 		return port
 	}
-	a := &vmdir.Access{Via: m.accessPort, HTTPS: serve(443), SSH: serve(22), User: "root"}
-	if m.vm.Provisioning.DefaultPassword {
-		a.InitialPassword = config.DefaultRootPassword
-	}
+	a.HTTPS, a.SSH = serve(443), serve(22)
 	r.publish(func(s *vmdir.Status) { s.Access = a })
-	r.logf("%s", a)
+	if booting {
+		r.logf("%s; allow time for the Opengear to boot", a)
+	} else {
+		r.logf("%s", a)
+	}
 	return func() {
 		cancel()
 		wg.Wait()

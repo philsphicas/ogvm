@@ -8,12 +8,12 @@
 # The startup config is examples/containerlab/startup-config.cfg, with the
 # bundle's version and the model in its header: it changes root's password,
 # adds a user, gives net1 a static address and turns LLDP on. The test kills
-# the container just as the import starts, then checks that the next boot
-# undoes what was applied and applies it again, once; reads back each setting
-# over SSH; and checks that a restarted container, and one recreated with a
-# changed startup config, do not apply it again. A second VM gets a startup
-# config that the firmware refuses, then the fixed one, applied when the
-# container is recreated. It needs Docker, containerlab, sudo (for
+# the container during USB setup, then checks that the next boot starts
+# over on a fresh disk; reads back each setting over SSH; and checks that a
+# restarted container and one recreated with a changed startup config do
+# not apply it again. A second VM gets a startup
+# config that the firmware refuses. Only a new VM gets the fixed config.
+# It needs Docker, containerlab, sudo (for
 # containerlab), jq, /dev/kvm for an OM2200, and the image IMAGE (default
 # ogvm:dev, from make image). The lab is LAB (default ogvm-e2e-startup); it
 # is destroyed at the end unless KEEP=1. CPUS (default 4) speeds up a
@@ -127,11 +127,6 @@ fatal() {
 		fail "og1's run is over, or its provisioning failed, or its status is stale: $(printf '%s' "$1" | jq -c '{state, updated, error, provisioning}')"
 	fi
 }
-# over: fatal for og1's status snapshot, if there is one yet.
-over() {
-	snap=$(status_json) || return 0
-	fatal "$snap"
-}
 # provisioned [RUN]: whether og1's first-boot provisioning is complete, in
 # a run other than RUN (if given); a failure, or a run that is over, fails
 # the test at once.
@@ -173,7 +168,6 @@ console_shows() {
 	(printf '\r' && sleep 5) | docker run --rm -i -v "$work/clab-$LAB/consoles/og1:/console" "$PEER_IMAGE" \
 		socat -t 1 - UNIX-CONNECT:/console/console.sock | grep -q "$1"
 }
-vm_json_has() { sudo grep -q "$1" "$work/clab-$LAB/og1/data/vm.json" 2>/dev/null; }
 
 docker build -q -t "$PEER_IMAGE" "$here/peer" >/dev/null
 # The example, for this model and firmware.
@@ -201,6 +195,8 @@ topology:
         OGVM_FIRMWARE: /firmware.raucb
         OGVM_CPUS: "$CPUS"
         OGVM_MEMORY: "3072"
+        OGVM_ROOT_PASSWORD: TestStartup-2026
+        OGVM_HOSTNAME: og1
         OGVM_NET3_ADDR: 10.0.1.2/30
         OGVM_NET3_GATEWAY: 10.0.1.1
         OGVM_STARTUP_CONFIG: /startup.cfg
@@ -222,29 +218,20 @@ destroy() { (cd "$work" && sudo containerlab destroy -t lab.clab.yml >/dev/null)
 log "deploying $LAB in $work: a $MODEL, firmware $VERSION"
 deploy
 
-log "an import interrupted by a killed container"
-log "waiting for the import to start"
-# The import starts as vm.json records it, after the copy.
-end=$(($(date +%s) + LIMIT))
-until vm_json_has '"startup_config"'; do
-	[ "$(date +%s)" -lt "$end" ] || fail "timed out waiting for the import to start"
-	over
-	sleep 0.2
-done
+log "USB setup interrupted by a killed container"
+wait_for "$LIMIT" "the start of USB setup" logged "the Opengear is running the USB setup script"
+id=$(identity)
 docker kill "clab-$LAB-og1" >/dev/null
 # SIGKILL leaves the run's last snapshot.
 killed=$(field .run_id)
-if vm_json_has '"startup_config_applied"'; then fail "the import was done before the kill: the interruption was missed"; fi
-log "killed as the import started"
+status '.provisioning_state == "in_progress"' || fail "missed the interruption"
 destroy
 deploy
 wait_for "$LIMIT" "first-boot provisioning" provisioned "$killed"
 status '(.startup_config_partial // false) | not' || fail "the startup config is reported partly applied"
-id=$(identity)
-[ -n "$id" ] || fail "ogvm show reports no instance"
-logged "first boot: the import of the startup config (sha256 $sum) was interrupted; restoring the configuration from before it" ||
-	fail "the interrupted import was not undone"
-logged "provisioning complete: root password set, net3 10.0.1.2/30 via 10.0.1.1, hostname og1, applied the startup config sha256 $sum" ||
+same_vm "after the interruption"
+logged "starting again on a fresh disk" || fail "did not repeat the interrupted setup"
+logged "provisioning complete: root password set, net3 10.0.1.2/30 via 10.0.1.1, hostname og1, startup config applied (sha256 $sum)" ||
 	fail "provisioning did not report the startup config applied"
 
 log "the startup config's settings"
@@ -252,8 +239,8 @@ wait_for 300 "SSH to net3 as root, with the startup config's password" guest tru
 wait_for 300 "net3 to settle, with OGVM_NET3_ADDR and its gateway" net3_settled
 # sshpass exits 5 for a refused password, not for a failed connection.
 refused=0
-as root Opengear1 true 2>/dev/null || refused=$?
-[ "$refused" = 5 ] || fail "root's password Opengear1 was not refused (sshpass exited $refused)"
+as root TestStartup-2026 true 2>/dev/null || refused=$?
+[ "$refused" = 5 ] || fail "the startup config did not replace OGVM_ROOT_PASSWORD (sshpass exited $refused)"
 wait_for 120 "the startup config's user to log in" operator_logs_in
 wait_for 600 "LLDP on" lldp_on
 wait_for 600 "net1's static address, once" net1_address_once
@@ -284,28 +271,34 @@ wait_for 600 "net1's static address, once, after recreating" net1_address_once
 log "a startup config the firmware refuses, then fixed"
 sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
 mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
-sed 's/^  enabled=true$/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
+sed 's/^  enabled=true/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
 deploy
 # refusal: the provisioning failure a refused startup config makes, in a
 # run that is not over.
 refusal() {
 	snap=$(status_json) || return 1
+	printf '%s' "$snap" | jq -e --arg old "${1:-}" '.run_id != $old' >/dev/null || return 1
 	if printf '%s' "$snap" | jq -e '.state == "failed" or .state == "stopped" or '"$stale" >/dev/null; then
 		fail "og1's run is over, or its status is stale: $(printf '%s' "$snap" | jq -c '{state, updated, error, provisioning}')"
 	fi
-	printf '%s' "$snap" | jq -e '.provisioning_state == "failed"' >/dev/null
+	printf '%s' "$snap" | jq -e '.state == "running" and .provisioning_state == "failed"' >/dev/null
 }
 wait_for "$LIMIT" "the refusal" refusal
 logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
-node og1 ogvm show | grep -q "^Provisioning *pending: root password set" || fail "ogvm show does not report provisioning pending"
-console_shows 'og1 login:' || fail "the console is not back at the login prompt"
+node og1 ogvm show | grep -q "^Provisioning *failed: .*create a new VM" || fail "ogvm show does not report failure"
+wait_for 120 "the login prompt on the console" console_shows 'og1 login:'
 id=$(identity) refused=$(field .run_id)
 cp "$work/good.cfg" "$work/startup.cfg"
 destroy
 deploy
+wait_for 120 "the recorded refusal" refusal "$refused"
+same_vm "after changing the config"
+sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
+mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
+deploy
 wait_for "$LIMIT" "first-boot provisioning with the fixed startup config" provisioned "$refused"
-logged "applied the startup config sha256 $sum" || fail "provisioning did not report the fixed startup config applied"
-same_vm "after recreating it with the fixed startup config"
+logged "startup config applied (sha256 $sum)" || fail "provisioning did not report the fixed startup config applied"
+[ "$(identity)" != "$id" ] || fail "expected a new VM"
 wait_for 300 "SSH to net3 as root, with the startup config's password" guest true
 wait_for 600 "LLDP on" lldp_on
 

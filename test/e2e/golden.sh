@@ -107,7 +107,7 @@ address() { case $1 in c1) echo 10.0.1.2 ;; c2) echo 10.0.1.3 ;; esac }
 guest() {
 	to=$1
 	shift
-	timeout 120 docker exec "clab-$LAB-web" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+	timeout 120 docker exec "clab-$LAB-web" sshpass -p TestGolden-2026 ssh -o StrictHostKeyChecking=no \
 		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
 		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 "root@$(address "$to")" "$@"
 }
@@ -184,6 +184,7 @@ clone() {
         - $golden:/golden:ro
       env:
         OGVM_GOLDEN: /golden
+        OGVM_ROOT_PASSWORD: TestGolden-2026
         OGVM_NET3_ADDR: $(address "$1")/24
 $([ "$1" != c2 ] || echo "        OGVM_CPUS: \"$c2_cpus\"")
 YAML

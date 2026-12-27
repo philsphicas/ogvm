@@ -222,27 +222,49 @@ with a suggestion when one is a likely typo.
 |---|---|
 | `OGVM_MODEL` | The model of a new VM, such as `OM2248-10G` or `CM8148-10G` (see [Models](#models)); default the largest for the bundle's platform, the OM2248-10G or the CM8148-10G. |
 | `OGVM_FIRMWARE` | The firmware bundle of a new VM, or a folder holding it; default the image's own, else the one at `/firmware.raucb` or in `/firmware` (see [Where ogvm looks](#where-ogvm-looks)). Later runs check that it is the VM's bundle. |
-| `OGVM_ROOT_PASSWORD` | The root password first boot sets; default `Opengear1`. Set it empty (`OGVM_ROOT_PASSWORD=`) to keep the factory state and provision nothing. |
+| `OGVM_ROOT_PASSWORD` | Set root's password on first boot. Unset or empty leaves the factory password, `default`, which the Opengear asks you to change at first login. |
 | `OGVM_NETn_ADDR` | A static IPv4 address, with its prefix length, that first boot gives port `netn`, such as `10.0.1.2/30`; see [Static addresses](#static-addresses). |
 | `OGVM_NETn_GATEWAY` | A gateway for that address, such as `10.0.1.1`. At most one port has one. |
-| `OGVM_HOSTNAME` | The hostname first boot sets; default the containerlab node name, else the container's hostname. |
+| `OGVM_HOSTNAME` | Set the Opengear's hostname on first boot. Unset or empty leaves the factory hostname. |
 | `OGVM_STARTUP_CONFIG` | A startup config, in the format of `ogcli export`, that first boot applies last: the path of a file, or, if the value has a line break, the config itself; see [Startup config](#startup-config). |
 | `OGVM_CPUS` | vCPUs for this run; default those the VM was created with, and at creation the model's: 4 on OM2200 (1-16), 2 on CM8100 (1-8). See below for VMs where they are fixed. |
 | `OGVM_MEMORY` | Memory in MiB for this run; default that the VM was created with, and at creation the model's: 8192 on OM2200 (2048-32768), 2048 on CM8100 (1024-3072). |
 | `OGVM_GOLDEN_MAKE` | `1` to make a golden image in an empty directory: a VM in its factory state, which ogvm powers off at its first login prompt and never runs again. It provisions nothing, so `OGVM_ROOT_PASSWORD` (other than empty), `OGVM_HOSTNAME`, `OGVM_NETn_ADDR`, `_GATEWAY` and `OGVM_STARTUP_CONFIG` are refused. |
-| `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model and firmware (`OGVM_MODEL` and `OGVM_FIRMWARE` may only repeat them; in a firmware image, it must be of the image's bundle), starts with its CPUs and memory, and has its own instance ID, so its own MAC addresses and serial number; a clone of an OM2200 golden image on the legacy BIOS keeps its serial number, CPUs and memory, which its disk encryption keys are sealed to (see [Golden images](#golden-images)). First-boot provisioning is as for any VM, and also gives the clone its own SSH keys, HTTPS certificate and machine ID; with provisioning opted out, it keeps the golden image's. |
+| `OGVM_GOLDEN` | The absolute path of a golden image (made with `OGVM_GOLDEN_MAKE`, typically mounted read-only), to create the VM in an empty directory as its clone: its disk is an overlay on the golden image's, so the golden image must stay at that path, unchanged, for as long as the clone exists. The clone has the golden image's model and firmware (`OGVM_MODEL` and `OGVM_FIRMWARE` may only repeat them; in a firmware image, it must be of the image's bundle), starts with its CPUs and memory, and has its own instance ID, so its own MAC addresses and serial number; a clone of an OM2200 golden image on the legacy BIOS keeps its serial number, CPUs and memory, which its disk encryption keys are sealed to (see [Golden images](#golden-images)). Every new clone gets its own SSH keys, HTTPS certificate and machine ID, even without first-boot settings. |
 | `OGVM_DIR` | The VM directory. |
 | `OGVM_CONSOLES` | The directory for `console.sock` and the serial ports' `port01.sock` to `port48.sock`; default `/consoles/NODE` if the container has a `/consoles` (the image has none, so it is a mount of the lab's consoles directory, or of `/consoles/NODE` itself), else `DIR/consoles`. |
 | `OGVM_ASSETS` | The asset store (see [In the container](#in-the-container)); default `/usr/share/ogvm`. |
 
-First-boot provisioning happens once. Once it is complete, changed `OGVM_ROOT_PASSWORD`,
-`OGVM_NETn_ADDR`, `OGVM_NETn_GATEWAY`, `OGVM_HOSTNAME` and `OGVM_STARTUP_CONFIG` values are
-ignored, with a note; the guest owns its configuration.
+### First boot
 
-The guest is still busy with the rest of its first boot while ogvm provisions it. So ogvm
-gives its own work there, the console's root shell and the firmware's configuration server,
-about ten times the default CPU weight. It changes only the guest's running cgroups, and the
-root shell changes them back as it exits.
+By default ogvm leaves the Opengear as it comes from the factory. Set just what you
+want to change. For example, `-e OGVM_HOSTNAME=og1` sets the hostname without changing
+the password. `OGVM_ROOT_PASSWORD=` does **not** turn off other settings.
+
+For a new VM with settings, or a new clone, ogvm waits for the first login prompt
+and plugs in a temporary, read-only USB stick. While ogvm holds the console and
+keeps the published ports closed, the Opengear runs the script on the stick. It
+applies the root password, static addresses and hostname you supplied, then the
+[startup config](#startup-config), which takes precedence. ogvm unplugs the stick
+and deletes its copy. Later starts keep the Opengear's configuration, even if you
+change those environment variables.
+
+Only root on the Opengear can read the setup stick. It carries a hash of
+`OGVM_ROOT_PASSWORD`, not the password itself. People who can inspect the Docker
+container can still read its environment. Treat the startup config and the VM
+directory as private, too.
+
+If you stop the container during setup, the next start tries again on a fresh disk
+with the same instance ID and the original settings. If setup **fails**, `docker logs`
+and `ogvm show` say why. The VM keeps running and you can use its [console](#the-console),
+but ogvm doesn't open the web and SSH ports or retry a partly applied configuration.
+Correct the settings and [create a new VM](#keeping-a-vm).
+
+VMs that finished setup with 0.3.2 keep their settings. Finish an interrupted 0.3.2
+setup with that version before upgrading, or create a new VM. A VM that finished
+setup with this version can run on 0.3.2 again.
+
+### CPUs and memory
 
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
@@ -267,12 +289,14 @@ To try the Opengear, put `-p 8443:443 -p 2222:22` before the image name in `dock
 Watch `docker logs -f og1` for the line with the container ports and login, or run
 `docker exec og1 ogvm show`. Open [https://localhost:8443](https://localhost:8443)
 (expect a warning about the Opengear's own certificate) or run `ssh -p 2222 root@localhost`.
-Sign in as `root`. First-boot provisioning sets the password to `Opengear1` unless
-you set another password with `OGVM_ROOT_PASSWORD` or in a startup config.
+Sign in as **`root` with password `default`** and choose a new password when asked,
+unless you set one with `OGVM_ROOT_PASSWORD` or in a startup config.
 
-ogvm waits for provisioning to finish before opening the ports. **`OGVM_ROOT_PASSWORD=`
-skips provisioning and opens the ports from the start.** On a fresh VM that leaves
-the factory password, `default`, in effect. Making a golden image opens neither port.
+On first boot, ogvm waits for the Opengear's login prompt and for any
+[setup](#first-boot) to finish before it opens the ports and announces the
+login. On later boots, forwarding starts right away, even if the console no
+longer shows a login prompt. Allow time for the Opengear to boot. Making a
+golden image opens neither port.
 
 Only give people you trust access to these ports. Docker publishes them on all host
 interfaces by default. To publish only on localhost, use
@@ -326,7 +350,7 @@ network configuration after the address and hostname steps.
 In its factory configuration, the Opengear runs DHCP and IPv6 autoconfiguration on every
 port, and has the static address 192.168.0.1/24 on `net3` (on models with a `net3`; else
 `net1`). `OGVM_NETn_ADDR` gives port `netn` a static IPv4 address during first-boot
-provisioning, after the password change and before the hostname:
+provisioning, whether or not you set a password:
 
 - On the factory-static port, it replaces the factory's static address, in the same
   connection. On any other port, it adds a static connection.
@@ -335,8 +359,6 @@ provisioning, after the password change and before the hostname:
 - `OGVM_NETn_GATEWAY` needs `OGVM_NETn_ADDR` on the same port and must be another host in
   its prefix: the other address of a /31; a /32 cannot have one. At most one port has a
   gateway.
-- Each address is read back with `ogcli`, and its progress recorded in `vm.json`, so an
-  interrupted first boot resumes where it stopped.
 
 ```yaml
       env:
@@ -410,8 +432,8 @@ versions don't get it, and neither do clones and upgrades.
 
 `OGVM_STARTUP_CONFIG` configures the Opengear on its first boot with its own format, as
 containerlab's `startup-config` does for other kinds: a script of `ogcli` commands such
-as `ogcli export` writes. First boot applies it with `ogcli import`, in the same root
-shell, after the root password, static addresses and hostname, so that it wins.
+as `ogcli export` writes. The Opengear applies it with `ogcli import` after any other
+[first-boot settings](#first-boot). It works on its own, too.
 
 Its value is the path of a file, bind-mounted into the container, or, if it has a line
 break, the config itself, as a YAML block gives:
@@ -452,17 +474,13 @@ uses it.
   gave stay unless the startup config changes those connections.
 - A header of `VERSION="..."` and `SKU="..."` lines, which `ogcli export` writes first,
   makes `ogcli import` refuse the config unless they name the firmware's version and the
-  model. ogvm checks them as it creates the VM, before building its disk (and the SKU
-  on later runs too, while provisioning is pending). Without them, `ogcli import` does
-  not check the model and version.
+  model. ogvm checks them as it creates the VM, before building its disk. Without
+  them, `ogcli import` does not check the model and version.
 - Lines starting with `#`, blank lines and CRLF line endings are fine.
-- In a command with `--secrets=obfuscate`, as `ogcli export` writes them, secrets must
-  be obfuscated, as an export has them; without it, they may be given in clear. Users'
-  passwords are given as `hashed_password`, a SHA-512 crypt hash
-  (`openssl passwd -6`).
-- At most 1 MiB. It is copied to the guest through the console, at about 2 KB a second
-  on an OM2248-10G: its whole export, about 75 KB, is copied and applied in about a
-  minute.
+- At most 1 MiB. ogvm copies the file as given to the setup stick, so keep passwords
+  out of it, including its comments. Use `--secrets=obfuscate` and obfuscated secrets
+  as in `ogcli export`. Give users' passwords as `hashed_password`, a SHA-512 crypt
+  hash (`openssl passwd -6`).
 
 Obfuscated secrets move between units: an OM2248-10G's export, with SNMP passwords and
 communities and its HTTPS certificate's key obfuscated, applied as another VM's startup
@@ -471,46 +489,10 @@ services/snmpd`) and the same certificate. A whole export also carries the unit'
 hostname (`system/admin_info`), which then replaces `OGVM_HOSTNAME`, and its root
 password.
 
-**The root password.** First boot still sets `OGVM_ROOT_PASSWORD` first: the firmware
-makes root change its password before anything else. A startup config may then set
-root's password, as a real unit's export does (`merge users` with root's hash). ogvm
-stays logged in throughout and confirms the logout as usual.
-
-**Errors.** If `ogcli import` refuses the config, the firmware rolls it back; ogvm logs
-what `ogcli` said, logs out and leaves provisioning pending, and the console is released.
-Fix it, then start ogvm again, which reads it as it starts: restart the container if
-`OGVM_STARTUP_CONFIG` names a file; if the config is the variable's value, recreate the
-container (`containerlab deploy` does, for a changed `env`). A new container continues
-the VM with the same volume or folder mounted at `/data` (or at `OGVM_DIR`, if set), and
-otherwise starts a new VM (see [Keeping a VM](#keeping-a-vm)). Provisioning then applies
-the config. `ogcli import` failing in any other way counts as an interrupted import.
-
-**Interruptions.** The firmware commits an import in several steps, and its services
-take some of them up only later, so a container stopped during an import can leave part
-of the config applied, perhaps not yet in effect. So before the import, ogvm saves the
-guest's configuration with `ogcli export`, to `/etc/ogvm-before-startup-config` in the
-guest, and records that the import started. After an interrupted import, the next boot
-restores that configuration with `ogcli restore`, which undoes whatever part was applied,
-then imports the startup config `OGVM_STARTUP_CONFIG` gives then, if any (normally the
-same one), and removes the saved configuration. ogvm
-cannot do that if root's password no longer works (the interrupted import presumably
-changed it), and does not if the restore fails, or the configuration was not saved:
-provisioning then ends, and ogvm warns that the guest may hold part of the startup config,
-as `ogvm show` reports. Recreate the VM to apply it whole, or, as root, restore the saved
-configuration, if there is one, with `ogcli restore /etc/ogvm-before-startup-config`.
-
-**If the firmware's `ogcli` crashes** (a Python traceback, rather than a refusal) on the
-import or on that restore, the next boot tries once more. An import that crashes again
-is taken as a crash on that startup config: ogvm fails provisioning with the exception,
-as `ogvm show` reports, restores the configuration from before it at the next boot (the
-firmware refuses a restore after a crash until the guest reboots), and doesn't import
-that startup config again. Fix it as for a refused one. A restore that crashes again
-ends as one that fails.
-
-**Once applied** it is not applied again: the guest owns its configuration, and a changed
-`OGVM_STARTUP_CONFIG` is ignored, with a note. `ogvm show` reports the SHA256 of the
-startup config applied. The opt-out (`OGVM_ROOT_PASSWORD=`) skips it with the rest of
-provisioning.
+If the startup config sets root's password, use that password, not `OGVM_ROOT_PASSWORD`.
+If neither sets it, use `default` and change it at first login. `ogvm show` reports the
+SHA256 of the config applied. If the firmware refuses it, fix the config and use an
+empty VM directory. Restarting with a corrected file won't change the existing VM.
 
 ## Keeping a VM
 
@@ -587,15 +569,21 @@ UID 1000.
 
 ogvm prepares a VM only in an empty directory, staging its work inside it and writing
 `vm.json` last. If preparation is interrupted, the next `ogvm run` cleans up its own
-files and starts again; a directory holding anything else is refused. An interrupted
-first-boot provisioning resumes where it stopped.
+files and starts again; a directory holding anything else is refused. During
+[first-boot setup](#first-boot) ogvm keeps the setup stick and a fresh disk in
+`tmp/first-boot/`, with a matching TPM state for a clone, to start over if interrupted.
 
 ## Waiting for a VM
 
 `status.json`, in the VM directory, is the runner's status snapshot. Tests and pipelines
 can wait on it rather than on ogvm's log messages, which are for people and may change.
-`ogvm show --json` prints it, as in `docker exec og1 ogvm show --json | jq -e '.state == "running" and .provisioning_state == "complete"'`;
-a waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
+`ogvm show --json` prints it. For example, to check for the web GUI's listener:
+
+```sh
+docker exec og1 ogvm show --json | jq -e '.state == "running" and .access.https == 443'
+```
+
+A waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
 The runner replaces it atomically whenever something in it changes. Within its
 `status_version` (1), fields are only ever added, never changed or removed. Fields that
 don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
@@ -609,11 +597,12 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `boots` | The QEMU launches of this run: it goes up at each guest reboot. |
 | `qemu` | The QEMU build of this run. |
 | `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |
-| `provisioning_state` | First-boot provisioning: `pending` (not done and not under way: before the guest starts, or after an interrupted attempt, which resumes at the next boot), `in_progress`, `complete`, `opted_out`, or `failed`. `failed` means this run's last attempt failed; `provisioning` says why, and whether it resumes at the next boot or needs a fix and a restart. A waiter should give up on `failed`, on a final `state`, or on a stale snapshot. |
-| `startup_config_partial` | The startup config's import was interrupted, so the guest may hold only part of it. |
+| `provisioning_state` | First-boot setup: `pending`, `in_progress`, `complete`, `opted_out` (nothing to set up), or `failed` (`provisioning` says why). On later boots, `complete` doesn't mean the Opengear is ready yet. Give up on `failed`, on a final `state`, or on a stale snapshot. |
+| `startup_config_partial` | An older ogvm was interrupted during import, so the guest may hold only part of the startup config. |
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
 | `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning, for the private link or to replace the factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
-| `access` | When ogvm sets up [web GUI and SSH](#web-gui-and-ssh) access: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for ogvm's public default, `initial_password`. These are the listeners, not a check that the guest's services have started. |
+| `access` | For [web GUI and SSH](#web-gui-and-ssh) forwarding: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for the factory password, `initial_password`. These are the listeners, not a check of the guest's services. |
+| `login` | How to sign in, once this boot has reached the console login prompt and any setup has finished. If the console login is disabled, check the service you want instead. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 
 `provisioning`, `boot_note` and each port's `link` describe the same things for people.
@@ -623,19 +612,12 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 
 `ogvm run` is the only reader of the VM's console. It records every boot in `logs/` and
 serves one client at a time on `console.sock`; another client is told the console is
-busy. A client stays attached across guest reboots. While first-boot provisioning uses
-the console, a client sees the output but its input is discarded. That lasts until the
-login prompt is back, up to some seconds after provisioning is complete.
+busy. A client stays attached across guest reboots. During USB setup or while making a
+golden image, a client sees the output but its input is discarded. ogvm watches for
+the setup result and login prompt; it never types on the console.
 
 `ogvm console` is a plain socket client; `socat -,raw,echo=0 UNIX-CONNECT:console.sock`
 works too.
-
-Provisioning types the root password on this console, where the guest doesn't echo it. If
-the guest restarts its login prompt at that very moment, though, it takes the password for
-a user name and echoes it. The password is then in that boot's serial log, and a client
-attached at the time sees it. Only the VM directory's owner (in the container, UID 1000) and
-root can read `logs/`. Changing root's password in the guest afterwards solves this for
-that VM: ogvm doesn't need the old one once provisioning is complete.
 
 ## Serial ports
 
@@ -856,13 +838,11 @@ keeps the files' modification times. The golden image holds the installed firmwa
 never push such an image to a public registry.
 
 **What clones share.** Each clone has its own instance ID, so its own MAC addresses and
-serial number, and is provisioned on its first boot like any new VM, from its own
-settings: root password, hostname, static addresses and startup config. Right after the root password changes,
-provisioning also has the firmware make the clone its own SSH certificate authority and
-host keys, HTTPS certificate and machine ID, the way its first boot made the golden image's.
+serial number. Even if you supply no settings, the first boot makes the clone its own
+SSH certificate authority and host keys, HTTPS certificate and machine ID before applying
+any [first-boot settings](#first-boot).
 sshd and the web server use the new keys and certificate at once; services already running
 keep the golden image's machine ID until the clone next boots.
-A clone with provisioning opted out (`OGVM_ROOT_PASSWORD=`) keeps the golden image's.
 Clones share:
 
 - Legacy BIOS: for an OM2200 golden image on the legacy BIOS (see
@@ -975,7 +955,8 @@ xc:
       og1/port01 ceos1/console
 ```
 
-The node name (`og1`) names its console directory and is the default hostname. Set
+The node name (`og1`) names its console directory. Set `OGVM_HOSTNAME` if you want the
+Opengear to use it as its hostname too. Set
 `OGVM_MODEL` in a lab, whose links name the model's ports anyway: without it, ogvm learns
 the ports only from the bundle, a few seconds into preparing the VM, and until then the
 container's own network stack may send a few packets on its links, such as IPv6 router
@@ -1022,8 +1003,8 @@ CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.
-It checks that a refused startup config can be corrected and an interrupted import
-is undone and retried.
+It checks that a refused startup config is reported and an interrupted setup starts
+over on a fresh disk.
 
 Only the `ogvm` executable is replaced, with one that trusts this run's signer
 and recognizes the test platforms. The normal image must refuse the bundles and
@@ -1068,11 +1049,10 @@ IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/CM81xx-26.11.1-production-signed.raucb tes
 [`test/e2e/startup-config.sh`](test/e2e/startup-config.sh) applies
 [`examples/containerlab/startup-config.cfg`](examples/containerlab/startup-config.cfg) to an
 OM2248-10G (or, given a CM81xx bundle, a CM8148-10G) in containerlab. It kills the container
-just as the import starts and checks that the next boot restores the configuration from
-before it and applies it again, once; reads back the root password, the added user, the static address and LLDP over SSH;
-checks that a restarted container, and one recreated with a changed startup config, do not
-apply it again; and checks that a startup config the firmware refuses is reported, and
-applied once fixed:
+during setup and checks that the next boot applies the settings once on a fresh disk.
+It checks the root password, added user, static address and LLDP over SSH, then verifies
+that a restarted container, and one recreated with a changed config, do not apply it
+again. A refused config is reported; only a new VM takes the corrected file:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/startup-config.sh

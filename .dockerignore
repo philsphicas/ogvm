@@ -5,6 +5,7 @@
 !LICENSE
 !cmd/**/*.go
 !internal/**/*.go
+!internal/provision/setup.sh
 !internal/assets/assets.txt
 !container/fetch-assets.sh
 **/*_test.go

@@ -115,8 +115,28 @@ func TestArgsSerialSockets(t *testing.T) {
 	}
 }
 
+func TestSetupDriveWaitsForHotplug(t *testing.T) {
+	m := testMachine(t)
+	m.Setup = "/data/tmp/first-boot/setup.img"
+	args, err := m.Args()
+	if err != nil {
+		t.Fatal(err)
+	}
+	drivers := strings.Join(option(args, "-device"), " ")
+	drives := option(args, "-drive")
+	if !strings.Contains(drivers, "qemu-xhci") || strings.Contains(drivers, "usb-storage") ||
+		!slices.Contains(drives, "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on") {
+		t.Fatalf("expected a private drive with no USB device at boot: %s, %v", drivers, drives)
+	}
+}
+
 func TestArgsRejectsUnsafePaths(t *testing.T) {
 	m := testMachine(t)
+	m.Setup = "/data/tmp/usb,readonly=off"
+	if _, err := m.Args(); err == nil {
+		t.Fatal("a setup image path with a comma was accepted")
+	}
+	m = testMachine(t)
 	m.Disk = "/data/disk.qcow2,readonly=on"
 	if _, err := m.Args(); err == nil {
 		t.Fatal("a path with a comma was accepted")
@@ -170,7 +190,7 @@ func TestArgsBackends(t *testing.T) {
 	if got := option(args, "-netdev"); strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("netdevs\n%s\nwant\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
-	// In particular, no hostfwd before the factory password is changed.
+	// In particular, no hostfwd before the Opengear is ready.
 	m.Backends[2] = Backend{Private: netip.MustParsePrefix("10.0.3.0/24")}
 	args, err = m.Args()
 	if err != nil || option(args, "-netdev")[2] != "user,id=net3,net=10.0.3.0/24,restrict=on,ipv6=off" {

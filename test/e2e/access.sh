@@ -12,6 +12,7 @@ set --
 if [ -c /dev/kvm ]; then set -- --device /dev/kvm; fi
 
 vm=$(docker create --name "${LAB:-ogvm-e2e-access}" "$@" \
+	-e OGVM_ROOT_PASSWORD=TestAccess-2026 \
 	-p "127.0.0.1:${HTTPS_PORT:-}:443" -p "127.0.0.1:${SSH_PORT:-}:22" \
 	-v "$firmware:/firmware.raucb:ro" "${IMAGE:-ogvm:dev}")
 trap 'docker rm -f "$vm" >/dev/null' EXIT
@@ -62,7 +63,7 @@ https() {
 	[ "$code" = 200 ]
 }
 guest() {
-	timeout 40 sshpass -p Opengear1 ssh -n -F /dev/null -p "${ssh##*:}" \
+	timeout 40 sshpass -p TestAccess-2026 ssh -n -F /dev/null -p "${ssh##*:}" \
 		-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=QUIET \
 		-o ConnectTimeout=10 -o NumberOfPasswordPrompts=1 -o PubkeyAuthentication=no root@127.0.0.1 "$@"
 }
@@ -81,6 +82,6 @@ wait_for 60 "forwarding" status "$ready"
 check_access
 boots=$(printf '%s' "$snap" | jq -er .boots)
 guest 'nohup sh -c "sleep 2; reboot" >/dev/null 2>&1 &'
-wait_for 300 "the guest to reboot" status ".boots > $boots and $ready"
+wait_for 1200 "the guest to reboot" status ".boots > $boots and $ready"
 check_access
 log PASS

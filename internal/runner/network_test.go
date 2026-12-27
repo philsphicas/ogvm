@@ -18,7 +18,6 @@ import (
 	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/netwire"
-	"github.com/philsphicas/ogvm/internal/provision"
 	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/tool"
 	"github.com/philsphicas/ogvm/internal/vmdir"
@@ -26,7 +25,8 @@ import (
 
 func TestSetCarrier(t *testing.T) {
 	r, _ := testRunner(t, nil)
-	mach := &machine{ports: []port{{name: "net1", linked: true}, {name: "net2"}, {name: "net3", linked: true}}}
+	mach := &machine{model: model.Model{FactoryStatic: "net3"}, vm: &vmdir.VM{},
+		ports: []port{{name: "net1", linked: true}, {name: "net2"}, {name: "net3", linked: true}}}
 	links := map[string]bool{}
 	call := func(command string, arguments any) (json.RawMessage, error) {
 		args := arguments.(map[string]any)
@@ -47,19 +47,23 @@ func TestSetCarrier(t *testing.T) {
 			}
 		}
 	}
-	// Without a hold, linked ports have carrier from the start.
-	mach.provisioned = false
+	// Adding an address to another port does not hold the factory port.
+	p := &mach.vm.Provisioning
+	p.Addresses = []vmdir.Address{{Port: "net1", Address: "10.0.1.2/30"}}
+	mach.hold = mach.carrierHold()
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}
 	check(map[string]bool{"nic0": true, "nic1": false, "nic2": true})
-	// The held port has none until provisioning is done.
-	mach.hold = "net3"
+	// Replacing the factory address holds just that port until setup succeeds.
+	p.Addresses = append(p.Addresses, vmdir.Address{Port: "net3", Address: "10.0.2.2/30"})
+	mach.hold = mach.carrierHold()
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}
 	check(map[string]bool{"nic0": true, "nic1": false, "nic2": false})
-	mach.provisioned = true
+	p.Complete = true
+	mach.hold = mach.carrierHold()
 	if err := r.setCarrier(mach, call); err != nil {
 		t.Fatal(err)
 	}
@@ -106,7 +110,7 @@ func TestApplyLinks(t *testing.T) {
 	}
 	step(true, "ogvm: net3: the container's net3 is gone",
 		netwire.State{Port: "net2", Present: true, Wired: true, Carrier: true, MTU: 9500})
-	mach.provisioned = true
+	mach.hold = ""
 	step(true, "ogvm: net2: the link's peer is down", netwire.State{Port: "net2", Present: true, Wired: true, MTU: 9500})
 	if mach.ports[1].linked {
 		t.Fatal("linked without carrier")
@@ -162,7 +166,6 @@ func TestPrivateNetwork(t *testing.T) {
 			t.Fatal(err)
 		}
 		m.links.Close()
-		m.vm.Provisioning.AddressesDone = true
 		if got := m.carrierHold(); got != tc.via {
 			t.Fatalf("%s during setup: held %q, want %q", tc.model, got, tc.via)
 		}
@@ -190,16 +193,15 @@ func TestPrivateNetwork(t *testing.T) {
 
 func TestPrivateSubnetAvoidsStaticAddresses(t *testing.T) {
 	m := &machine{vm: &vmdir.VM{}}
-	m.plan.Addresses = []provision.Address{
-		{Port: "net3", Prefix: netip.MustParsePrefix("10.0.2.2/24")},
-		{Port: "net1", Prefix: netip.MustParsePrefix("10.0.1.5/16"), Gateway: netip.MustParseAddr("10.0.3.2")},
+	m.vm.Provisioning.Addresses = []vmdir.Address{
+		{Port: "net3", Address: "10.0.2.2/24"},
+		{Port: "net1", Address: "10.0.1.5/16", Gateway: "10.0.3.2"},
 	}
 	want := netip.MustParsePrefix("10.0.4.0/24")
 	if got := m.privateSubnet(); got != want {
 		t.Fatalf("first boot: %s, want %s", got, want)
 	}
-	m.vm.Provisioning = recorded(vmdir.Provisioning{}, provision.Progress{Complete: true, Addresses: m.plan.Addresses})
-	m.plan = provision.Plan{}
+	m.vm.Provisioning.Complete = true
 	if got := m.privateSubnet(); got != want {
 		t.Fatalf("restart: %s, want %s", got, want)
 	}
@@ -207,8 +209,8 @@ func TestPrivateSubnetAvoidsStaticAddresses(t *testing.T) {
 
 func TestServeAccess(t *testing.T) {
 	r, log := testRunner(t, nil)
-	m := &machine{vm: testVM(), accessPort: "net3", provisioned: true}
-	m.vm.Provisioning.DefaultPassword = true
+	m := &machine{vm: testVM(), accessPort: "net3"}
+	m.vm.Provisioning.FactoryPassword = true
 	loopback := func() net.Listener {
 		l, err := net.Listen("tcp4", "127.0.0.1:0")
 		if err != nil {
@@ -232,8 +234,8 @@ func TestServeAccess(t *testing.T) {
 		}
 		return json.Marshal("")
 	}
-	stop := r.serveAccess(t.Context(), m, call)
-	want := vmdir.Access{Via: "net3", HTTPS: 443, User: "root", InitialPassword: config.DefaultRootPassword}
+	stop := r.serveAccess(t.Context(), m.access(), false, call)
+	want := vmdir.Access{Via: "net3", HTTPS: 443, User: "root", InitialPassword: "default"}
 	if a := r.status.Access; a == nil || *a != want || !strings.Contains(log.String(), "cannot listen on container port 22") ||
 		!strings.Contains(log.String(), want.String()) {
 		t.Fatalf("access %+v, log %q", a, log)
@@ -332,7 +334,7 @@ func TestHelloOnlyForAValidStart(t *testing.T) {
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET3_ADDR": "10.0.0.2/30"}, true},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET4_ADDR": "10.0.0.2/30"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1"}, false},
-		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, true},
+		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_NET1_GATEWAY": "10.0.0.1", "OGVM_ROOT_PASSWORD": ""}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_HOSTNAME": "-og1"}, false},
 		{"", map[string]string{"OGVM_MODEL": "OM2248-10G", "OGVM_ROOT_PASSWORD": "a\x01b"}, false},
 		{"", map[string]string{config.EnvGolden: made}, true},
@@ -440,17 +442,11 @@ func TestPrepareChecksPortsFirst(t *testing.T) {
 			t.Errorf("%.20q: prepared %v", value, entries)
 		}
 	}
-	// A node name that cannot be the hostname, without OGVM_HOSTNAME.
-	r, _ := testRunner(t, map[string]string{config.EnvModel: "OM2248-10G"})
-	r.node = "my_vm"
-	if _, err := r.prepare(context.Background()); err == nil || !strings.Contains(err.Error(), config.EnvHostname) {
-		t.Fatal(err)
-	}
 }
 
 func TestIgnoredAddressingNotes(t *testing.T) {
 	vm := testVM()
-	vm.Provisioning.Addresses = []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}}
+	vm.Provisioning.Addresses = []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}}
 	for _, tc := range []struct {
 		env  map[string]string
 		note bool
@@ -468,146 +464,6 @@ func TestIgnoredAddressingNotes(t *testing.T) {
 		}
 		if got := strings.Contains(log.String(), "OGVM_NETn_ADDR and _GATEWAY are ignored"); got != tc.note {
 			t.Errorf("%v: note %v: %s", tc.env, got, log.String())
-		}
-	}
-}
-
-func TestPlanAddresses(t *testing.T) {
-	m, _ := model.Lookup("OM2248-10G")
-	recordedAddr := []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}}
-	for name, tc := range map[string]struct {
-		env      map[string]string
-		progress vmdir.Provisioning
-		want     string // the planned addresses, or the error
-	}{
-		"pending, from the environment": {map[string]string{"OGVM_NET1_ADDR": "172.16.0.5/24", "OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1"},
-			vmdir.Provisioning{RootPassword: "Opengear1"}, "[net1 172.16.0.5/24 net3 10.0.1.2/30 via 10.0.1.1]"},
-		"pending, invalid": {map[string]string{"OGVM_NET3_GATEWAY": "10.0.1.1"},
-			vmdir.Provisioning{RootPassword: "Opengear1"}, "error: OGVM_NET3_GATEWAY=10.0.1.1 needs OGVM_NET3_ADDR"},
-		"recorded: a changed request is ignored": {map[string]string{"OGVM_NET1_ADDR": "bad"},
-			vmdir.Provisioning{RootPassword: "Opengear1", Addresses: recordedAddr}, "[]"},
-		"done": {map[string]string{"OGVM_NET1_ADDR": "172.16.0.5/24"},
-			vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true}, "[]"},
-	} {
-		r, _ := testRunner(t, tc.env)
-		mach := &machine{model: m, vm: &vmdir.VM{Provisioning: tc.progress}}
-		got := ""
-		if err := r.planProvisioning(mach); err != nil {
-			got = "error: " + err.Error()
-		} else {
-			got = fmt.Sprint(mach.plan.Addresses)
-			if mach.plan.FactoryStatic != "net3" {
-				t.Errorf("%s: factory-static port %q", name, mach.plan.FactoryStatic)
-			}
-		}
-		if !strings.HasPrefix(got, tc.want) {
-			t.Errorf("%s: got %s, want %s", name, got, tc.want)
-		}
-	}
-}
-
-func TestProgressRecords(t *testing.T) {
-	p := vmdir.Provisioning{RootPassword: "Opengear1", Addresses: []vmdir.Address{
-		{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1", Applied: true}, {Port: "net1", Address: "172.16.0.5/24"}}}
-	progress := progressOf(p)
-	if len(progress.Addresses) != 2 || !progress.Addresses[0].Applied || progress.Addresses[0].Gateway.String() != "10.0.1.1" ||
-		progress.Addresses[1].Applied || progress.Addresses[1].Gateway.IsValid() || progress.AddressesDone {
-		t.Fatalf("%+v", progress)
-	}
-	progress.Addresses[1].Applied, progress.AddressesDone = true, true
-	if got := recorded(p, progress); !got.AddressesDone || !got.Addresses[1].Applied || got.Addresses[1].Gateway != "" ||
-		got.Addresses[0] != p.Addresses[0] || got.RootPassword != "Opengear1" {
-		t.Fatalf("%+v", got)
-	}
-	// A clone's identity step.
-	if progressOf(p).IdentityRegenerated {
-		t.Fatal("an identity regenerated")
-	}
-	progress.IdentityRegenerated = true
-	if got := recorded(p, progress); !got.IdentityRegenerated || !progressOf(got).IdentityRegenerated {
-		t.Fatalf("%+v", got)
-	}
-	// Keep only whether the initial password is known to be the public default.
-	progress.Complete = true
-	if got := recorded(p, progress); !got.Complete || got.RootPassword != "" || !got.DefaultPassword || len(got.Addresses) != 2 {
-		t.Fatalf("%+v", got)
-	}
-	progress.StartupConfig = strings.Repeat("a", 64)
-	if got := recorded(p, progress); got.DefaultPassword {
-		t.Fatal("a startup config could have replaced the password")
-	}
-	progress.StartupConfig, progress.RootPassword = "", "Another1"
-	if got := recorded(p, progress); got.DefaultPassword || got.RootPassword != "" {
-		t.Fatalf("%+v", got)
-	}
-}
-
-func TestAddressingIgnoredWithOptOut(t *testing.T) {
-	m, _ := model.Lookup("OM2248-10G")
-	for _, env := range []map[string]string{{"OGVM_NET1_ADDR": "10.0.0.2/24"}, {"OGVM_NET1_ADDR": "bad"}, {"OGVM_NET1_GATEWAY": "10.0.0.1"}} {
-		env[config.EnvRootPassword] = ""
-		r, log := testRunner(t, env)
-		// A directory that cannot be saved to: the note comes first.
-		mach := &machine{model: m, vm: &vmdir.VM{}}
-		_ = r.planProvisioning(mach)
-		if !strings.Contains(log.String(), ignoredWithOptOut) {
-			t.Errorf("%v: %s", env, log.String())
-		}
-	}
-}
-
-func TestPendingAddressingNotes(t *testing.T) {
-	m, _ := model.Lookup("OM2248-10G")
-	recorded := []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Gateway: "10.0.1.1"}}
-	for _, tc := range []struct {
-		env  map[string]string
-		note bool
-	}{
-		{map[string]string{"OGVM_NET3_ADDR": "10.0.1.2/30", "OGVM_NET3_GATEWAY": "10.0.1.1"}, false},
-		{map[string]string{"OGVM_NET3_ADDR": "10.0.9.2/30"}, true},
-		{map[string]string{"OGVM_NET1_ADDR": "bad"}, true},
-		{map[string]string{}, false},
-	} {
-		r, log := testRunner(t, tc.env)
-		mach := &machine{model: m, vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", Addresses: recorded}}}
-		if err := r.planProvisioning(mach); err != nil {
-			t.Fatal(err)
-		}
-		if got := strings.Contains(log.String(), "already gives net3 10.0.1.2/30 via 10.0.1.1"); got != tc.note {
-			t.Errorf("%v: note %v: %s", tc.env, got, log.String())
-		}
-	}
-	// Done, with no addresses, and the hostname or logout still to do.
-	r, log := testRunner(t, map[string]string{"OGVM_NET1_GATEWAY": "10.0.0.1"})
-	mach := &machine{model: m, vm: &vmdir.VM{Provisioning: vmdir.Provisioning{RootPassword: "Opengear1", AddressesDone: true}}}
-	if err := r.planProvisioning(mach); err != nil || !strings.Contains(log.String(), "already gives no static addresses") {
-		t.Fatal(err, log.String())
-	}
-}
-
-func TestCarrierHold(t *testing.T) {
-	addr := func(port string) provision.Address {
-		return provision.Address{Port: port, Prefix: netip.MustParsePrefix("10.0.1.2/30")}
-	}
-	recorded := func(port string) []vmdir.Address { return []vmdir.Address{{Port: port, Address: "10.0.1.2/30"}} }
-	for _, tc := range []struct {
-		name string
-		p    vmdir.Provisioning
-		plan provision.Plan
-		want string
-	}{
-		{"no addresses", vmdir.Provisioning{}, provision.Plan{}, ""},
-		{"another port's", vmdir.Provisioning{}, provision.Plan{Addresses: []provision.Address{addr("net1")}}, ""},
-		{"the factory port's", vmdir.Provisioning{}, provision.Plan{Addresses: []provision.Address{addr("net1"), addr("net3")}}, "net3"},
-		{"recorded, over the plan", vmdir.Provisioning{Addresses: recorded("net1")}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
-		{"recorded for it", vmdir.Provisioning{Addresses: recorded("net3")}, provision.Plan{}, "net3"},
-		{"applied to it", vmdir.Provisioning{Addresses: []vmdir.Address{{Port: "net3", Address: "10.0.1.2/30", Applied: true}, {Port: "net1", Address: "10.0.1.6/30"}}}, provision.Plan{}, ""},
-		{"addresses done", vmdir.Provisioning{Addresses: recorded("net3"), AddressesDone: true}, provision.Plan{}, ""},
-		{"complete", vmdir.Provisioning{Complete: true}, provision.Plan{Addresses: []provision.Address{addr("net3")}}, ""},
-	} {
-		m := &machine{vm: &vmdir.VM{Provisioning: tc.p}, model: model.Model{FactoryStatic: "net3"}, plan: tc.plan}
-		if got := m.carrierHold(); got != tc.want {
-			t.Errorf("%s: %q, want %q", tc.name, got, tc.want)
 		}
 	}
 }

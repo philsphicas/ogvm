@@ -7,10 +7,10 @@
 # firmware bundle og1 is created from (not included); startup-config.cfg's
 # VERSION line must name its version.
 #
-# First boot sets root's password to Opengear1 (OGVM_ROOT_PASSWORD), the
-# hostname, then applies startup-config.cfg, which changes root's password
-# to LabRoot-2026, adds the user operator (Operator-2026), gives net1 a static
-# address and turns LLDP on. Once og1 has logged "provisioning complete"
+# On first boot, the Opengear imports startup-config.cfg from a virtual
+# USB stick. It sets root's password to LabRoot-2026, adds the user operator
+# (Operator-2026), gives net1 a static address and turns LLDP on.
+# Once og1 has logged "the Opengear is ready"
 # (docker logs -f clab-startup-config-og1):
 #
 #   docker exec -it clab-startup-config-host1 ssh root@10.1.1.2

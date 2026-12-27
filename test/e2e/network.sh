@@ -67,7 +67,7 @@ logged() { docker logs "clab-$LAB-og1" 2>&1 | grep -qF "$1"; }
 guest() {
 	via=$1 address=$2
 	shift 2
-	node "$via" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+	node "$via" sshpass -p TestNetwork-2026 ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
 		-o LogLevel=ERROR -o ConnectTimeout=5 "root@$address" "$@"
 }
 guest_has() { guest "$1" "$2" "$3" | grep -q -- "$4"; }
@@ -127,6 +127,8 @@ topology:
         OGVM_MODEL: OM2248-10G
         OGVM_FIRMWARE: /firmware.raucb
         OGVM_MEMORY: "$MEMORY"
+        OGVM_ROOT_PASSWORD: TestNetwork-2026
+        OGVM_HOSTNAME: og1
         OGVM_NET1_ADDR: 10.1.1.2/24
         OGVM_NET3_ADDR: 10.0.1.2/30
         OGVM_NET3_GATEWAY: 10.0.1.1

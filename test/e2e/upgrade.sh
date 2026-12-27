@@ -149,7 +149,7 @@ logged() { docker logs "$og1" 2>&1 | grep -qF "$1"; }
 # guest COMMAND: run COMMAND on the Opengear over SSH from web. It gives up
 # after two minutes, so that a guest that stalls cannot hold up wait_for.
 guest() {
-	timeout 120 docker exec "clab-$LAB-web" sshpass -p Opengear1 ssh -o StrictHostKeyChecking=no \
+	timeout 120 docker exec "clab-$LAB-web" sshpass -p TestUpgrade-2026 ssh -o StrictHostKeyChecking=no \
 		-o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5 \
 		-o ServerAliveInterval=10 -o ServerAliveCountMax=3 root@10.0.1.2 "$@"
 }
@@ -230,6 +230,7 @@ topology:
         OGVM_MODEL: OM2248-10G
         OGVM_FIRMWARE: /firmware.raucb
         OGVM_MEMORY: "$MEMORY"
+        OGVM_ROOT_PASSWORD: TestUpgrade-2026
         OGVM_NET3_ADDR: 10.0.1.2/30
         OGVM_NET3_GATEWAY: 10.0.1.1
     web:

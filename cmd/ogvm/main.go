@@ -54,10 +54,9 @@ Environment:
   OGVM_FIRMWARE       The firmware bundle (.raucb) of a new VM, or a folder
                       holding it; default the image's own, else the one
                       mounted at /firmware.raucb or in /firmware.
-  OGVM_ROOT_PASSWORD  The root password first boot sets (default Opengear1).
-                      Set it empty to keep the factory state and provision
-                      nothing.
-  OGVM_HOSTNAME       The hostname first boot sets (default: the node name).
+  OGVM_ROOT_PASSWORD  Set root's password on first boot. Unset or empty
+                      leaves the factory password, default, to change at login.
+  OGVM_HOSTNAME       Set the hostname on first boot (otherwise unchanged).
   OGVM_CPUS           vCPUs for this run, instead of those the VM was
                       created with (at creation, the model's); ogvm show
                       says if they are fixed.
@@ -316,61 +315,7 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
-	p := vm.Provisioning
-	switch {
-	case p.OptedOut && vm.Clone != nil:
-		row("Provisioning", "opted out (factory root password; the golden image's SSH keys, HTTPS certificate and machine ID)")
-	case p.OptedOut:
-		row("Provisioning", "opted out (factory root password)")
-	case p.Complete:
-		given := ""
-		for _, a := range p.Addresses {
-			given += ", " + a.String()
-		}
-		startup := ""
-		switch {
-		case p.StartupConfigApplied:
-			startup = ", startup config applied (sha256 " + p.StartupConfig + ")"
-		case p.StartupConfigPartial:
-			startup = ", startup config interrupted, perhaps partly applied (sha256 " + p.StartupConfig + ")"
-		}
-		identity := ""
-		if p.IdentityRegenerated {
-			identity = ", SSH keys, HTTPS certificate and machine ID made anew"
-		}
-		row("Provisioning", "complete: root password set%s%s, hostname %s%s%s", identity, given, p.Hostname, startup, crashNote(p, true))
-	default:
-		var done []string
-		if p.RootPassword != "" {
-			done = append(done, "root password set")
-		}
-		if p.IdentityRegenerated {
-			done = append(done, "SSH keys, HTTPS certificate and machine ID made anew")
-		}
-		for _, a := range p.Addresses {
-			if a.Applied {
-				done = append(done, a.String())
-			}
-		}
-		if p.Hostname != "" {
-			done = append(done, "hostname "+p.Hostname)
-		}
-		switch {
-		case p.StartupConfigApplied:
-			done = append(done, "startup config applied (sha256 "+p.StartupConfig+")")
-		case p.StartupConfigPartial:
-			done = append(done, "startup config import interrupted, perhaps partly applied (sha256 "+p.StartupConfig+")")
-		case p.StartupConfig != "":
-			done = append(done, "startup config import started, outcome pending (sha256 "+p.StartupConfig+")")
-		}
-		if note := crashNote(p, false); note != "" {
-			done = append(done, note)
-		}
-		if len(done) == 0 {
-			done = append(done, "nothing done yet")
-		}
-		row("Provisioning", "pending: %s", strings.Join(done, ", "))
-	}
+	row("Provisioning", "%s", vm.Provisioning)
 	if modelErr == nil {
 		row("Resources", "%s", resources(vm, m.Spec(), status, status != nil && status.Alive()))
 	}
@@ -413,11 +358,17 @@ func show(out io.Writer, dir string) error {
 		// As the boot found it: the firmware may have changed it since.
 		row("Other slot", "%s, firmware %s; as boot %d found it, it %s", o.Name, version, status.Boots, o.State)
 	}
-	if status.Provisioning != "" {
+	if status.Provisioning != "" && vm.Provisioning.Failure == "" {
 		row("This run", "provisioning %s", status.Provisioning)
 	}
 	if status.Access != nil {
-		row("Access", "%s%s", label, status.Access)
+		note := ""
+		if status.Login == "" {
+			note = "; allow time for the Opengear to boot"
+		}
+		row("Access", "%s%s%s", label, status.Access, note)
+	} else if status.Login != "" {
+		row("Login", "%s%s", label, status.Login)
 	}
 	if status.Console != "" {
 		row("Console", "%s", status.Console)
@@ -539,19 +490,4 @@ func stopSignals() []os.Signal {
 		signals = append(signals, syscall.SIGHUP)
 	}
 	return signals
-}
-
-// crashNote is vm.json's record of a startup config the firmware's ogcli
-// import crashed on twice, if any; with complete, provisioning is done,
-// and a fixed config is applied only to a recreated VM.
-func crashNote(p vmdir.Provisioning, complete bool) string {
-	if p.CrashedStartupConfig == "" {
-		return ""
-	}
-	note := "the firmware's ogcli import crashed twice on the startup config sha256 " + p.CrashedStartupConfig +
-		" (" + p.StartupConfigCrash + "): it is not imported again; "
-	if complete {
-		return ", " + note + "recreate the VM to apply a fixed one"
-	}
-	return note + "fix " + config.EnvStartupConfig
 }

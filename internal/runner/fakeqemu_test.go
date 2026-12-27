@@ -197,6 +197,8 @@ func fakeQEMU(args []string) int {
 			result = map[string]bool{"enabled": true, "present": true}
 		case "query-name":
 			result = map[string]string{"name": name}
+		case "device_add", "device_del":
+			logf("%s on boot %d", request.Execute, n+1)
 		}
 		if request.Execute == "cont" {
 			// As the guest starts, before ogvm hears it has.
@@ -433,6 +435,13 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	if change != nil {
 		change(vm)
 	}
+	if vm.Schema == vmdir.SetupSchema {
+		backup := filepath.Join(dir, vmdir.TmpDir, setupDir)
+		writeFile(t, filepath.Join(backup, stick), []byte("stick"), 0o600)
+		if err := (&runner{dir: dir}).copyInitial(vm, backup, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -578,23 +587,69 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 	}
 }
 
-func TestAccessWaitsForProvisioning(t *testing.T) {
-	for _, optOut := range []bool{false, true} {
-		dir, log, _, err := fakeRun(t, booted, func(vm *vmdir.VM) {
-			vm.Provisioning = vmdir.Provisioning{Complete: optOut, OptedOut: optOut}
-		}, fakeBoot{Say: "Welcome\n", Poweroff: true})
+func TestAccessWaitsForFirstLoginPromptOnly(t *testing.T) {
+	for _, tc := range []struct{ first, prompt bool }{{true, false}, {true, true}, {false, false}} {
+		text := "Welcome\n"
+		if tc.prompt {
+			text += "om2248-10g login: "
+		}
+		env := booted
+		if tc.first {
+			env = fresh
+		}
+		dir, log, _, err := fakeRun(t, env, func(vm *vmdir.VM) { vm.NeverBooted = tc.first }, fakeBoot{Say: text, Poweroff: true})
 		if err != nil {
 			t.Fatalf("Run: %v\n%s", err, log)
 		}
-		// TestMain makes each bind fail. Only an opt-out should try either port.
+		// TestMain makes each bind fail, so the log shows the attempt.
 		for _, port := range []string{"443", "22"} {
-			if strings.Contains(log, "cannot listen on container port "+port) != optOut {
-				t.Fatalf("opted out %t, port %s: %s", optOut, port, log)
+			if strings.Contains(log, "cannot listen on container port "+port) != (tc.prompt || !tc.first) {
+				t.Fatalf("boot %+v, port %s: %s", tc, port, log)
 			}
 		}
-		if s, err := vmdir.ReadStatus(dir); err != nil || s.Access != nil || s.State != vmdir.StateStopped {
+		if s, err := vmdir.ReadStatus(dir); err != nil || s.Access != nil || s.Login != "" || s.State != vmdir.StateStopped {
 			t.Fatalf("after poweroff: %+v, %v", s, err)
 		}
+	}
+}
+
+func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
+	saved := promptWarning
+	t.Cleanup(func() { promptWarning = saved })
+	promptWarning = 10 * time.Millisecond
+	const prompt = "om2248-10g login: \nogvm-0123456789abcdef01234567 started\n"
+	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
+		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
+		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
+	}, fakeBoot{Say: "Loading...\n"}, fakeBoot{Say: prompt},
+		fakeBoot{Say: prompt + "ogvm-0123456789abcdef01234567 factory\n", Poweroff: true})
+	if err != nil || !strings.Contains(log, "still waiting for the Opengear's login prompt; check the console or ") ||
+		strings.Count(qemu, "device_add") != 2 || !strings.Contains(qemu, "device_add on boot 2") ||
+		!strings.Contains(qemu, "device_add on boot 3") || !strings.Contains(qemu, "device_del on boot 3") ||
+		strings.Count(log, "cannot listen on container port 443") != 1 || strings.Count(log, "cannot listen on container port 22") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	vm, err := vmdir.Load(dir)
+	if err != nil || !vm.Provisioning.Complete || !vm.Provisioning.FactoryPassword {
+		t.Fatalf("after reboot: %+v, %v", vm, err)
+	}
+}
+
+func TestSetupStickIgnored(t *testing.T) {
+	saved := stickTimeout
+	t.Cleanup(func() { stickTimeout = saved })
+	stickTimeout = 10 * time.Millisecond
+	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
+		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
+		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
+	}, fakeBoot{Say: "om2248-10g login: ", Poweroff: true})
+	if err != nil || !strings.Contains(qemu, "device_del") || strings.Contains(log, "cannot listen on container port") ||
+		!strings.Contains(log, "create a new VM") || !strings.Contains(log, "the guest powered off") {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	vm, err := vmdir.Load(dir)
+	if err != nil || vm.Provisioning.Pending() || !strings.Contains(vm.Provisioning.Failure, "did not run the USB setup script") {
+		t.Fatalf("after timeout: %+v, %v", vm, err)
 	}
 }
 
