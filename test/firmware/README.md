@@ -37,10 +37,11 @@ After showing its first login prompt, an unconfigured guest with a USB
 controller watches for a stick with ext4 or FAT32 on the whole disk.
 The console stays available while it waits. Of the
 [USB provisioning options](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
-it reads only `script=NAME` in `manifest.og`. The guest mounts a read-only
-copy of the stick in RAM so ogvm can unplug it as soon as the script
-reports its result. It runs the script with `sh` as root, in the stick's
-root directory, with output on the console.
+it reads only `script=NAME` in `manifest.og`. The guest copies the files,
+not the whole disk, to a read-only `tmpfs` and unmounts the stick so ogvm
+can unplug it as soon as the script reports its result. It runs the script
+with `sh` as root, in that copy of the stick's root directory, with output
+on the console.
 
 A finished script, an `ogcli` change or a root password change prevents
 another run, even after a restart. The console still requires a password
