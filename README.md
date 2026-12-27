@@ -298,7 +298,10 @@ ogvm starts over on a fresh disk with the same instance ID and the original sett
 A new VM without settings starts over the same way if you stop the container before
 its first login prompt: the firmware cannot finish setting up its configuration if
 it was stopped in the middle. Either VM also starts over once by itself if the
-Opengear restarts three times in a row before its first login prompt.
+Opengear restarts three times in a row before its first login prompt. Starting over
+discards anything changed on the old disk, for example over a lab link. So before you
+change anything, wait until ogvm says how to sign in, in its log or
+[in `status.json`](#waiting-for-a-vm).
 
 On a busy host, the Opengear may take a while to run the script. ogvm logs a
 warning after two minutes and waits up to ten minutes for it to start. If setup
