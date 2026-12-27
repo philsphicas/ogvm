@@ -315,7 +315,12 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
-	row("Provisioning", "%s", vm.Provisioning)
+	if vm.Clone != nil && vm.Provisioning.OptedOut {
+		// A clone made before USB setup could skip the identity change.
+		row("Provisioning", "none (started with the golden image's SSH keys, HTTPS certificate and machine ID)")
+	} else {
+		row("Provisioning", "%s", vm.Provisioning)
+	}
 	if modelErr == nil {
 		row("Resources", "%s", resources(vm, m.Spec(), status, status != nil && status.Alive()))
 	}

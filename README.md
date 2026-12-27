@@ -610,7 +610,7 @@ don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
 | `ports` | Each network port: `name`; `linked` (it has the private network, or the interface named after it is there, wired to the VM, and its peer is up); `present`, `wired` and `mtu` for that interface; `held` (its carrier waits for provisioning, for the private link or to replace the factory address); and `carrier`, the carrier the guest was last given. `carrier` says nothing about a service in the guest being reachable. |
 | `access` | For [web GUI and SSH](#web-gui-and-ssh) forwarding: `via` (the Opengear port), `https` and `ssh` (the container port numbers, each omitted if it couldn't be opened), `user` and, only for the factory password, `initial_password`. These are the listeners, not a check of the guest's services. |
-| `login` | How to sign in, once this boot has reached the console login prompt and any setup has finished. If the console login is disabled, check the service you want instead. |
+| `login` | How to sign in, once this boot has reached the console login prompt and any setup has finished. After a setup failure, ogvm offers only the console. If the console login is disabled, check the service you want instead. |
 | `console`, `serial_ports`, `connected_ports`, `unreachable_ports` | The console socket, the serial ports' directory (none for empty jacks), the serial ports that have a client, and those of them that, while a QEMU is attached, have no connection to the guest (ogvm keeps trying). |
 
 `provisioning`, `boot_note` and each port's `link` describe the same things for people.
@@ -851,6 +851,11 @@ SSH certificate authority and host keys, HTTPS certificate and machine ID before
 any [first-boot settings](#first-boot).
 sshd and the web server use the new keys and certificate at once; services already running
 keep the golden image's machine ID until the clone next boots.
+
+An existing clone made with `OGVM_ROOT_PASSWORD=` on 0.3.2 started with the
+golden image's keys, certificate and machine ID. Upgrading doesn't replace them.
+To give it its own, make a new clone.
+
 Clones share:
 
 - Legacy BIOS: for an OM2200 golden image on the legacy BIOS (see

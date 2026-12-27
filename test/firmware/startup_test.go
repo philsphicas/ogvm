@@ -46,9 +46,10 @@ func TestStartupConfig(t *testing.T) {
 
 	// A refusal must release the console without retrying a partial setup.
 	g := launch(strings.Replace(good, "  enabled=true", "  enabled=maybe", 1))
-	refusal := g.wait(t, "", "an import refusal", func(s *vmdir.Status) bool {
-		return s.ProvisioningState == vmdir.ProvisioningFailed
-	})
+	refused := func(s *vmdir.Status) bool {
+		return s.ProvisioningState == vmdir.ProvisioningFailed && s.Access == nil && strings.Contains(s.Login, "console only")
+	}
+	refusal := g.wait(t, "", "an import refusal and console login", refused)
 	vm := g.metadata(t)
 	if !strings.Contains(refusal.Provisioning, "the firmware refused the startup config") || !strings.Contains(refusal.Provisioning, "expected a boolean") ||
 		vm.Provisioning.Complete || vm.Provisioning.Failure == "" || vm.Provisioning.StartupConfigApplied ||
@@ -59,7 +60,7 @@ func TestStartupConfig(t *testing.T) {
 	g.stop(t)
 	g = launch(good)
 	g.wait(t, refusal.RunID, "the recorded refusal", func(s *vmdir.Status) bool {
-		return s.ProvisioningState == vmdir.ProvisioningFailed && s.Provisioning == refusal.Provisioning
+		return refused(s) && s.Provisioning == refusal.Provisioning
 	})
 	g.stop(t)
 

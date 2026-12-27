@@ -160,9 +160,10 @@ func (g guest) wait(t *testing.T, previous, what string, ready func(*vmdir.Statu
 		if s.State == vmdir.StateRunning && ready(s) {
 			return s
 		}
-		// A recorded refusal is visible even before the restarted VM runs.
+		// A refusal is recorded before the console is released, and
+		// visible on subsequent starts even before the VM runs.
 		if s.State == vmdir.StateFailed || s.State == vmdir.StateStopped ||
-			s.State == vmdir.StateRunning && s.ProvisioningState == vmdir.ProvisioningFailed {
+			s.State == vmdir.StateRunning && s.ProvisioningState == vmdir.ProvisioningFailed && s.Login != "" {
 			t.Fatalf("waiting for %s: %s: %s; provisioning: %s", what, s.State, s.Error, s.Provisioning)
 		}
 	}

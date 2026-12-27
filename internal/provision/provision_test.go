@@ -90,6 +90,16 @@ finish
 	}
 }
 
+func TestLastAsHostname(t *testing.T) {
+	first, later := Observe("", true), Observe("", false)
+	for _, w := range []*Watch{first, later} {
+		_, _ = w.Write([]byte("Last login: "))
+	}
+	if len(first.Prompt) != 0 || len(later.Prompt) != 1 {
+		t.Fatal("only the later boot could be prompting as Last")
+	}
+}
+
 func TestObserve(t *testing.T) {
 	for _, tc := range []struct {
 		message string
@@ -100,7 +110,7 @@ func TestObserve(t *testing.T) {
 		{"failed setting net1: invalid address", Result{Failure: "setting net1: invalid address"}},
 	} {
 		t.Run(tc.message, func(t *testing.T) {
-			w := Observe("1234")
+			w := Observe("1234", true)
 			feed := func(text string) {
 				for i := range len(text) {
 					_, _ = w.Write([]byte{text[i]})

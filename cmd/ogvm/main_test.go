@@ -117,6 +117,15 @@ func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 	if !strings.Contains(out.String(), "complete: ") || !strings.Contains(out.String(), "perhaps partly applied (sha256 "+sum+")") {
 		t.Fatalf("show, complete:\n%s", out.String())
 	}
+	vm.Clone = &vmdir.Clone{Golden: "/golden", InstanceID: "fedcba987654321001234567", DiskSHA256: sum, DiskSize: 1, DiskModTime: vm.Created}
+	vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+	if err := vm.Save(dir); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := show(&out, dir); err != nil || !strings.Contains(out.String(), "the golden image's SSH keys, HTTPS certificate and machine ID") {
+		t.Fatalf("show, older clone: %v\n%s", err, out.String())
+	}
 }
 
 func TestBIOSPin(t *testing.T) {

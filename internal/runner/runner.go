@@ -1268,7 +1268,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if serialLog, err = newLogFile(filepath.Join(logs, stamp+"-serial.log"), maxSerialLog, ""); err != nil {
 		return 0, "", err
 	}
-	watch := provision.Observe(setupID)
+	firstLogin := m.vm.AwaitingLogin || setupID != ""
+	watch := provision.Observe(setupID, m.making || firstLogin)
 	consoleLog := &watchedLog{watch: io.MultiWriter(m.output, watch), log: serialLog,
 		failed: func(err error) { r.logf("warning: %v; this boot's serial log is incomplete", err) }}
 	// QMP calls give way to a stop.
@@ -1446,7 +1447,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if !m.spec.KVM() {
 		limit = 45 * time.Minute
 	}
-	firstLogin := m.vm.AwaitingLogin || setupID != ""
 	var deadline, slowUSB <-chan time.Time
 	var observing <-chan struct{}
 	if m.making {
@@ -1461,22 +1461,37 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		r.logf("first boot: waiting for the Opengear's login prompt before plugging in the setup stick")
 	}
 	// A disabled console must not lock people out on later boots.
-	canLogin := !m.making && !firstLogin && m.vm.Provisioning.Complete
+	canLogin := !m.making && !firstLogin
 	var access *vmdir.Access
 	ready := false
 	for {
-		if access == nil && canLogin {
+		if access == nil && canLogin && m.vm.Provisioning.Complete {
 			access = m.access()
 			if access.Via != "" {
 				stop := r.serveAccess(ctx, access, prompt != nil, call)
 				defer stop()
 			}
 		}
-		if !ready && access != nil && prompt == nil {
+		if !ready && canLogin && prompt == nil {
 			ready = true
-			r.publish(func(s *vmdir.Status) { s.Login = access.Login() })
-			if access.Via == "" || !firstLogin {
-				r.logf("the Opengear is ready: %s", access.Login())
+			login := "console only: sign in as root (setup failed; the password may have changed)"
+			if access != nil {
+				login = access.Login()
+			} else {
+				// After a failure the console is the only way in. It may
+				// have closed while we were unplugging the stick.
+				select {
+				case <-attached:
+					continue
+				default:
+					observing = attached
+				}
+			}
+			r.publish(func(s *vmdir.Status) { s.Login = login })
+			if access == nil {
+				r.logf("%s", login)
+			} else if access.Via == "" || !firstLogin {
+				r.logf("the Opengear is ready: %s", login)
 			}
 		}
 		// linkErr: setting the carrier failed, which ends the boot.
@@ -1506,6 +1521,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			m.broker.Release()
 			if res.Failure != "" {
+				canLogin = true
 				continue
 			}
 			if m.hold != "" {
@@ -1548,6 +1564,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 						return fail(err)
 					}
 					m.broker.Release()
+					canLogin = true
 					continue
 				}
 				r.logf("first boot: plugged in the setup stick; waiting for the Opengear to run its script")
@@ -1575,8 +1592,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			press = time.NewTicker(goldenPress)
 			pressAgain = press.C
 		case <-observing:
-			// Usually QEMU is exiting too. Allow its shutdown to arrive.
 			observing = nil
+			if m.vm.Provisioning.Failure != "" {
+				r.publish(func(s *vmdir.Status) { s.Login = "" })
+				continue
+			}
+			// Usually QEMU is exiting too. Allow its shutdown to arrive.
 			consoleLost = time.After(time.Minute)
 		case <-consoleLost:
 			if m.making {

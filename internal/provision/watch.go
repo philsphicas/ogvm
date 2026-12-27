@@ -17,6 +17,7 @@ type Watch struct {
 	line     []byte
 	prompted bool
 	started  bool
+	factory  bool
 }
 
 // Result is the setup script's final message.
@@ -26,8 +27,8 @@ type Result struct {
 }
 
 // Observe watches for a login prompt and, if id is set, this VM's setup script.
-func Observe(id string) *Watch {
-	w := &Watch{Prompt: make(chan struct{}, 1)}
+func Observe(id string, factory bool) *Watch {
+	w := &Watch{Prompt: make(chan struct{}, 1), factory: factory}
 	if id != "" {
 		w.marker = "ogvm-" + id + " "
 		w.Started = make(chan struct{}, 1)
@@ -54,7 +55,13 @@ func (w *Watch) Write(p []byte) (int, error) {
 		// getty does not terminate its prompt with a newline.
 		if b == ':' && !w.prompted && bytes.HasSuffix(w.line, []byte("login:")) {
 			text := string(w.line)
-			if text == "login:" || strings.HasSuffix(text, " login:") && text != "Last login:" {
+			// The factory hostname cannot be "Last". After the first
+			// boot, a user or a config import could have set it to that.
+			// A real last-login banner follows the prompt we stop at.
+			if text == "Last login:" && w.factory {
+				continue
+			}
+			if text == "login:" || strings.HasSuffix(text, " login:") {
 				w.prompted = true
 				w.Prompt <- struct{}{}
 			}

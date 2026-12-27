@@ -743,7 +743,8 @@ func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
 		{"\nogvm-0123456789abcdef01234567 started\n", "started but did not report its result"},
 	} {
 		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
-			fakeBoot{Say: "om2248-10g login: " + tc.output, Hang: true}, fakeBoot{Say: "om2248-10g login: ", Poweroff: true})
+			fakeBoot{Say: "om2248-10g login: " + tc.output, Hang: true},
+			fakeBoot{Say: "om2248-10g login: ", WaitFor: "console only: sign in as root", Poweroff: true})
 		if err != nil || strings.Count(qemu, "device_add") != 1 || strings.Count(qemu, "launch ") != 2 ||
 			strings.Contains(log, "cannot listen on container port") ||
 			strings.Contains(log, "still waiting for the Opengear to run the USB setup script") != (tc.output == "") ||
