@@ -34,16 +34,20 @@ requests and fields in ogvm's provisioning exchange. The serial cards echo
 bytes back on the same port; there is no terminal server.
 
 After showing its first login prompt, an unconfigured guest with a USB
-controller watches for a stick with ext4 or FAT32 on the whole disk. The
-console stays available while it waits. Of the [USB provisioning options](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
-it reads only `script=NAME` in `manifest.og`. It mounts the stick read-only
-and runs that file with `sh` as root, in the stick's root directory, with
-output on the console. A finished script, an `ogcli` change or a root
-password change prevents another run, even after a restart. The console
-still requires a password change unless the script set root's password
-with `ogcli import` (`merge users` with a SHA-512 crypt `hashed_password`).
-Root's last-change field in `/etc/shadow` is zero until either method sets
-the password, then the day of the change.
+controller watches for a stick with ext4 or FAT32 on the whole disk.
+The console stays available while it waits. Of the
+[USB provisioning options](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm)
+it reads only `script=NAME` in `manifest.og`. The guest mounts a read-only
+copy of the stick in RAM so ogvm can unplug it as soon as the script
+reports its result. It runs the script with `sh` as root, in the stick's
+root directory, with output on the console.
+
+A finished script, an `ogcli` change or a root password change prevents
+another run, even after a restart. The console still requires a password
+change unless the script set root's password with `ogcli import` (`merge
+users` with a SHA-512 crypt `hashed_password`). Root's last-change field
+in `/etc/shadow` is zero until either method sets the password, then the
+day of the change.
 
 The test checks that the normal image refuses each bundle, then provisions
 the VM with the test executable, checks the serial sockets, stops it and

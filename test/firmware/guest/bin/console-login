@@ -8,6 +8,10 @@ secret() {
 	printf '\n'
 }
 
+factory_password() {
+	grep -q '^root:[^:]*:0:' /etc/shadow
+}
+
 first=true
 while :; do
 	stty echo
@@ -25,26 +29,34 @@ while :; do
 		echo 'Login incorrect'
 		continue
 	fi
-	hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
-	salt=$(printf %s "$hash" | cut -d'$' -f3)
-	if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
-		echo 'Login incorrect'
-		continue
-	fi
-	if [ "$user" = root ] && grep -q '^root:[^:]*:0:' /etc/shadow; then
-		old=$answer
-		secret 'Current password'
-		if [ "$answer" != "$old" ]; then echo 'Login incorrect'; continue; fi
-		secret 'New password'
-		new=$answer
-		secret 'Retype new password'
-		if [ -z "$new" ] || [ "$answer" != "$new" ]; then echo 'Passwords do not match'; continue; fi
-		hash=$(printf '%s\n' "$new" | cryptpw -m sha512)
-		now=$(date +%s)
-		printf 'root:%s:%s:0:99999:7:::\n' "$hash" "$((now / 86400))" >/etc/shadow.new
-		mv /etc/shadow.new /etc/shadow
-		sync
-	fi
+	{
+		flock 3
+		hash=$(awk -F: -v user="$user" '$1 == user {print $2}' /etc/shadow)
+		salt=$(printf %s "$hash" | cut -d'$' -f3)
+		if [ -z "$hash" ] || [ "$(printf '%s\n' "$answer" | cryptpw -m sha512 -S "$salt")" != "$hash" ]; then
+			echo 'Login incorrect'
+			continue
+		fi
+		if [ "$user" = root ] && factory_password; then
+			# Don't block USB setup waiting for input, or overwrite a
+			# password the script imported while we waited.
+			flock -u 3
+			old=$answer
+			secret 'Current password'
+			if [ "$answer" != "$old" ]; then echo 'Login incorrect'; continue; fi
+			secret 'New password'
+			new=$answer
+			secret 'Retype new password'
+			if [ -z "$new" ] || [ "$answer" != "$new" ]; then echo 'Passwords do not match'; continue; fi
+			flock 3
+			if ! factory_password; then echo 'Login incorrect'; continue; fi
+			hash=$(printf '%s\n' "$new" | cryptpw -m sha512)
+			now=$(date +%s)
+			printf 'root:%s:%s:0:99999:7:::\n' "$hash" "$((now / 86400))" >/etc/shadow.new
+			mv /etc/shadow.new /etc/shadow
+			sync
+		fi
+	} 3>/tmp/setup.lock
 	unset answer old new hash salt
 	if [ "$user" = operator ]; then
 		echo 'Fixture: operator authenticated'
