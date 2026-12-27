@@ -41,7 +41,7 @@ func (r *runner) checkUSB(vm *vmdir.VM) error {
 	if r.settings.GoldenMake {
 		return errors.New("cannot mount /usb while making a golden image; mount it on a clone instead")
 	}
-	if err := checkUSBDir(r.dir, r.usb); err != nil {
+	if err := checkUSBDir(r.dir, "VM", r.usb); err != nil {
 		return err
 	}
 	if !r.usb.Manifest {
@@ -58,16 +58,21 @@ func (r *runner) checkUSB(vm *vmdir.VM) error {
 	return nil
 }
 
-func checkUSBDir(dir string, folder *usb.Folder) error {
+func checkUSBDir(dir, kind string, folder *usb.Folder) error {
+	// If the supervisor creates /usb itself, the runner mistakes it for
+	// a mounted stick. Reserve that path even when nothing is mounted.
+	overlap := fmt.Errorf("use separate folders for /usb and the %s directory (%s)", kind, dir)
+	if inside(containerUSB, dir) || inside(resolve(containerUSB), resolve(dir)) {
+		return overlap
+	}
 	if folder == nil {
 		return nil
 	}
-	overlap := errors.New("use separate folders for /usb and the VM directory")
-	if !separate(dir, containerUSB) || inside(containerUSB, dir) || inside(resolve(containerUSB), resolve(dir)) {
+	if !separate(dir, containerUSB) {
 		return overlap
 	}
-	// A bind mount can put any subdirectory of /usb at /data. Check
-	// the nearest existing directory before creating anything below it.
+	// A bind mount can put any subdirectory of /usb at /data or /consoles.
+	// Check the nearest existing directory before creating anything below it.
 	for {
 		info, err := os.Stat(dir)
 		if errors.Is(err, os.ErrNotExist) && dir != filepath.Dir(dir) {

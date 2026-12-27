@@ -51,6 +51,8 @@ echo "Finished the user's USB script"
 		t.Fatal(err)
 	}
 	refused(t, "separate folders", "-v", mount, "-v", nested+":/data", "-e", "OGVM_DIR=/data/new")
+	refused(t, "console directory", "-v", mount, "-v", nested+":/consoles")
+	refused(t, "console directory", "-v", mount, "--user", "1000:1000", "-e", "OGVM_CONSOLES=/usb/nested/ports")
 	if err := os.Remove(nested); err != nil {
 		t.Fatalf("VM preparation wrote into the USB folder: %v", err)
 	}

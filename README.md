@@ -574,10 +574,11 @@ first-boot settings: ogvm plugs in your stick after it unplugs its own.
 Leave `/usb` out when making a golden image.
 
 ogvm plugs in the stick at the login prompt on each boot. On later boots, if the
-console is disabled, it plugs it in after five minutes. Use a separate folder
-readable by the [container user](#in-the-container), with regular files and
-directories only (no symlinks), at most 16,384 entries and 1 GiB of files. The
-temporary stick is a sparse 2 GiB ext4 image in the VM directory.
+console is disabled, it plugs it in after five minutes. Keep the USB folder
+separate from the VM and console directories. It must be readable by the
+[container user](#in-the-container), with regular files and directories only
+(no symlinks), at most 16,384 entries and 1 GiB of files. The temporary stick
+is a sparse 2 GiB ext4 image in the VM directory.
 
 ## Keeping a VM
 

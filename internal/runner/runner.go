@@ -223,6 +223,9 @@ func Run(ctx context.Context, o Options) (err error) {
 	if err := r.checkUSB(existing); err != nil {
 		return err
 	}
+	if err := checkUSBDir(consoles, "console", r.usb); err != nil {
+		return err
+	}
 	r.hello()
 	if err := os.MkdirAll(r.dir, 0o755); err != nil {
 		return err

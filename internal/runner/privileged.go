@@ -73,7 +73,7 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	if err != nil {
 		return 1, err
 	}
-	if err := checkUSBDir(dir, folder); err != nil {
+	if err := checkUSBDir(dir, "VM", folder); err != nil {
 		return 1, err
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -90,6 +90,9 @@ func Supervise(dir string, env map[string]string, args []string) (int, error) {
 	// directory is the runner's to create.
 	consoles, _, err := (&runner{dir: dir, env: env, node: node}).consoleDir()
 	if err != nil {
+		return 1, err
+	}
+	if err := checkUSBDir(consoles, "console", folder); err != nil {
 		return 1, err
 	}
 	if !separate(dir, consoles) {
