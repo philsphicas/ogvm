@@ -26,6 +26,7 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 ### Also new
 
+- You can try out your own setup script for a new Opengear, as you would on a physical one: mount a folder with the files for the USB stick at `/usb`. ogvm can't tell when your script has finished, so wait for it before you sign in, even if `login` is there and the web GUI answers. See [Your own USB stick](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#your-own-usb-stick).
 - The README shows how to build an image with a VM that has already finished its first boot. In a test with an OM2248-10G, the web GUI of a container from such an image answered after about 70 seconds instead of 155. These containers don't need the firmware file. See [Golden images](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#golden-images).
 - You can mount an image that holds only the firmware, without building anything. This worked with Docker Engine 29, but not with 27. See [Mounting an image directly](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#mounting-an-image-directly).
 
