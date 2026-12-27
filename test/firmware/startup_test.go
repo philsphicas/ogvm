@@ -12,16 +12,21 @@ import (
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
 
+func exampleConfig(t *testing.T) string {
+	t.Helper()
+	b, err := os.ReadFile("examples/containerlab/startup-config.cfg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return regexp.MustCompile(`(?m)^VERSION=.*$`).ReplaceAllString(string(b), `VERSION="1.0.0"`)
+}
+
 func TestStartupConfig(t *testing.T) {
 	if *fixtures == "" {
 		t.Skip("use test/firmware/run.sh")
 	}
 	t.Parallel()
-	b, err := os.ReadFile("examples/containerlab/startup-config.cfg")
-	if err != nil {
-		t.Fatal(err)
-	}
-	good := regexp.MustCompile(`(?m)^VERSION=.*$`).ReplaceAllString(string(b), `VERSION="1.0.0"`) + "\n# fixture: interrupt\n"
+	good := exampleConfig(t) + "\n# fixture: interrupt\n"
 	sum := fmt.Sprintf("%x", sha256.Sum256([]byte(good)))
 	path := filepath.Join(t.TempDir(), "startup.cfg")
 	data := t.TempDir()

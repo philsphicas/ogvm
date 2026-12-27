@@ -39,14 +39,32 @@ checks that the normal image also refuses the saved VM without a bundle.
 It restarts the container and logs in with the changed password to read the
 hostname, slot, version, addresses and default route from the guest itself.
 
-The [link checks](../e2e/network.sh) use those same two VMs before the
-container restart. Each starts with peers on `net1` and `net3`. Only
+The [access checks](../e2e/access.sh) run on Docker's default bridge, without
+`NET_ADMIN` or `/dev/net/tun`. Docker publishes 443 and 22 on free host
+loopback ports. The tests watch for premature replies, listeners or `access`
+in `status.json` during setup. They check that only the public default
+password is reported, and not with a startup config. Opting out gives
+immediate access. Making a golden image opens neither port.
+
+On `net4` (CM) or `net3` (OM), BusyBox `udhcpc` gets a lease without a
+gateway or DNS. On that address `tcpsvd` reports the DHCP options and
+both socket addresses, then echoes bytes. The tests compare a 1 MiB
+transfer on each port before and after a guest reboot and a container
+restart. A second container on the bridge answers the first container,
+but not its guest, even with a route through QEMU. Only these access
+checks need the host loopback; the lab tests run in parallel in their own
+network namespace. The echo service implements neither HTTPS nor SSH.
+
+The [link checks](../e2e/network.sh) use the two first-boot VMs.
+Each starts with peers on `net1` and `net3`. Only
 `net3` must wait for carrier while provisioning replaces its factory
 address. The test connects `net2` after boot, takes its peer down and up,
 then removes and replaces `net3`. It compares `status.json` with the
 guest driver's carrier and pings both ways before and after a guest reboot.
 The veth peers share a private network namespace, so each ping is bound
 to its interface to keep the default route from hiding a broken link.
+After a container restart, neither 443 nor 22 may listen, with or without
+a link added to the lab.
 The [netwire tests](../../internal/netwire/netwire_test.go)
 check that LLDP frames reach the TAP; SSH and LLDP neighbor discovery
 still need the real firmware.

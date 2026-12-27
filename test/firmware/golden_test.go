@@ -47,7 +47,10 @@ func TestGolden(t *testing.T) {
 	dir := t.TempDir()
 	binary := *fixtures + "/ogvm:/usr/local/bin/ogvm:ro"
 	args := append(firmware("x86", "1.0.0"), "-v", binary, "-v", dir+":/data", "-e", "OGVM_GOLDEN_MAKE=1", "-e", "OGVM_MEMORY=2048")
-	maker := run(t, args...)
+	maker := run(t, publish(args)...)
+	guest{id: maker, data: dir}.checkClosed(t, func(s *vmdir.Status) bool {
+		return s.State == vmdir.StateStopped
+	})
 	if exit := docker(t, "wait", maker); exit != "0" {
 		t.Fatalf("making golden image: exit %s", exit)
 	}

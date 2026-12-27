@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+[ "$1" = bound ] || exit 0
+# udhcpc exports both subnet (dotted mask) and mask (prefix length).
+ip addr add "$ip/$mask" dev "$interface"
+
+# Report what DHCP supplied and what each socket sees, then echo bytes.
+for port in 443 22; do
+	tcpsvd "$ip" "$port" sh -c '
+		echo "fixture $TCPLOCALADDR ${TCPREMOTEADDR%:*} $interface/$mask router=${router-} dns=${dns-}"
+		exec cat
+	' &
+done

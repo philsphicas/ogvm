@@ -35,6 +35,15 @@ for nic in /sys/class/net/*; do
 	if [ -f "/etc/$port" ]; then apply-address "$port"; fi
 done
 
+# Only the private network offers a lease. Its carrier can come up
+# after provisioning has finished on the console.
+last=net3
+if [ -d /sys/class/net/net4 ]; then last=net4; fi
+(
+	until [ "$(cat "/sys/class/net/$last/carrier")" = 1 ]; do sleep 1; done
+	exec udhcpc -f -q -n -T 1 -t 10 -i "$last" -s /usr/bin/lease
+) </dev/null >/tmp/dhcp.log 2>&1 &
+
 # Only the three PCI serial cards, never the system console.
 for tty in /sys/class/tty/ttyS*; do
 	case "$(readlink -f "$tty")" in
