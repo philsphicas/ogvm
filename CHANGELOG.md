@@ -26,9 +26,13 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 ### Also new
 
-- You can try out your own setup script for a new Opengear, as you would on a physical one: mount a folder with the files for the USB stick at `/usb`. ogvm can't tell when your script has finished, so wait for it before you sign in, even if `login` is there and the web GUI answers. See [Your own USB stick](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#your-own-usb-stick).
+- You can try out your own setup script for a new Opengear, as you would on a physical one: mount a folder with the files for the USB stick at `/usb`. ogvm can't tell when your script has finished, so wait for it before you sign in, even if the web GUI answers and ogvm already says how to sign in. Keep the ports private until the password is changed. See [Your own USB stick](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#your-own-usb-stick).
 - The README shows how to build an image with a VM that has already finished its first boot. In a test with an OM2248-10G, the web GUI of a container from such an image answered after about 70 seconds instead of 155. These containers don't need the firmware file. See [Golden images](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#golden-images).
 - You can mount an image that holds only the firmware, without building anything. This worked with Docker Engine 29, but not with 27. See [Mounting an image directly](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#mounting-an-image-directly).
+
+### Fixed
+
+- If a new Opengear was stopped during its first boot, it could get stuck and restart again and again. A VM created with 0.4.0 begins its first boot from scratch at the next container start ([#106](https://github.com/philsphicas/ogvm/pull/106)).
 
 ### Before you upgrade
 
@@ -38,7 +42,7 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 **New VMs no longer get the password `Opengear1`, or a hostname from their container or containerlab node.** If your labs or scripts rely on that, set `OGVM_ROOT_PASSWORD` or `OGVM_HOSTNAME`. Also:
 
-- **Scripts that wait for a new VM:** if you set nothing for its first boot, `provisioning_state` never becomes `complete`, which the README of 0.3.2 suggested waiting for. [Wait for `login`](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#waiting-for-a-vm) instead, for example with `docker exec og1 ogvm show --json | jq -e '.login and .provisioning_state != "failed"'`. If `provisioning_state` is `failed`, stop waiting: then you can only sign in on the console.
+- **Scripts that wait for a new VM:** if you set nothing for its first boot, `provisioning_state` never becomes `complete`, which the README of 0.3.2 suggested waiting for. [Wait for `login`](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#waiting-for-a-vm) instead, for example with `docker exec og1 ogvm show --json | jq -e '.login and .provisioning_state != "failed"'`. If `provisioning_state` is `failed`, stop waiting: then ogvm only offers the console.
 - **An empty `OGVM_ROOT_PASSWORD=`** no longer turns off the other settings.
 - **If the setup fails,** fix the cause and create a new VM. Restarting the old one no longer repeats the setup, even with a corrected startup config.
 
@@ -55,7 +59,7 @@ Whether your VM continues in a new container depends on how you ran it (if you h
 
 **If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it.
 
-**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. Only a VM whose first setup with 0.4.0 failed or isn't finished yet can't go back. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
+**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. A VM created with 0.4.0 can go back once ogvm has said how to sign in, but not if its setup failed. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
 
 ## 0.3.2
 
