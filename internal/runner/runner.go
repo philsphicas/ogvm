@@ -873,6 +873,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		case action == actionPoweroff:
 			r.logf("the guest powered off")
 			return nil
+		case action == actionStopSetup:
+			r.logf("first boot: restarting the Opengear without the setup stick")
+			continue
 		case action == actionRetrySetup:
 			retries++
 			if retries >= 3 {
@@ -1000,6 +1003,7 @@ const (
 	actionStop action = iota
 	actionPoweroff
 	actionReboot
+	actionStopSetup
 	actionRetrySetup
 )
 
@@ -1060,6 +1064,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		processes    *processLog
 		guestConsole net.Conn
 		attached     <-chan struct{}
+		setupResult  <-chan provision.Result
+		setupTimeout string
 		disp         disposition
 	)
 	defer func() {
@@ -1084,7 +1090,19 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			guestConsole.Close()
 			<-attached
 		}
-		if m.making {
+		// A final message can arrive after QMP closed. Only retry on a
+		// fresh disk if the stick went in and no result came back.
+		select {
+		case res := <-setupResult:
+			err = errors.Join(err, r.setupReply(m, res))
+		default:
+			if setupTimeout != "" {
+				err = errors.Join(err, r.finishSetup(m, false, setupTimeout))
+			} else if result == actionReboot && setupResult != nil {
+				result = actionRetrySetup
+			}
+		}
+		if m.making || !m.vm.Provisioning.Pending() {
 			m.broker.Release()
 		}
 		var undo error
@@ -1424,16 +1442,17 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var consoleLost <-chan time.Time
 	prompt := watch.Prompt
 	var started <-chan struct{}
-	var setupResult <-chan provision.Result
-	limit := 15 * time.Minute
+	limit := setupLimit
 	if !m.spec.KVM() {
 		limit = 45 * time.Minute
 	}
-	deadline := time.After(promptWarning)
-	var slowUSB <-chan time.Time
+	firstLogin := m.vm.AwaitingLogin || setupID != ""
+	var deadline, slowUSB <-chan time.Time
 	var observing <-chan struct{}
 	if m.making {
 		deadline = time.After(limit)
+	} else if firstLogin {
+		deadline = time.After(promptWarning)
 	}
 	if m.making || setupID != "" {
 		observing = attached
@@ -1441,36 +1460,12 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	if setupID != "" {
 		r.logf("first boot: waiting for the Opengear's login prompt before plugging in the setup stick")
 	}
-	finish := func(res provision.Result) error {
-		if setupResult != nil {
-			if _, err := call("device_del", map[string]string{"id": "ogvm-setup"}); err != nil {
-				return fmt.Errorf("unplugging the setup stick: %w", err)
-			}
-		}
-		started, setupResult, deadline, slowUSB = nil, nil, nil, nil
-		observing, consoleLost = nil, nil
-		if err := r.finishSetup(m, res.Factory, res.Failure); err != nil {
-			return err
-		}
-		m.broker.Release()
-		if res.Failure == "" && m.hold != "" {
-			held := m.hold
-			m.hold = ""
-			if set, err := carrier(); !set {
-				return err
-			}
-			if slices.ContainsFunc(m.ports, func(p port) bool { return p.name == held && p.carrier }) {
-				r.logf("%s: the link has carrier", held)
-			}
-		}
-		return nil
-	}
+	// A disabled console must not lock people out on later boots.
+	canLogin := !m.making && !firstLogin && m.vm.Provisioning.Complete
 	var access *vmdir.Access
 	ready := false
 	for {
-		// Wait for getty and any USB setup on first boot. On later boots
-		// a disabled console must not lock people out of HTTPS and SSH.
-		if access == nil && !m.making && m.vm.Provisioning.Complete && (prompt == nil || !neverBooted) {
+		if access == nil && canLogin {
 			access = m.access()
 			if access.Via != "" {
 				stop := r.serveAccess(ctx, access, prompt != nil, call)
@@ -1480,7 +1475,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if !ready && access != nil && prompt == nil {
 			ready = true
 			r.publish(func(s *vmdir.Status) { s.Login = access.Login() })
-			if access.Via == "" || !neverBooted && setupID == "" {
+			if access.Via == "" || !firstLogin {
 				r.logf("the Opengear is ready: %s", access.Login())
 			}
 		}
@@ -1495,14 +1490,47 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				r.publish(func(s *vmdir.Status) { s.Provisioning = "running USB setup" })
 			}
 		case res := <-setupResult:
+			started, setupResult, deadline, slowUSB = nil, nil, nil, nil
+			observing, consoleLost = nil, nil
+			// The guest may reset before QEMU replies to device_del.
+			if err := r.setupReply(m, res); err != nil {
+				return 0, "", err
+			}
+			if _, err := call("device_del", map[string]string{"id": "ogvm-setup"}); err != nil {
+				var refused *qemu.Error
+				if !errors.As(err, &refused) {
+					endQMP(ctx, q)
+					continue
+				}
+				return fail(fmt.Errorf("unplugging the setup stick: %w", err))
+			}
+			m.broker.Release()
 			if res.Failure != "" {
-				res.Failure += "; correct the settings and create a new VM"
+				continue
 			}
-			if err := finish(res); err != nil {
-				return fail(err)
+			if m.hold != "" {
+				held := m.hold
+				m.hold = ""
+				if set, err := carrier(); !set {
+					if err != nil {
+						return fail(err)
+					}
+					continue
+				}
+				if slices.ContainsFunc(m.ports, func(p port) bool { return p.name == held && p.carrier }) {
+					r.logf("%s: the link has carrier", held)
+				}
 			}
+			canLogin = true
 		case <-prompt:
 			prompt, deadline = nil, nil
+			if m.vm.AwaitingLogin {
+				m.vm.AwaitingLogin = false
+				if err := m.vm.Save(r.dir); err != nil {
+					return 0, "", fmt.Errorf("recording the first login prompt: %w", err)
+				}
+				canLogin = true
+			}
 			if m.vm.Provisioning.Pending() {
 				// A stick present at power-on can stall early disk
 				// discovery. The console is still held at this prompt.
@@ -1510,12 +1538,16 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				if _, err := call("device_add", usb); err != nil {
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
+						// Without a reply the stick may already be in.
+						setupResult = watch.Result
 						endQMP(ctx, q)
 						continue
 					}
-					if err := finish(provision.Result{Failure: "could not plug in the setup stick: " + err.Error() + "; create a new VM"}); err != nil {
+					observing, consoleLost = nil, nil
+					if err := r.finishSetup(m, false, "could not plug in the setup stick: "+err.Error()+"; create a new VM"); err != nil {
 						return fail(err)
 					}
+					m.broker.Release()
 					continue
 				}
 				r.logf("first boot: plugged in the setup stick; waiting for the Opengear to run its script")
@@ -1550,9 +1582,8 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if m.making {
 				return 0, "", errors.New("making the golden image: the console closed, but QEMU kept running")
 			}
-			if err := finish(provision.Result{Failure: "the console closed before the Opengear reported the USB setup result; create a new VM"}); err != nil {
-				return fail(err)
-			}
+			setupTimeout = "the console closed before the Opengear reported the USB setup result; create a new VM"
+			return actionStopSetup, sel.Slot, nil
 		case <-slowUSB:
 			slowUSB = nil
 			r.logf("first boot: still waiting for the Opengear to run the USB setup script; on a busy host it can take several minutes. See %s", serialLog.path)
@@ -1569,9 +1600,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if started == nil {
 				message = "the USB setup script started but did not report its result"
 			}
-			if err := finish(provision.Result{Failure: message + "; create a new VM with CPU to spare"}); err != nil {
-				return fail(err)
-			}
+			// Unplugging alone doesn't stop a script the guest has
+			// already started. Stop it before releasing the console.
+			setupTimeout = message + "; create a new VM with CPU to spare"
+			return actionStopSetup, sel.Slot, nil
 		case <-pressAgain:
 			// The guest may be shutting down already: QEMU may be gone.
 			_ = pressPower()
@@ -1674,12 +1706,6 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				disp = ended
 				if neverBooted {
 					disp = retryFirst
-				}
-				// Until the stick is plugged in, keep the firmware's
-				// progress through a slow first boot. Once it is in,
-				// the script may already have changed the configuration.
-				if setupResult != nil {
-					return actionRetrySetup, sel.Slot, nil
 				}
 				return actionReboot, sel.Slot, nil
 			}

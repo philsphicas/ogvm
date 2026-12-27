@@ -26,6 +26,7 @@ var (
 	promptWarning = 5 * time.Minute
 	stickWarning  = 2 * time.Minute
 	stickTimeout  = 10 * time.Minute
+	setupLimit    = 15 * time.Minute
 )
 
 // setupConfig checks the first-boot settings and returns the exact bytes
@@ -48,6 +49,7 @@ func (r *runner) commit(ctx context.Context, work string, vm *vmdir.VM, m model.
 	s := r.settings
 	if vm.Clone == nil && !s.ProvisioningSet() {
 		vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
+		vm.AwaitingLogin = vm.Golden == nil
 	} else {
 		vm.Schema = vmdir.SetupSchema
 		p := &vm.Provisioning
@@ -141,6 +143,13 @@ func (r *runner) restartSetup(vm *vmdir.VM) error {
 	}
 	vm.NeverBooted, vm.TPMInitialized = vm.Clone == nil, false
 	return vm.Save(r.dir)
+}
+
+func (r *runner) setupReply(m *machine, res provision.Result) error {
+	if res.Failure != "" {
+		res.Failure += "; correct the settings and create a new VM"
+	}
+	return r.finishSetup(m, res.Factory, res.Failure)
 }
 
 func (r *runner) finishSetup(m *machine, factory bool, failure string) error {

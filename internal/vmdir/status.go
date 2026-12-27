@@ -137,7 +137,7 @@ type Access struct {
 func (a Access) Login() string {
 	login := "sign in as " + a.User
 	if a.InitialPassword != "" {
-		login += " (initial password: " + a.InitialPassword + "; the Opengear asks you to change it at first login)"
+		login += " (if you haven't changed the password yet, use " + a.InitialPassword + " and choose a new one when prompted)"
 	}
 	return login
 }

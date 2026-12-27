@@ -60,6 +60,9 @@ type fakeBoot struct {
 	RefuseCont, ContNoReply, Crash, Hang bool
 	RefuseEth0                           bool
 	PowersOffOn                          string
+	// A reset can race the last bytes on the console or the unplug reply.
+	AfterQMP      string
+	ResetOnUnplug bool
 }
 
 func fakeQEMU(args []string) int {
@@ -147,6 +150,7 @@ func fakeQEMU(args []string) int {
 		data, _ := json.Marshal(v)
 		_, _ = conn.Write(append(data, '\n'))
 	}
+	lastOutput := make(chan net.Conn, 1)
 	// shutdown reports a shutdown and exits, as QEMU does with ogvm's
 	// set-action.
 	shutdown := func(reason string) {
@@ -160,6 +164,9 @@ func fakeQEMU(args []string) int {
 			}
 		}
 		conn.Close()
+		if boot.AfterQMP != "" {
+			_, _ = io.WriteString(<-lastOutput, boot.AfterQMP)
+		}
 		os.Exit(0)
 	}
 	send(map[string]any{"QMP": map[string]any{"version": map[string]any{}, "capabilities": []string{}}})
@@ -199,6 +206,9 @@ func fakeQEMU(args []string) int {
 			result = map[string]string{"name": name}
 		case "device_add", "device_del":
 			logf("%s on boot %d", request.Execute, n+1)
+			if request.Execute == "device_del" && boot.ResetOnUnplug {
+				shutdown("guest-reset")
+			}
 		}
 		if request.Execute == "cont" {
 			// As the guest starts, before ogvm hears it has.
@@ -209,11 +219,19 @@ func fakeQEMU(args []string) int {
 		}
 		send(map[string]any{"return": result, "id": request.ID})
 		switch request.Execute {
+		case "device_add":
+			if boot.AfterQMP != "" {
+				shutdown("guest-reset")
+			}
 		case "cont":
 			go func() {
 				select {
 				case c := <-consoles:
 					_, _ = io.WriteString(c, strings.ReplaceAll(boot.Say, "\n", "\r\n"))
+					if boot.AfterQMP != "" {
+						lastOutput <- c
+						return
+					}
 					// The broker reads it before the guest is gone.
 					time.Sleep(200 * time.Millisecond)
 				case <-time.After(5 * time.Second):
@@ -588,16 +606,23 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 }
 
 func TestAccessWaitsForFirstLoginPromptOnly(t *testing.T) {
-	for _, tc := range []struct{ first, prompt bool }{{true, false}, {true, true}, {false, false}} {
+	saved := promptWarning
+	t.Cleanup(func() { promptWarning = saved })
+	promptWarning = 50 * time.Millisecond
+	for _, tc := range []struct{ first, marked, prompt bool }{
+		{true, false, false}, {true, true, false}, {true, true, true}, {false, true, false},
+	} {
 		text := "Welcome\n"
 		if tc.prompt {
 			text += "om2248-10g login: "
 		}
 		env := booted
-		if tc.first {
+		if !tc.marked {
 			env = fresh
 		}
-		dir, log, _, err := fakeRun(t, env, func(vm *vmdir.VM) { vm.NeverBooted = tc.first }, fakeBoot{Say: text, Poweroff: true})
+		dir, log, _, err := fakeRun(t, env, func(vm *vmdir.VM) {
+			vm.NeverBooted, vm.AwaitingLogin = tc.first, tc.first
+		}, fakeBoot{Say: text, Poweroff: true})
 		if err != nil {
 			t.Fatalf("Run: %v\n%s", err, log)
 		}
@@ -606,6 +631,11 @@ func TestAccessWaitsForFirstLoginPromptOnly(t *testing.T) {
 			if strings.Contains(log, "cannot listen on container port "+port) != (tc.prompt || !tc.first) {
 				t.Fatalf("boot %+v, port %s: %s", tc, port, log)
 			}
+		}
+		vm, err := vmdir.Load(dir)
+		waiting := tc.first && !tc.prompt
+		if err != nil || vm.AwaitingLogin != waiting || strings.Contains(log, "still waiting for the Opengear's login prompt") != waiting {
+			t.Fatalf("boot %+v: %v, %v\n%s", tc, vm, err, log)
 		}
 		if s, err := vmdir.ReadStatus(dir); err != nil || s.Access != nil || s.Login != "" || s.State != vmdir.StateStopped {
 			t.Fatalf("after poweroff: %+v, %v", s, err)
@@ -618,10 +648,8 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 	t.Cleanup(func() { promptWarning = saved })
 	promptWarning = 10 * time.Millisecond
 	const prompt = "om2248-10g login: \nogvm-0123456789abcdef01234567 started\n"
-	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
-		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
-		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
-	}, fakeBoot{Say: kernelSays, Write: true}, fakeBoot{Say: prompt},
+	dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
+		fakeBoot{Say: kernelSays, Write: true}, fakeBoot{Say: prompt},
 		fakeBoot{Say: prompt + "ogvm-0123456789abcdef01234567 factory\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "still waiting for the Opengear's login prompt; check the console or ") ||
 		!strings.Contains(log, "its disk changed during the boot") || strings.Count(log, "platypus_0 keeps its trial; starting it again") != 1 ||
@@ -636,23 +664,54 @@ func TestSetupWaitsForLoginAcrossReboots(t *testing.T) {
 	}
 }
 
-func TestSetupStickIgnored(t *testing.T) {
-	warning, timeout := stickWarning, stickTimeout
-	t.Cleanup(func() { stickWarning, stickTimeout = warning, timeout })
-	stickWarning, stickTimeout = 10*time.Millisecond, 100*time.Millisecond
-	dir, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
-		vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
-		vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
-	}, fakeBoot{Say: "om2248-10g login: ", Poweroff: true})
-	if err != nil || !strings.Contains(qemu, "device_del") || strings.Contains(log, "cannot listen on container port") ||
-		!strings.Contains(log, "still waiting for the Opengear to run the USB setup script") ||
-		!strings.Contains(log, "create a new VM with CPU to spare") || strings.Contains(log, "correct the settings") ||
-		!strings.Contains(log, "the guest powered off") {
-		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+func pendingSetup(vm *vmdir.VM) {
+	vm.Schema, vm.NeverBooted = vmdir.SetupSchema, true
+	vm.Provisioning = vmdir.Provisioning{Hostname: "lab", FactoryPassword: true}
+}
+
+func TestSetupReplyAtShutdown(t *testing.T) {
+	const prompt = "om2248-10g login: \nogvm-0123456789abcdef01234567 started\n"
+	const marker = "ogvm-0123456789abcdef01234567 "
+	for _, tc := range []struct {
+		boot    fakeBoot
+		failure string
+	}{
+		{fakeBoot{Say: prompt, AfterQMP: marker + "failed bad setting\n"}, "bad setting; correct the settings and create a new VM"},
+		{fakeBoot{Say: prompt + marker + "complete\n", ResetOnUnplug: true}, ""},
+	} {
+		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup, tc.boot, fakeBoot{Say: "Welcome\n", Poweroff: true})
+		// Opening this pending VM restored its disk once, not again at reset.
+		if err != nil || strings.Count(log, "starting again on a fresh disk") != 1 || strings.Count(qemu, "launch ") != 2 {
+			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+		}
+		vm, err := vmdir.Load(dir)
+		if err != nil || vm.Provisioning.Failure != tc.failure || vm.Provisioning.Complete != (tc.failure == "") {
+			t.Fatalf("lost setup reply: %+v, %v", vm, err)
+		}
 	}
-	vm, err := vmdir.Load(dir)
-	if err != nil || vm.Provisioning.Pending() || !strings.Contains(vm.Provisioning.Failure, "did not run the USB setup script") {
-		t.Fatalf("after timeout: %+v, %v", vm, err)
+}
+
+func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
+	warning, timeout, limit := stickWarning, stickTimeout, setupLimit
+	t.Cleanup(func() { stickWarning, stickTimeout, setupLimit = warning, timeout, limit })
+	stickWarning, stickTimeout, setupLimit = 10*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
+	for _, tc := range []struct{ output, reason string }{
+		{"", "did not run the USB setup script"},
+		{"\nogvm-0123456789abcdef01234567 started\n", "started but did not report its result"},
+	} {
+		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
+			fakeBoot{Say: "om2248-10g login: " + tc.output, Poweroff: true}, fakeBoot{Say: "om2248-10g login: ", Poweroff: true})
+		if err != nil || strings.Count(qemu, "device_add") != 1 || strings.Count(qemu, "launch ") != 2 ||
+			strings.Contains(log, "cannot listen on container port") ||
+			strings.Contains(log, "still waiting for the Opengear to run the USB setup script") != (tc.output == "") ||
+			!strings.Contains(log, "create a new VM with CPU to spare") || strings.Contains(log, "correct the settings") ||
+			!strings.Contains(log, "the guest powered off") {
+			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+		}
+		vm, err := vmdir.Load(dir)
+		if err != nil || vm.Provisioning.Pending() || !strings.Contains(vm.Provisioning.Failure, tc.reason) {
+			t.Fatalf("after timeout: %+v, %v", vm, err)
+		}
 	}
 }
 

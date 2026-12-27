@@ -260,8 +260,10 @@ ogvm starts over on a fresh disk with the same instance ID and the original sett
 
 On a busy host, the Opengear may take a while to run the script. ogvm logs a
 warning after two minutes and waits up to ten minutes for it to start. If setup
-**fails**, `docker logs` and `ogvm show` say why. The VM keeps running and you can
-use its [console](#the-console), but ogvm doesn't open the web and SSH ports or
+**fails**, `docker logs` and `ogvm show` say why. The VM keeps running if the
+Opengear reports an error. If no result comes back in time, ogvm restarts the
+Opengear without the stick to stop any script still running. Either way, you can
+use the [console](#the-console), but ogvm doesn't open the web and SSH ports or
 retry a partly applied configuration. [Create a new VM](#keeping-a-vm) after
 correcting the settings, or with CPU to spare if setup timed out.
 
@@ -344,9 +346,10 @@ link has no carrier. Port numbers are checked against the model.
 The private link for the [web GUI and SSH](#web-gui-and-ssh) gets carrier once first-boot
 provisioning is done. Lab links get carrier as the guest starts, except when `OGVM_NETn_ADDR`
 replaces the factory static address (192.168.0.1/24 on `net3`, or `net1` on models without
-`net3`). That port too waits until first-boot provisioning is done, so the factory
-address never appears on its link. The firmware accepts configuration on a port without
-carrier and applies its addresses once carrier comes up. A port with carrier during
+`net3`). That port stays down until setup succeeds, even across restarts if setup
+failed, so the factory address never appears on its link. The firmware accepts
+configuration on a port without carrier and applies its addresses once carrier comes
+up. A port with carrier during
 provisioning may drop its connection for a few seconds as the firmware reloads its
 network configuration after the address and hostname steps.
 

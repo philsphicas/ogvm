@@ -61,6 +61,10 @@ type VM struct {
 	// whose signature was checked: the slot keeps its trial. A vm.json
 	// from an ogvm that did not record this is taken as booted.
 	NeverBooted bool `json:"never_booted,omitempty"`
+	// AwaitingLogin is set on a new VM without USB setup until its first
+	// login prompt, which can come after the slot is marked booted.
+	// Older VMs may already have their local console disabled.
+	AwaitingLogin bool `json:"awaiting_login,omitempty"`
 	// TPMInitialized: the software TPM has made its state (TPMStateFile),
 	// which the guest may have sealed its disk keys to. From then on, the
 	// VM cannot run without that state.
@@ -378,6 +382,9 @@ func (vm *VM) validate() error {
 	if p := vm.Provisioning; vm.Schema == SetupSchema && (p.Complete || p.OptedOut) ||
 		p.Failure != "" && vm.Schema != SetupSchema {
 		return errors.New("invalid USB setup state")
+	}
+	if vm.AwaitingLogin && (!vm.Provisioning.OptedOut || !vm.Provisioning.Complete || vm.Golden != nil || vm.Clone != nil) {
+		return errors.New("only a new VM without setup can be waiting for its first login prompt")
 	}
 	if string(m.Platform) != vm.Platform {
 		return fmt.Errorf("%s is %s, not %s", vm.Model, m.Platform, vm.Platform)
