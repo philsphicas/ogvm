@@ -50,6 +50,8 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 **All other containers now offer the web GUI and SSH on their ports 443 and 22,** also for an existing VM, unless you run them without `--user` and with either `--privileged` or both `NET_ADMIN` and `/dev/net/tun`. Other containers on the same Docker network can reach these ports even without `-p`. So if the root password is still `Opengear1` or `default`, change it before you upgrade. New VMs have the password `default` until someone changes it, unless you set another one.
 
+**Scripts that check a lab cable** should test `wired` too, because the private network for the web GUI also counts as `linked`.
+
 Whether your VM continues in a new container depends on how you ran it (if you have set `OGVM_DIR`, that folder counts instead of `/data`):
 
 - **With a volume or folder at `/data`:** it continues, as before, if the new container has the same mounts.
@@ -59,7 +61,7 @@ Whether your VM continues in a new container depends on how you ran it (if you h
 
 **If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it. If you had set `OGVM_DIR` to a folder under `/data`, both commands need it too (`-e OGVM_DIR=...`), or they don't find the VM.
 
-**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. A VM created with 0.4.0 can go back once ogvm has said how to sign in, but not if its setup failed. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
+**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. A VM created with 0.4.0 can go back once ogvm has said how to sign in, but not if its setup failed. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first. If the root password is still `default`, change it before you go back: 0.3.2 can say that it's set even then.
 
 ## 0.3.2
 
