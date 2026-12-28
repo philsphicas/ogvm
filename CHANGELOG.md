@@ -32,7 +32,7 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 
 ### Fixed
 
-- If a new Opengear was stopped during its first boot, it could get stuck and restart again and again. A VM created with 0.4.0 begins its first boot from scratch at the next container start ([#106](https://github.com/philsphicas/ogvm/pull/106)).
+- If a new Opengear was stopped during its first boot, it could get stuck and restart again and again. A VM created with 0.4.0 starts over from scratch instead if it was stopped before its first login prompt or during ogvm's setup ([#106](https://github.com/philsphicas/ogvm/pull/106)).
 
 ### Before you upgrade
 
@@ -46,7 +46,7 @@ ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p
 - **An empty `OGVM_ROOT_PASSWORD=`** no longer turns off the other settings.
 - **If the setup fails,** fix the cause and create a new VM. Restarting the old one no longer repeats the setup, even with a corrected startup config.
 
-**Labs in containerlab need no other changes,** as long as their nodes run privileged, which is containerlab's default. All ports of an Opengear stay free for its cables, and you reach it as before. Our example labs no longer mount a folder at `/data`, so `containerlab destroy` deletes their Opengears.
+**Labs in containerlab need no other changes,** as long as their nodes run privileged and as root, which is containerlab's default. All ports of an Opengear stay free for its cables, and you reach it as before. Our example labs no longer mount a folder at `/data`, so `containerlab destroy` deletes their Opengears.
 
 **All other containers now offer the web GUI and SSH on their ports 443 and 22,** also for an existing VM, unless you run them without `--user` and with either `--privileged` or both `NET_ADMIN` and `/dev/net/tun`. Other containers on the same Docker network can reach these ports even without `-p`. So if the root password is still `Opengear1` or `default`, change it before you upgrade. New VMs have the password `default` until someone changes it, unless you set another one.
 
@@ -57,7 +57,7 @@ Whether your VM continues in a new container depends on how you ran it (if you h
 - **With Docker Compose, but nothing mounted at `/data`:** until now, Compose passed the VM on when it replaced the container. With 0.4.0, the new container gets a new VM. So before you change the version, copy the old VM in the same way into a folder next to your `compose.yaml` (`docker compose ps -a` shows the container's name), and add it to the service's `volumes`, for example `./og1-data:/data`. Without a mount, `docker compose up -d` deletes the VM for good whenever it replaces a container of 0.4.0, for example after a change to `OGVM_MEMORY`.
 - **With the separate program:** run the container image with the VM's folder at `/data`. The folder and everything in it must belong to UID 1000. To keep using its serial ports there, add `-e OGVM_CONSOLES=/data/consoles`. To reach the web GUI and SSH, use `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead of `OGVM_NETn_LINK`. The Opengear itself can't reach anything that way; for that and for other links, see [Links in the container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#links-in-the-container).
 
-**If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it. If you had set `OGVM_DIR`, both commands need it too (`-e OGVM_DIR=...`), or they don't find the VM.
+**If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it. If you had set `OGVM_DIR` to a folder under `/data`, both commands need it too (`-e OGVM_DIR=...`), or they don't find the VM.
 
 **Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. A VM created with 0.4.0 can go back once ogvm has said how to sign in, but not if its setup failed. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first.
 

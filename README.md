@@ -40,8 +40,9 @@ then asks you to choose a new password. For SSH: `ssh -p 2222 root@localhost`.
 
 **Keep others out.** Anyone who can reach this computer can reach these ports, and sign in
 with `default` until you change it. To publish them on this computer only, write
-`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Or have ogvm set a password of your
-own before it opens the ports: add `-e OGVM_ROOT_PASSWORD='...'` before the image name.
+`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead (before Docker 28, others on the
+same network can still reach them). Or have ogvm set a password of your own before it
+opens the ports: add `-e OGVM_ROOT_PASSWORD='...'` before the image name.
 
 **Stop and start:**
 
