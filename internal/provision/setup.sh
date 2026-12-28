@@ -6,12 +6,27 @@ umask 077
 
 # Rolling back a refused import stops the USB service and all its children.
 # Run separately so we can still report the Opengear's reason. The second
-# argument names the USB service, found from this process's cgroup.
+# argument names the USB service, found from this process's cgroup. The
+# rest of the first boot keeps the CPUs busy, so the script gets about ten
+# times the default CPU weight.
 if [ "${1-}" != apply ] && command -v systemd-run >/dev/null; then
-	exec systemd-run --wait --quiet --collect --working-directory="$PWD" \
+	exec systemd-run --wait --quiet --collect -p CPUWeight=1000 --working-directory="$PWD" \
 		/bin/sh ./setup.sh apply "$(sed -n 's|^0::.*/||p' /proc/self/cgroup)"
 fi
 service=${2-}
+
+# ogconfig-srv.service does most of the work of ogcli, so it gets about ten
+# times the default CPU weight until the result: in cgroup version 1's
+# cpu.shares or version 2's cpu.weight, only where it has the default. An
+# import can have systemd reload its units, which puts the default back
+# early. report puts it back where begin raised it, if it is still raised.
+shares=/sys/fs/cgroup/cpu/system.slice/ogconfig-srv.service/cpu.shares
+weight=/sys/fs/cgroup/system.slice/ogconfig-srv.service/cpu.weight
+raised_shares= raised_weight=
+# swap writes $3 to the file $1 if it holds $2.
+swap() {
+	[ "$(cat "$1" 2>/dev/null)" = "$2" ] && echo "$3" >"$1"
+}
 
 begin() {
 	marker=$1
@@ -25,21 +40,28 @@ begin() {
 	result=
 	trap 'report "$?"' 0
 	exec >/dev/null 2>&1
+	if swap "$shares" 1024 10001; then raised_shares=1; fi
+	if swap "$weight" 100 1001; then raised_weight=1; fi
 }
 
 report() {
 	set +e
 	if [ -z "$result" ]; then
-		# Keep the firmware's reason, not its spinner, progress or credentials.
+		# Keep the firmware's reason, not its spinner, progress, help or
+		# credentials, and of a Python traceback only the exception.
 		reason=$(tr '\r' '\n' <"$work/output" | tr -cd '\11\12\40-\176' | awk '
-			{ sub(/^[ \t]+/, ""); line=tolower($0) }
-			!length || line ~ /^(running (import|restore)|importing data|import failed with the following error|rolling back config|rollback successful|(version|sku) check passed)/ { next }
+			/^Traceback [(]most recent call last[)]:/ { trace=1; next }
+			trace && (!length || /^[ \t]/) { next }
+			{ trace=0; sub(/^[ \t]+/, ""); line=tolower($0) }
+			!length || line ~ /^(running (import|restore)|importing data|import failed with the following error|rolling back config|rollback successful|(version|sku) check passed|type .ogcli help )/ { next }
 			line ~ /password|secret|[$]6[$]|private key/ { next }
 			{ text=text sep $0; sep="; "; if (length(text) >= 768) exit }
 			END { print substr(text, 1, 768) }')
 		if [ -z "$reason" ] && [ "$1" != 0 ]; then reason="exit status $1"; fi
 		result="failed $step: ${reason:-the setup script stopped early}"
 	fi
+	if [ -n "$raised_shares" ]; then swap "$shares" 10001 1024; fi
+	if [ -n "$raised_weight" ]; then swap "$weight" 1001 100; fi
 	rm -f "$work/output" "$work/conns"
 	# ogvm unplugs the stick when it sees the result, and systemd then kills
 	# the USB service if it is still running. So report once it has ended.

@@ -284,7 +284,7 @@ refusal() {
 	printf '%s' "$snap" | jq -e '.state == "running" and .provisioning_state == "failed"' >/dev/null
 }
 wait_for "$LIMIT" "the refusal" refusal
-logged "the firmware refused the startup config" || fail "the failure was not the firmware's refusal"
+logged "provisioning failed: applying the startup config: " || fail "the failure was not the firmware's refusal"
 node og1 ogvm show | grep -q "^Provisioning *failed: .*create a new VM" || fail "ogvm show does not report failure"
 wait_for 120 "the login prompt on the console" console_shows 'og1 login:'
 id=$(identity) refused=$(field .run_id)
