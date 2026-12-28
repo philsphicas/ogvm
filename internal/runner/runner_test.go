@@ -933,6 +933,22 @@ func TestProvisioningState(t *testing.T) {
 	}
 }
 
+func TestSetupAdvice(t *testing.T) {
+	// The forms of an empty error, which may come with a real reason.
+	for failure, busy := range map[string]bool{
+		"setting the hostname: error={}": true,
+		"applying the startup config: ogshared.rest_exceptions.RestStatusError: {'error': {}}": true,
+		`applying the startup config: {; "error": {}; }`:                                       true,
+		"applying the startup config: * Push on record 1 in the supplied list failed; *   error={}; " +
+			"* Push on record 2 in the supplied list failed; *   Invalid value for port": true,
+		"applying the startup config: Invalid value for enabled": false,
+	} {
+		if got := setupAdvice(failure); strings.Contains(got, "CPU to spare") != busy || !strings.Contains(got, "correct the settings") {
+			t.Errorf("%s: %s", failure, got)
+		}
+	}
+}
+
 func TestHeartbeatStopsBeforeTheLastStatus(t *testing.T) {
 	saved := heartbeatEvery
 	heartbeatEvery = 10 * time.Millisecond

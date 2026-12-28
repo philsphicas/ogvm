@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/config"
@@ -227,9 +228,22 @@ func (r *runner) setupReply(m *machine, started <-chan struct{}, res provision.R
 	default:
 	}
 	if res.Failure != "" {
-		res.Failure += "; correct the settings and create a new VM"
+		res.Failure += setupAdvice(res.Failure)
 	}
 	return r.finishSetup(m, res.Factory, res.Failure)
+}
+
+// emptyError matches an error without a reason as ogcli shows it, such as
+// error={}, {'error': {}} or, from a JSON config, "error": {}. The firmware's
+// REST service can give one when a change takes too long on a busy host.
+var emptyError = regexp.MustCompile(`error['"]?(=|: ?)\{\}`)
+
+// setupAdvice says what to do about the setup script's failure.
+func setupAdvice(failure string) string {
+	if emptyError.MatchString(failure) {
+		return "; an empty error can mean that it took too long on a busy host: create a new VM with CPU to spare, or correct the settings if there is another reason"
+	}
+	return "; correct the settings and create a new VM"
 }
 
 func (r *runner) finishSetup(m *machine, factory bool, failure string) error {

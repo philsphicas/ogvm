@@ -92,7 +92,7 @@ exec "$@"
 		for _, service := range []string{"", "ztp-over-usb@sda.service", "broken.service", "full.service"} {
 			t.Run(stop+" "+service, func(t *testing.T) {
 				dir := t.TempDir()
-				sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./").Replace(script)
+				sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./", "/sys/fs/cgroup/", "./cgroup/").Replace(script)
 				sh += `
 ogcli() {
 	[ "$service" != full.service ] || mkdir "$work/result"
@@ -100,14 +100,14 @@ ogcli() {
 	` + stop + `
 }
 begin ogvm-test
-run 'the firmware refused the startup config' ogcli --no-color import ./startup-config.cfg
+run 'applying the startup config' ogcli --no-color import ./startup-config.cfg
 finish
 `
 				_, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", service)
 				if (err != nil) != (stop == "return 1") {
 					t.Fatalf("script: %v", err)
 				}
-				const console = "\nogvm-test started\n\nogvm-test failed the firmware refused the startup config: Invalid value for enabled\n"
+				const console = "\nogvm-test started\n\nogvm-test failed applying the startup config: Invalid value for enabled\n"
 				got, err := os.ReadFile(filepath.Join(dir, "console"))
 				if err != nil || string(got) != console {
 					t.Fatalf("console: %q, %v", got, err)
@@ -123,6 +123,60 @@ finish
 					t.Fatalf("work directory left behind: %v", err)
 				}
 			})
+		}
+	}
+}
+
+func TestReport(t *testing.T) {
+	// The reason leaves out ogcli's help and, of a Python traceback, all but
+	// the exception. Until the result, ogconfig-srv.service has more CPU
+	// weight where it had the default, and only that is put back.
+	shares := filepath.Join("cgroup", "cpu", "system.slice", "ogconfig-srv.service", "cpu.shares")
+	weight := filepath.Join("cgroup", "system.slice", "ogconfig-srv.service", "cpu.weight")
+	const help = "Type 'ogcli help system/hostname' for examples specific to this entity.\n"
+	// How ogcli import crashes, shortened.
+	const crash = "running import\nTraceback (most recent call last):\n" +
+		"  File \"/usr/bin/ogcli\", line 3, in <module>\n    exit(ogcli.main())\n         ^^^^^^^^^^^^\n"
+	const exception = "ogshared.rest_exceptions.RestStatusError: {'error': {}}"
+	for i, tc := range []struct {
+		shares, weight, output, reason, during string
+	}{
+		{"1024", "100", "  error={}\n" + help, "error={}", "10001\n1001\n"},
+		{"10001", "50", "Invalid value for hostname\n" + help, "Invalid value for hostname", "10001\n50\n"},
+		// Also where CRs leave blank lines in the traceback.
+		{"1024", "100", strings.ReplaceAll(crash+exception+"\n", "\n", "\r\n"), exception, "10001\n1001\n"},
+	} {
+		dir := t.TempDir()
+		for path, value := range map[string]string{shares: tc.shares + "\n", weight: tc.weight + "\n", "ogcli.out": tc.output} {
+			if err := os.MkdirAll(filepath.Join(dir, filepath.Dir(path)), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, path), []byte(value), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./", "/sys/fs/cgroup/", "./cgroup/").Replace(script) + `
+ogcli() {
+	cat "$shares" "$weight" >weights
+	cat ogcli.out >&2
+	return 1
+}
+begin ogvm-test
+run 'setting the hostname' ogcli update system/hostname 'hostname="og1"'
+finish
+`
+		if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err == nil {
+			t.Fatal("script succeeded")
+		}
+		for path, want := range map[string]string{
+			"console": "\nogvm-test started\n\nogvm-test failed setting the hostname: " + tc.reason + "\n",
+			"weights": tc.during,
+			shares:    tc.shares + "\n",
+			weight:    tc.weight + "\n",
+		} {
+			if got, err := os.ReadFile(filepath.Join(dir, path)); err != nil || string(got) != want {
+				t.Errorf("case %d: %s: %q, %v; want %q", i, path, got, err, want)
+			}
 		}
 	}
 }

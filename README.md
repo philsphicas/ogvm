@@ -303,14 +303,16 @@ discards anything changed on the old disk, for example over a lab link. So befor
 change anything, wait until ogvm says how to sign in, in its log or
 [in `status.json`](#waiting-for-a-vm).
 
-On a busy host, the Opengear may take a while to run the script. ogvm logs a
-warning after two minutes and waits up to ten minutes for it to start. If setup
-**fails**, `docker logs` and `ogvm show` say why. The VM keeps running if the
-Opengear reports an error. If no result comes back in time, ogvm restarts the
-Opengear without the stick to stop any script still running. Either way, you can
-use the [console](#the-console), but ogvm doesn't open the web and SSH ports or
-retry a partly applied configuration. [Create a new VM](#keeping-a-vm) after
-correcting the settings, or with CPU to spare if setup timed out.
+On a busy host, the Opengear may take a while to run the script, so the script gives
+itself and the Opengear's configuration service about ten times the default CPU weight.
+ogvm logs a warning after two minutes and waits up to ten minutes for the script to
+start. If setup **fails**, `docker logs` and `ogvm show` say why. The VM keeps
+running if the Opengear reports an error. If no result comes back in time, ogvm
+restarts the Opengear without the stick to stop any script still running. Either way,
+you can use the [console](#the-console), but ogvm doesn't open the web and SSH ports or
+retry a partly applied configuration. [Create a new VM](#keeping-a-vm) after correcting
+the settings, or with CPU to spare if setup timed out or the Opengear reported an empty
+error (`error={}`).
 
 VMs that finished setup with 0.3.2 keep their settings. Finish an interrupted 0.3.2
 setup with that version before upgrading, or create a new VM. A VM made with this

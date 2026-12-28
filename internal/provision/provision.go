@@ -66,7 +66,7 @@ func Make(ctx context.Context, work, path, id string, m model.Model, s config.Se
 		if err := write("startup-config.cfg", string(startup)); err != nil {
 			return err
 		}
-		sh.WriteString("run 'the firmware refused the startup config' ogcli --no-color import ./startup-config.cfg\n")
+		sh.WriteString("run 'applying the startup config' ogcli --no-color import ./startup-config.cfg\n")
 	}
 	sh.WriteString("finish\n")
 	if err := write("setup.sh", sh.String()); err != nil {
