@@ -680,8 +680,11 @@ can wait on it rather than on ogvm's log messages, which are for people and may 
 `ogvm show --json` prints it. For example, to check for the web GUI's listener:
 
 ```sh
-docker exec og1 ogvm show --json | jq -e '.state == "running" and .access.https == 443'
+docker exec og1 ogvm show --json | jq -se 'any(.state == "running" and .access.https == 443)'
 ```
+
+Keep `-s` and `any` in conditions of your own: in the first moments, ogvm has no status
+yet, and jq 1.6 with `-e` alone takes the empty answer for a yes.
 
 A waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
 The runner replaces it atomically whenever something in it changes. Within its
