@@ -40,8 +40,9 @@ then asks you to choose a new password. For SSH: `ssh -p 2222 root@localhost`.
 
 **Keep others out.** Anyone who can reach this computer can reach these ports, and sign in
 with `default` until you change it. To publish them on this computer only, write
-`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead. Or have ogvm set a password of your
-own before it opens the ports: add `-e OGVM_ROOT_PASSWORD='...'` before the image name.
+`-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead (before Docker 28, others on the
+same network can still reach them). Or have ogvm set a password of your own before it
+opens the ports: add `-e OGVM_ROOT_PASSWORD='...'` before the image name.
 
 **Stop and start:**
 
@@ -594,11 +595,14 @@ is a sparse 2 GiB ext4 image in the VM directory.
 
 ## Keeping a VM
 
-ogvm keeps the VM in `/data`, and what is there decides how long the VM lasts:
+ogvm keeps the VM in `/data` (or in `OGVM_DIR`, if set), and what is there decides how
+long the VM lasts:
 
 - **Nothing mounted at `/data`:** the VM is kept in the container. It lasts through
   `docker stop`, `docker start` and `docker restart`, and removing the container
-  (`docker rm`, or `containerlab destroy`) deletes it. A new container starts a new VM.
+  (`docker rm`, or `containerlab destroy`) deletes it. So does `docker compose up -d` when
+  it replaces the container because the service has changed, even if only `OGVM_MEMORY` has.
+  A new container starts a new VM.
 - **A volume or a folder mounted at `/data`:** the VM is kept there, outside the
   container. A new container with the same mount continues the same VM, with the same
   identity, without repeating first-boot provisioning:
@@ -679,8 +683,11 @@ can wait on it rather than on ogvm's log messages, which are for people and may 
 `ogvm show --json` prints it. For example, to check for the web GUI's listener:
 
 ```sh
-docker exec og1 ogvm show --json | jq -e '.state == "running" and .access.https == 443'
+docker exec og1 ogvm show --json | jq -se 'any(.state == "running" and .access.https == 443)'
 ```
+
+Keep `-s` and `any` in conditions of your own: in the first moments, ogvm has no status
+yet, and jq 1.6 with `-e` alone takes the empty answer for a yes.
 
 A waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
 The runner replaces it atomically whenever something in it changes. Within its

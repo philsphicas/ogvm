@@ -4,6 +4,65 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.4.0
+
+**Trying out an Opengear now takes one command.** In the folder with the firmware, run this with the name of your file:
+
+```sh
+docker run -d --name og1 -p 8443:443 -p 2222:22 --device /dev/kvm \
+  -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
+  ghcr.io/philsphicas/ogvm:0.4.0
+```
+
+After about 3 minutes (longer on a busy computer), the web GUI is at `https://localhost:8443`, and `ssh -p 2222 root@localhost` works too. Sign in as `root` with the password `default`, and the Opengear asks you for a new one. Until then, anyone who can reach your computer can sign in like this too; the [quick start](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#quick-start) says how to prevent that.
+
+ogvm now offers the web GUI and SSH on ports 443 and 22 of the container, so `-p` is enough to reach them. `OGVM_FIRMWARE` and `OGVM_MODEL` are no longer needed: ogvm finds the firmware at `/firmware.raucb` or in the folder `/firmware`, and creates the largest model for it, here an OM2248-10G. With a CM81xx file, you get a CM8148-10G and can leave out `--device /dev/kvm`.
+
+**A new Opengear now stays as it comes from the factory,** except for what you set. Until now, ogvm changed root's password to `Opengear1` and set a hostname. Now, as on a physical Opengear, you sign in with the factory password and have to choose a new one at once, so the publicly known password doesn't stay in use. You can set the password, hostname, static addresses and startup config independently of each other, so a startup config no longer needs a password. The Opengear gets them from a virtual USB stick, which is [Opengear's own way](https://resources.opengear.com/om/manuals/24.11.3/Content/Initial_Provisioning_via_USB_Key.htm) of setting up a new device. See [First boot](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#first-boot).
+
+**Deleting a container now deletes the Opengear in it,** unless you keep it in a volume or folder, usually mounted at `/data`. Until now, Docker put the Opengear into a volume with a random name, which stayed behind. Stopping and starting the container still keeps it. See [Keeping a VM](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm).
+
+**ogvm now comes only as a container image,** no longer also as a separate program.
+
+### Also new
+
+- You can try out your own setup script for a new Opengear, as you would on a physical one: mount a folder with the files for the USB stick at `/usb`. ogvm can't tell when your script has finished, so wait for it before you sign in, even if the web GUI answers and ogvm already says how to sign in. Keep the ports private until the password is changed. See [Your own USB stick](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#your-own-usb-stick).
+- The README shows how to build an image with a VM that has already finished its first boot. In a test with an OM2248-10G, the web GUI of a container from such an image answered after about 70 seconds instead of about 3 minutes. These containers don't need the firmware file. See [Golden images](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#golden-images).
+- You can mount an image that holds only the firmware, without building anything. This worked with Docker Engine 29, but not with 27. See [Mounting an image directly](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#mounting-an-image-directly).
+
+### Fixed
+
+- If a new Opengear was stopped during its first boot, it could get stuck and restart again and again. A VM created with 0.4.0 starts over from scratch instead if it was stopped before its first login prompt or during ogvm's setup ([#106](https://github.com/philsphicas/ogvm/pull/106)).
+
+### Before you upgrade
+
+**Coming from a version before 0.3.0?** Then please read "Before you upgrade" in the [notes of 0.3.0](https://github.com/philsphicas/ogvm/releases/tag/v0.3.0) first.
+
+**Existing VMs keep their settings.** But if the first setup of a VM isn't finished yet, for example because it was interrupted, finish it with your old version before you upgrade.
+
+**New VMs no longer get the password `Opengear1`, or a hostname from their container or containerlab node.** If your labs or scripts rely on that, set `OGVM_ROOT_PASSWORD` or `OGVM_HOSTNAME`. Also:
+
+- **Scripts that wait for a new VM:** if you set nothing for its first boot, `provisioning_state` never becomes `complete`, which the README of 0.3.2 suggested waiting for. [Wait for `login`](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#waiting-for-a-vm) instead, for example with `docker exec og1 ogvm show --json | jq -se 'any(.login and .provisioning_state != "failed")'`. If `provisioning_state` is `failed`, stop waiting: then ogvm only offers the console.
+- **An empty `OGVM_ROOT_PASSWORD=`** no longer turns off the other settings.
+- **If the setup fails,** fix the cause and create a new VM. Restarting the old one no longer repeats the setup, even with a corrected startup config.
+
+**Labs in containerlab need no other changes,** as long as their nodes run privileged and as root, which is containerlab's default. All ports of an Opengear stay free for its cables, and you reach it as before. Our example labs no longer mount a folder at `/data`, so `containerlab destroy` deletes their Opengears.
+
+**All other containers now offer the web GUI and SSH on their ports 443 and 22,** also for an existing VM, unless you run them without `--user` and with either `--privileged` or both `NET_ADMIN` and `/dev/net/tun`. Other containers on the same Docker network can reach these ports even without `-p`. So if the root password is still `Opengear1` or `default`, change it before you upgrade. New VMs have the password `default` until someone changes it, unless you set another one.
+
+**Scripts that check a lab cable** should test `wired` too, because the private network for the web GUI also counts as `linked`.
+
+Whether your VM continues in a new container depends on how you ran it (if you have set `OGVM_DIR`, that folder counts instead of `/data`):
+
+- **With a volume or folder at `/data`:** it continues, as before, if the new container has the same mounts.
+- **With `docker run`, but nothing mounted at `/data`:** a new container gets a new VM, as before. To keep the old VM, [copy it out of its container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) before you delete that.
+- **With Docker Compose, but nothing mounted at `/data`:** until now, Compose passed the VM on when it replaced the container. With 0.4.0, the new container gets a new VM. So before you change the version, copy the old VM in the same way into a folder next to your `compose.yaml` (`docker compose ps -a` shows the container's name), and add it to the service's `volumes`, for example `./og1-data:/data`. Without a mount, `docker compose up -d` deletes the VM for good whenever it replaces a container of 0.4.0, for example after a change to `OGVM_MEMORY`.
+- **With the separate program:** run the container image with the VM's folder at `/data`. The folder and everything in it must belong to UID 1000. To keep using its serial ports there, add `-e OGVM_CONSOLES=/data/consoles`. To reach the web GUI and SSH, use `-p 127.0.0.1:8443:443 -p 127.0.0.1:2222:22` instead of `OGVM_NETn_LINK`. The Opengear itself can't reach anything that way; for that and for other links, see [Links in the container](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#links-in-the-container).
+
+**If you have already upgraded and got a new VM,** the old one is probably still in one of the volumes that `docker volume ls -f dangling=true` lists (`docker volume prune` would delete it). `docker run --rm -v NAME:/data ghcr.io/philsphicas/ogvm:0.4.0 show` tells you which VM a volume holds, and a new container with `-v NAME:/data` continues it. If you had set `OGVM_DIR` to a folder under `/data`, both commands need it too (`-e OGVM_DIR=...`), or they don't find the VM.
+
+**Going back to 0.3.2:** a VM in a volume or folder continues if the container of 0.3.2 has the same mounts and settings. A VM created with 0.4.0 can go back once ogvm has said how to sign in, but not if its setup failed. If 0.4.0 keeps the VM in its container, [copy it out](https://github.com/philsphicas/ogvm/blob/v0.4.0/README.md#keeping-a-vm) first. If the root password is still `default`, change it before you go back: 0.3.2 can say that it's set even then.
+
 ## 0.3.2
 
 **Several CM8100 VMs that share too few CPUs, or one VM on a single CPU, restart much faster and run commands much faster.** Too few means that the host has fewer CPUs for them than they have virtual CPUs together; by default, each VM has two. The virtual CPUs of a VM often wait for each other. Until now, a waiting one kept a host CPU busy, even if the other one needed it to go on. Now, after a very short time, it sleeps for a moment and lets the other one run. With 0.3.1, it took especially long until such a VM could be reached over SSH from another network, because the firmware's connection manager kept exceeding its own time limits. These are the times of CM8148-10G VMs with firmware 26.11.1 and 2 vCPUs each, with both versions on the same host:
