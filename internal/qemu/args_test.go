@@ -229,7 +229,7 @@ func TestArgsCM8100(t *testing.T) {
 	}
 	joined := strings.Join(args, " ")
 	for _, want := range []string{
-		"-machine virt-8.2,highmem=off", "-accel tcg,thread=multi", "-cpu cortex-a15", "-smp 2", "-m 2048",
+		"-machine virt-8.2,highmem=off", "-accel tcg,thread=multi", "-cpu cortex-a15,idiv=off,vfpv4=off", "-smp 2", "-m 2048",
 		"-device virtio-blk-device,drive=osdisk,bus=virtio-mmio-bus.5",
 		"-dtb /data/tmp/machine.dtb -kernel /usr/share/ogvm/kernels/x.zImage -initrd /data/tmp/initrd.cpio -append root=x console=ttyAMA0,115200",
 		"-device tpm-tis-device,tpmdev=tpm0",
@@ -264,7 +264,7 @@ func TestArgsCM8100(t *testing.T) {
 		t.Error("no initramfs was accepted")
 	}
 	if got := strings.Join(testCM8100(t).DumpArgs("/data/tmp/virt.dtb"), " "); got !=
-		"-machine virt-8.2,highmem=off,dumpdtb=/data/tmp/virt.dtb -accel tcg,thread=multi -cpu cortex-a15 -smp 2 -m 2048 -display none -nodefaults" {
+		"-machine virt-8.2,highmem=off,dumpdtb=/data/tmp/virt.dtb -accel tcg,thread=multi -cpu cortex-a15,idiv=off,vfpv4=off -smp 2 -m 2048 -display none -nodefaults" {
 		t.Error(got)
 	}
 }

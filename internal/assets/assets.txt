@@ -8,7 +8,7 @@
 #   manifest lists the SHA256 of every file. Each platform names its build;
 #   they can be the same: then only one of the lines has the URL and SHA256s.
 qemu om2200 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
-qemu cm8100 10.0.16-c7a83a8a9b1a https://github.com/philsphicas/ogvm-qemu/releases/download/v6/ogvm-qemu-10.0.16-c7a83a8a9b1a-linux-x86_64.tar.gz df1f33a1f170754b33d718c23f3eed8905c63acf5a32edf8dadb8a2e700205d4 3d8563bc405b4dc14986d65deaf7f72a9b607363378ef18f9fb5023d50cd9b4d
+qemu cm8100 10.0.16-9f6843670bce https://github.com/philsphicas/ogvm-qemu/releases/download/v7/ogvm-qemu-10.0.16-9f6843670bce-linux-x86_64.tar.gz 1ae101d85df310e87380f2803e31056d516ae8748d6c2e95cf624ab45bdc4430 fa16de07e79955e274e3a7ab9cd47c9e49fed54e9aa0b8e34ad37f4db0845400
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
@@ -25,7 +25,7 @@ bios seabios-vpd-v0.2.0-normalized-smbios https://github.com/philsphicas/seabios
 #   Linux at the firmware kernel's release RELEASE, installed as
 #   kernels/SHA256.zImage. Each boot takes the last line for the firmware
 #   kernel's release.
-kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.6.84-og.zImage aa91843d775220477e69c191da9235432f45df6eba949555784eb2d35ca9032e
-kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.18.33-og.zImage 27a8475b406b3a96c4265bb8433565c485b88ae377c1e16c8d35e47c9c522ab4
-kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.6.142-og.zImage 316ba6f14077dac75e79a9a0ee70b3d36b008fb132f4c43d7c6e552c0b126ea0
-kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v5/cm8100-6.18.57-og.zImage cfca5b632ce13c7e3e969ab6d04fae8b4f0830d3a610f7b4ef8d7d9b82eee4fa
+kernel 6.6.84-og https://github.com/philsphicas/ogvm-kernels/releases/download/v6/cm8100-6.6.84-og.zImage 7b3c5ad890eba53d674dd569b4f9d25e64ce68e3b85176e64b042da20a5c6b79
+kernel 6.18.33-og https://github.com/philsphicas/ogvm-kernels/releases/download/v6/cm8100-6.18.33-og.zImage 325f259ccf0daf99387937190bddf146affcc1dbb74fa489282222696bc5e13e
+kernel 6.6.142-og https://github.com/philsphicas/ogvm-kernels/releases/download/v6/cm8100-6.6.142-og.zImage e8b780a93cd889fd9bff24cbdc653d483655d5c2668aec8bd2342b3a56989b9f
+kernel 6.18.57-og https://github.com/philsphicas/ogvm-kernels/releases/download/v6/cm8100-6.18.57-og.zImage 5f7f002b3b77c008c19a42b153c30954377866bccf7e56edebd1567aefb0aa52

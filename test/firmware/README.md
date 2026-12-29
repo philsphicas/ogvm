@@ -101,7 +101,9 @@ and command line with `status.json` and `ogvm show`. The x86 kernels have
 different release suffixes. On the CM8148-10G the two carriers name
 different pinned releases. The running kernel and the hash in `vm.json`
 must match the right pin before the upgrade, on the new slot's first boot,
-after a guest reboot and after a container restart.
+after a guest reboot and after a container restart. Each time, the guest
+must randomize memory maps and report VFPv3 and NEON, but not VFPv4 or
+integer divide in ARM or Thumb mode.
 
 The tests stop an active transfer after the guest has received a partial file,
 interrupt a partial write, and stop the new slot at two separate checkpoints:

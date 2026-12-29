@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -76,6 +77,14 @@ func (g guest) checkBoot(t *testing.T, s *vmdir.Status, slot, version string) ne
 	release := lines[2]
 	vm := g.metadata(t)
 	if vm.Model == "CM8148-10G" {
+		if got := command(t, c, "cat /proc/sys/kernel/randomize_va_space"); got != "1" {
+			t.Fatalf("randomize_va_space = %s, want 1", got)
+		}
+		features := strings.Fields(command(t, c, "grep '^Features' /proc/cpuinfo"))
+		if !slices.Contains(features, "vfpv3") || !slices.Contains(features, "neon") ||
+			slices.Contains(features, "vfpv4") || slices.Contains(features, "idiva") || slices.Contains(features, "idivt") {
+			t.Fatalf("unexpected ARM CPU features: %v", features)
+		}
 		pins := assets.Pinned()
 		releases := pins.KernelReleases()
 		if len(releases) < 2 {

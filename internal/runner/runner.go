@@ -769,9 +769,9 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		m.links.Close()
 	}()
-	// Any QEMU build runs the VM: its machine type fixes the hardware the
-	// guest sees. The BIOS is the VM's own, which the firmware's disk keys
-	// are sealed against.
+	// Use this ogvm's QEMU even for an existing VM: the previous build
+	// may not support this ogvm's CPU options. The BIOS is the VM's own,
+	// which the firmware's disk keys are sealed against.
 	m.qemuBuild = pinnedAssets().CurrentQEMU(m.model.Platform)
 	if m.qemu, err = r.store.QEMU(m.qemuBuild.ID, m.qemuBuild.ManifestSHA256); err != nil {
 		return err

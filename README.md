@@ -822,16 +822,16 @@ as its [startup config](#startup-config).
 
 Differences from the hardware:
 
-- A Cortex-A15 rather than a Cortex-A9.
+- The CPU is a Cortex-A15, not the CM8148's Cortex-A9. In `/proc/cpuinfo`, programs see
+  part `0xc0f`, revision 0, rather than `0xc09`, revision 1, and two extra features,
+  `lpae` and `evtstrm`. As on the Cortex-A9, the integer divide instructions (`SDIV`
+  and `UDIV`) and VFPv4 are absent.
 - The switch isn't emulated: `net1` and `net2` are separate ports, and the switch's
   internal uplink (`sw0`) leads nowhere.
 - The USB console ports and cellular modems aren't emulated.
-- A single program has 1,776 MiB of address space rather than 3,056: the ogvm kernel gives up
-  the rest to run faster.
-- To boot faster, the guest runs without CPU vulnerability mitigations and without
-  address space randomization of its processes' memory maps (`mitigations=off
-  norandmaps`). These protect the guest's processes from each other and from exploits
-  over the network, not the host; keep CM8100 VMs off untrusted networks.
+- The guest randomizes programs' memory maps as the hardware does, but boots without
+  CPU vulnerability mitigations (`mitigations=off`) for speed. These protect the guest,
+  not the host; keep CM8100 VMs off untrusted networks.
 
 ## Firmware upgrades
 
@@ -1045,8 +1045,9 @@ for each release of the firmware's own kernel, in `/usr/share/ogvm`, a read-only
 that ogvm checks against the SHA256s pinned in
 [`internal/assets/assets.txt`](internal/assets/assets.txt) before each run. Every VM runs
 on the image's QEMU for its platform and, on a CM8100, boots the image's kernel for its
-firmware kernel's release, whatever it used before: the versioned machine types (`pc-q35-8.2`,
-`virt-8.2,highmem=off`) fix the hardware the guest sees, and nothing measures the kernel.
+firmware kernel's release, whatever it used before. The machine types (`pc-q35-8.2`,
+`virt-8.2,highmem=off`) stay the same, but the CPU features can change. `OGVM_ASSETS`
+selects a store, not a QEMU build: it must have the image's build for the VM's platform.
 An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-bios)).
 `vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
 boot on another QEMU build or kernel logs it.
@@ -1160,7 +1161,8 @@ all 48 serial ports by loopback, a restart with the same VM and an upgrade.
 On both models it checks carrier and ping as links come and go and after a
 guest reboot. In containers that cannot wire links it checks forwarding through
 Docker's published ports 443 and 22, using TCP echo rather than HTTPS or SSH. On the
-CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
+CM8148-10G the upgrade must switch to the ogvm kernel for the new release. It checks
+the CPU features and address randomization before and after the upgrade.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.

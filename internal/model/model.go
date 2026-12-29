@@ -110,10 +110,13 @@ var specs = map[Platform]Spec{
 	// with what the guest writes. Disks made by ogvm 0.4.0 and older have
 	// 8 GiB, and rootfs partitions of 3145728 sectors; they stay as they
 	// are. Once a disk is made, ogvm uses only its boot partition, which is
-	// the same on both. Without highmem, a 32-bit guest has at most 3 GiB.
+	// the same on both. With QEMU's highmem=off, virt fits at most 3 GiB
+	// of RAM below the 4 GiB boundary.
 	CM8100: {
 		Compatible: "opengear-ogarmada", DefaultModel: "CM8148-10G",
-		Machine: "virt-8.2,highmem=off", CPU: "cortex-a15", Accel: "tcg,thread=multi",
+		// virt cannot use the hardware's Cortex-A9. Turn off integer
+		// divide and VFPv4 so programs that need them fail here too.
+		Machine: "virt-8.2,highmem=off", CPU: "cortex-a15,idiv=off,vfpv4=off", Accel: "tcg,thread=multi",
 		Emulator: "qemu-system-arm", TPMDevice: "tpm-tis-device", Console: "ttyAMA0,115200",
 		// The ogvm kernel has every firmware module built in, and the
 		// firmware's modules, built for its own kernel, must never load
@@ -125,15 +128,14 @@ var specs = map[Platform]Spec{
 		// Emulation is slow: units get ten minutes to start, and
 		// devices ten minutes to appear, not 90 seconds (on a busy host,
 		// udev can still be naming the serial ports minutes after systemd
-		// starts waiting for the TPM). CPU vulnerability mitigations and mmap
-		// randomization, which only guard the guest against itself, cost
-		// emulated boots about 40% of their time. Kernel messages carry
-		// their time, as on OM2200, so that ogvm tells them apart from the
-		// firmware's output.
+		// starts waiting for the TPM). Disable CPU vulnerability mitigations
+		// for speed, but keep the hardware's address randomization.
+		// Kernel messages carry their time, as on OM2200, so that ogvm
+		// tells them apart from the firmware's output.
 		KernelOptions: "sysctl.kernel.modules_disabled=1 sysctl.kernel.modprobe=/dev/null " +
 			"systemd.mask=systemd-modules-load.service " +
 			"systemd.default_timeout_start_sec=600 systemd.default_device_timeout_sec=600 " +
-			"mitigations=off norandmaps printk.time=1",
+			"mitigations=off printk.time=1",
 		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
 		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
 		DiskBytes:       cm8100DiskBytes,
