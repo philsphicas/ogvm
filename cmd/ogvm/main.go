@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"slices"
 	"strings"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/assets"
 	"github.com/philsphicas/ogvm/internal/config"
 	"github.com/philsphicas/ogvm/internal/console"
+	"github.com/philsphicas/ogvm/internal/disk"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/runner"
 	"github.com/philsphicas/ogvm/internal/serial"
@@ -324,6 +326,9 @@ func show(out io.Writer, dir string) error {
 	if modelErr == nil {
 		row("Resources", "%s", resources(vm, m.Spec(), status, status != nil && status.Alive()))
 	}
+	if size, err := disk.Size(filepath.Join(dir, vmdir.DiskFile)); err == nil {
+		row("Disk", "%s", diskSize(size, m.Spec()))
+	}
 	if status == nil {
 		row("State", "never run")
 		return nil
@@ -478,6 +483,23 @@ func short(sum string) string {
 		return sum[:12]
 	}
 	return sum
+}
+
+// diskSize describes a disk of size bytes on spec's platform.
+func diskSize(size int64, spec model.Spec) string {
+	text := gibibytes(size)
+	if spec.LegacyDiskBytes != 0 && size == spec.LegacyDiskBytes {
+		text += fmt.Sprintf(", from ogvm 0.4.0 or older (a new VM gets %s)", gibibytes(spec.DiskBytes))
+	}
+	return text
+}
+
+// gibibytes writes a size in GiB, with two decimals unless it is whole.
+func gibibytes(bytes int64) string {
+	if bytes%(1<<30) == 0 {
+		return fmt.Sprintf("%d GiB", bytes>>30)
+	}
+	return fmt.Sprintf("%.2f GiB", float64(bytes)/(1<<30))
 }
 
 // checkable reports whether this process can tell whether the runner that
