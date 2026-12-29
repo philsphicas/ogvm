@@ -30,6 +30,9 @@ import (
 // signed.
 const Options = "root=PARTLABEL=rootfs quiet"
 
+// Version is the firmware of both slots, as on a newly built disk.
+const Version = "1.0.0"
+
 // Slots are the firmware's boot slots.
 var Slots = []string{"platypus_0", "platypus_1"}
 
@@ -72,8 +75,8 @@ func SlotDisk(t *testing.T, dir string, env map[string]string, blockSize int) (s
 	for _, slot := range Slots {
 		kernel := []byte("the kernel of " + slot)
 		files[slot+".bin"], files[slot+".bin.sig"], files[slot+".bin.cmdline.sig"] = kernel, sign(kernel), sign([]byte(Options))
-		files["loader/entries/"+slot+".conf"] = fmt.Appendf(nil, "title Opengear\nversion 1.0.%c\nlinux %s.bin\noptions %s\n",
-			slot[len(slot)-1], slot, Options)
+		files["loader/entries/"+slot+".conf"] = fmt.Appendf(nil, "title Opengear\nversion %s\nlinux %s.bin\noptions %s\n",
+			Version, slot, Options)
 	}
 	return build(t, dir, files, blockSize), cert
 }

@@ -204,7 +204,8 @@ func TestBootTransaction(t *testing.T) {
 			}
 			// Prepare chose the slot, checked and copied its kernel, recorded
 			// the attempt, then the slot's trial in the environment.
-			if s.Slot != tc.slot || !strings.HasPrefix(s.Options, testOptions+" rauc.slot="+tc.slot) {
+			// Neither a new VM nor an upgrade trial is a fall back.
+			if s.Slot != tc.slot || s.FallbackToNew || !strings.HasPrefix(s.Options, testOptions+" rauc.slot="+tc.slot) {
 				t.Fatalf("selection %+v", s)
 			}
 			if kernel, err := os.ReadFile(s.Kernel); err != nil || string(kernel) != "the kernel of "+tc.slot {
@@ -240,7 +241,8 @@ func TestBootTransaction(t *testing.T) {
 			}
 			// And the next boot picks the slot the environment says.
 			next, err := Prepare(ctx, diskPath, rundir, cert, "ttyS0,115200", tools)
-			if err != nil || next.Slot != tc.next {
+			// An interrupted upgrade falls back to a slot that booted.
+			if err != nil || next.Slot != tc.next || next.FallbackToNew {
 				t.Fatalf("the next Prepare = %+v, %v", next, err)
 			}
 		})
@@ -254,6 +256,29 @@ func with(env map[string]string, changes ...string) map[string]string {
 		env[changes[i]] = changes[i+1]
 	}
 	return env
+}
+
+func TestEarlyRestartNeedsBothOriginalVersions(t *testing.T) {
+	dir := t.TempDir()
+	path, cert, tools := slotDisk(t, dir, booted)
+	s, err := Prepare(t.Context(), path, dir, cert, "ttyS0,115200", tools)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, versions := range [][2]string{
+		{"2.0.0", disktest.Version}, {disktest.Version, "2.0.0"},
+		{"", disktest.Version}, {disktest.Version, ""},
+	} {
+		other := *s
+		other.Version, other.Other.Version = versions[0], versions[1]
+		got, err := other.UndoEarlyRestart(t.Context(), path, dir, disktest.Version, tools)
+		if err != nil || got != Untouched {
+			t.Fatalf("versions %q: %v, %v", versions, got, err)
+		}
+	}
+	if got, err := s.UndoEarlyRestart(t.Context(), path, dir, disktest.Version, tools); err != nil || got != Undone {
+		t.Fatalf("original versions: %v, %v", got, err)
+	}
 }
 
 func TestRestoreReplacesAGarbledEnvironment(t *testing.T) {
@@ -332,28 +357,38 @@ func TestRecoverInterruptedDuringARecovery(t *testing.T) {
 }
 
 func TestRecoverAfterAPartialWrite(t *testing.T) {
-	// Prepare's write to the disk is several runs of blocks, written in
-	// turn: a runner killed (or a host lost) between two leaves only some
-	// of them written. Each such disk is recovered to the environment
-	// before the attempt.
+	// A runner killed during Prepare leaves an attempt that never
+	// started; one killed undoing a quiet restart leaves a started one.
+	// Either way, recover to the environment before the attempt.
+	t.Run("Prepare", func(t *testing.T) { recoverPartialWrite(t, false) })
+	t.Run("UndoEarlyRestart", func(t *testing.T) { recoverPartialWrite(t, true) })
+}
+
+func recoverPartialWrite(t *testing.T, undo bool) {
 	ctx := context.Background()
 	dir := t.TempDir()
-	diskPath, _, tools := slotDisk(t, dir, booted)
-	original, err := os.ReadFile(diskPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Prepare's change, run by run.
-	work := t.TempDir()
-	v, err := bootView(ctx, diskPath, work, tools)
-	if err != nil {
-		t.Fatal(err)
-	}
+	diskPath, cert, tools := slotDisk(t, dir, booted)
 	previous, err := encodeEnvironment(booted)
 	if err != nil {
 		t.Fatal(err)
 	}
-	block, err := encodeEnvironment(with(booted, "platypus_0_TRY", "1", "platypus_0_BOOTED", "0"))
+	block := previous
+	if undo {
+		if _, err := Prepare(ctx, diskPath, dir, cert, "ttyS0,115200", tools); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		block, err = encodeEnvironment(with(booted, "platypus_0_TRY", "1", "platypus_0_BOOTED", "0"))
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, err := os.ReadFile(diskPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	work := t.TempDir()
+	v, err := bootView(ctx, diskPath, work, tools)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,7 +435,7 @@ func TestRecoverAfterAPartialWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			rundir := t.TempDir()
-			if err := (&Selection{Slot: "platypus_0", previous: previous}).record(rundir, false); err != nil {
+			if err := (&Selection{Slot: "platypus_0", previous: previous}).record(rundir, undo); err != nil {
 				t.Fatal(err)
 			}
 			if _, _, err := Recover(ctx, diskPath, rundir, tools); err != nil {

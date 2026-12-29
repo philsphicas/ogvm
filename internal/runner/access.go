@@ -31,7 +31,7 @@ var listenAccess = func(port int) (net.Listener, error) {
 
 func (m *machine) access() *vmdir.Access {
 	a := &vmdir.Access{Via: m.accessPort, User: "root"}
-	if p := m.vm.Provisioning; p.OptedOut || p.FactoryPassword {
+	if p := m.vm.Provisioning; p.OptedOut || p.FactoryPassword || m.vm.FallbackToNew {
 		a.InitialPassword = "default"
 	}
 	return a

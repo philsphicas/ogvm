@@ -67,6 +67,10 @@ type VM struct {
 	// login prompt, which can come after the slot is marked booted.
 	// Older VMs may already have their local console disabled.
 	AwaitingLogin bool `json:"awaiting_login,omitempty"`
+	// FallbackToNew: the VM once fell back to a slot that had not booted
+	// since it was installed. Later boots, even after an upgrade, need
+	// not have the settings recorded in Provisioning.
+	FallbackToNew bool `json:"fallback_to_new,omitempty"`
 	// TPMInitialized: the software TPM has made its state (TPMStateFile),
 	// which the guest may have sealed its disk keys to. From then on, the
 	// VM cannot run without that state.

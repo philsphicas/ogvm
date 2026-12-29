@@ -318,7 +318,9 @@ func show(out io.Writer, dir string) error {
 		}
 		row("Serial ports", "%s", serialPorts(m.SerialPorts, status, status != nil && status.Alive()))
 	}
-	if vm.Clone != nil && vm.Provisioning.OptedOut {
+	if vm.FallbackToNew {
+		row("Provisioning", "fell back to a slot that had not booted since it was installed; the original settings and root password may not apply")
+	} else if vm.Clone != nil && vm.Provisioning.OptedOut {
 		// A clone made before USB setup could skip the identity change.
 		row("Provisioning", "none (started with the golden image's SSH keys, HTTPS certificate and machine ID)")
 	} else {
@@ -372,7 +374,7 @@ func show(out io.Writer, dir string) error {
 		// As the boot found it: the firmware may have changed it since.
 		row("Other slot", "%s, firmware %s; as boot %d found it, it %s", o.Name, version, status.Boots, o.State)
 	}
-	if status.Provisioning != "" && vm.Provisioning.Failure == "" {
+	if status.Provisioning != "" && vm.Provisioning.Failure == "" && !vm.FallbackToNew {
 		row("This run", "provisioning %s", status.Provisioning)
 	}
 	if status.Access != nil {
