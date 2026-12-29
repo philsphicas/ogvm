@@ -65,18 +65,20 @@ func TestCopyRegular(t *testing.T) {
 func TestWriteAtomic(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "f")
-	for _, content := range []string{"one", "two"} {
-		if err := WriteAtomic(path, []byte(content), 0o640); err != nil {
-			t.Fatal(err)
+	for i, write := range []func(string, []byte, os.FileMode) error{WriteAtomic, Replace} {
+		for _, content := range []string{"one", "two"} {
+			if err := write(path, []byte(content), 0o640); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	data, _ := os.ReadFile(path)
-	info, _ := os.Stat(path)
-	entries, _ := os.ReadDir(dir)
-	if string(data) != "two" || info.Mode().Perm() != 0o640 || len(entries) != 1 {
-		t.Fatalf("%q %v %d entries", data, info.Mode(), len(entries))
-	}
-	if err := WriteAtomic(filepath.Join(dir, "missing", "f"), []byte("x"), 0o600); err == nil || !strings.Contains(err.Error(), "missing") {
-		t.Fatalf("got %v", err)
+		data, _ := os.ReadFile(path)
+		info, _ := os.Stat(path)
+		entries, _ := os.ReadDir(dir)
+		if string(data) != "two" || info.Mode().Perm() != 0o640 || len(entries) != 1 {
+			t.Fatalf("%d: %q %v %d entries", i, data, info.Mode(), len(entries))
+		}
+		if err := write(filepath.Join(dir, "missing", "f"), []byte("x"), 0o600); err == nil || !strings.Contains(err.Error(), "missing") {
+			t.Fatalf("%d: got %v", i, err)
+		}
 	}
 }

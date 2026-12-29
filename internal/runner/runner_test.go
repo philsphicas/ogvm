@@ -41,7 +41,14 @@ func testRunner(t *testing.T, env map[string]string) (*runner, *bytes.Buffer) {
 		t.Fatal(err)
 	}
 	var log bytes.Buffer
-	return &runner{dir: t.TempDir(), env: env, settings: settings, log: &log, node: "og1"}, &log
+	r := &runner{dir: t.TempDir(), env: env, settings: settings, log: &log, node: "og1"}
+	t.Cleanup(func() {
+		// Its heartbeat must not run on into other tests.
+		if r.stopHeartbeat != nil {
+			r.stopHeartbeat()
+		}
+	})
+	return r, &log
 }
 
 func TestResources(t *testing.T) {

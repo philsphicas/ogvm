@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // Open opens path, which must be a regular file (not a symlink, FIFO or
@@ -117,6 +119,20 @@ func CopyRegular(src, dst string, max int64, mode os.FileMode) (sum string, err 
 // WriteAtomic replaces path with data: it writes a temporary file in the same
 // directory, syncs it and renames it over path.
 func WriteAtomic(path string, data []byte, mode os.FileMode) error {
+	if err := replace(path, data, mode, true); err != nil {
+		return err
+	}
+	return SyncDir(filepath.Dir(path))
+}
+
+// Replace is WriteAtomic without the syncs, so that a slow disk hardly holds
+// it up. Readers still see either the old file or the new one, but after a
+// crash of the host, path can be out of date or, rarely, empty.
+func Replace(path string, data []byte, mode os.FileMode) error {
+	return replace(path, data, mode, false)
+}
+
+func replace(path string, data []byte, mode os.FileMode, sync bool) error {
 	temp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".")
 	if err != nil {
 		return err
@@ -127,16 +143,18 @@ func WriteAtomic(path string, data []byte, mode os.FileMode) error {
 	if err == nil {
 		err = temp.Chmod(mode)
 	}
-	if err == nil {
+	if err == nil && sync {
 		err = temp.Sync()
+	} else if err == nil {
+		// This has the disk start on the data now, also through overlayfs,
+		// where sync_file_range does nothing. XFS could otherwise have the
+		// new name on the disk many seconds before the data.
+		_ = unix.Fadvise(int(temp.Fd()), 0, 0, unix.FADV_DONTNEED)
 	}
 	if err := errors.Join(err, temp.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(name, path); err != nil {
-		return err
-	}
-	return SyncDir(filepath.Dir(path))
+	return os.Rename(name, path)
 }
 
 // WriteJSON atomically replaces path with value as indented JSON.

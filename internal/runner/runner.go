@@ -135,7 +135,7 @@ func (r *runner) heartbeat() (stop func()) {
 			}
 		}
 	})
-	return func() { close(done); wg.Wait() }
+	return sync.OnceFunc(func() { close(done); wg.Wait() })
 }
 
 // publishSerial publishes which of ports have a client, and which of those
@@ -170,7 +170,7 @@ func (r *runner) publishLocked(update func(*vmdir.Status)) {
 			r.logf("the copy of the status in %s is kept again", vmdir.StatusCopyDir)
 		}
 		r.copyFailed = copyErr != nil
-		err = vmdir.WriteStatusData(r.dir, data)
+		err = vmdir.WriteStatusData(r.dir, &r.status, data)
 	}
 	switch {
 	case err != nil && !r.publishFailed:

@@ -21,6 +21,7 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 ### Fixed
 
 - If the firmware refuses a startup config, ogvm no longer copies passwords or keys from it into its log, `status.json` and `ogvm show`. The firmware's errors can quote them, for example a password without quotes, or a private SSH key pasted instead of the public one. ogvm now leaves out what may be one, and says where to look in the config. If you have shared the log of such a failed setup, change the password or key. Errors that only mention the word password are no longer left out, and if there are too many errors, ogvm says how many lines are missing.
+- On a slow disk, the status of a running Opengear now stays much more up to date. ogvm waited until the disk had stored each new `status.json`, so scripts that check `updated` could take the Opengear for dead. After a crash of the host, `status.json` can now be out of date or, rarely, empty until the next `ogvm run`.
 
 ### Before you upgrade
 
