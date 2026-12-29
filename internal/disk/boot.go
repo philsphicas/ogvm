@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -897,10 +899,10 @@ func MarkedGood(ctx context.Context, diskPath, rundir, slot string, tools Tools)
 	return v.env[slot+"_BOOTED"] == "1" && v.env[slot+"_TRY"] == "0", nil
 }
 
-// Check makes sure the disk is the VM's qcow2 image of spec's size: a
-// standalone one, or, for a clone (backing is the absolute path of its
-// golden image's disk), an overlay on exactly that image, itself
-// standalone.
+// Check makes sure the disk is the VM's qcow2 image, of one of spec's
+// sizes: a standalone one, or, for a clone (backing is the absolute path of
+// its golden image's disk), an overlay on exactly that image, itself
+// standalone and of the overlay's size.
 func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools, backing string) error {
 	out, err := tool.Run(ctx, nil, 0, tools.QEMUImg, "info", "--output=json", diskPath)
 	if err != nil {
@@ -921,19 +923,44 @@ func Check(ctx context.Context, diskPath string, spec model.Spec, tools Tools, b
 	if err := json.Unmarshal(out, &info); err != nil {
 		return err
 	}
-	if info.Format != "qcow2" || info.Size != spec.DiskBytes || info.Encrypted || info.Specific.Data.DataFile != "" {
-		return fmt.Errorf("%s is not the VM's %d GiB qcow2 disk", diskPath, spec.DiskBytes>>30)
+	sizes := fmt.Sprint(spec.DiskBytes)
+	if spec.LegacyDiskBytes != 0 {
+		sizes += fmt.Sprintf(" or %d", spec.LegacyDiskBytes)
+	}
+	if info.Format != "qcow2" || !spec.DiskSize(info.Size) || info.Encrypted || info.Specific.Data.DataFile != "" {
+		return fmt.Errorf("%s is not the VM's qcow2 disk of %s bytes", diskPath, sizes)
 	}
 	if backing == "" {
 		if info.Backing != "" {
-			return fmt.Errorf("%s is not the VM's standalone %d GiB qcow2 disk: it has the backing file %s", diskPath, spec.DiskBytes>>30, info.Backing)
+			return fmt.Errorf("%s is not the VM's standalone qcow2 disk: it has the backing file %s", diskPath, info.Backing)
 		}
 		return nil
 	}
 	if info.Backing != backing || info.BackingFormat != "qcow2" {
 		return fmt.Errorf("%s is not an overlay on the golden image's disk %s (its backing file is %q, format %q)", diskPath, backing, info.Backing, info.BackingFormat)
 	}
+	// Whichever size the golden image has, its clones have it too.
+	spec.DiskBytes, spec.LegacyDiskBytes = info.Size, 0
 	return Check(ctx, backing, spec, tools, "")
+}
+
+// Size returns the virtual size of the qcow2 disk at diskPath, from its
+// header, without QEMU's tools.
+func Size(diskPath string) (int64, error) {
+	file, err := fsutil.Open(diskPath, math.MaxInt64)
+	if err != nil {
+		return 0, err
+	}
+	defer file.Close()
+	var header struct {
+		Magic [4]byte
+		_     [20]byte // version, backing file and cluster size
+		Size  uint64
+	}
+	if err := binary.Read(file, binary.BigEndian, &header); err != nil || header.Magic != [4]byte{'Q', 'F', 'I', 0xfb} || header.Size > math.MaxInt64 {
+		return 0, fmt.Errorf("%s is not a qcow2 disk", diskPath)
+	}
+	return int64(header.Size), nil
 }
 
 // BootedSlot returns the slot that the boot order of the disk at diskPath
