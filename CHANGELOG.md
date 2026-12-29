@@ -16,6 +16,10 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 
 - `ogvm show` gives the size of the VM's disk.
 
+### Fixed
+
+- If the firmware refuses a startup config, ogvm no longer copies passwords or keys from it into its log, `status.json` and `ogvm show`. The firmware's errors can quote them, for example a password without quotes, or a private SSH key pasted instead of the public one. ogvm now leaves out what may be one, and says where to look in the config. If you have shared the log of such a failed setup, change the password or key. Errors that only mention the word password are no longer left out, and if there are too many errors, ogvm says how many lines are missing.
+
 ### Before you upgrade
 
 **Existing VMs, golden images and clones keep their disk** and work with 0.5.0 as they are: ogvm never resizes a disk, and a clone always has its golden image's size. For the larger disk, create a new VM; it can take over the old one's configuration from `ogcli export` as its [startup config](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#startup-config).

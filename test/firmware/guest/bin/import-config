@@ -29,7 +29,12 @@ fi
 enabled=$(sed -n 's/^  enabled=//p' "$config")
 case "$enabled" in
 	true|false) ;;
-	*) echo 'Error detected during IMPORT operation: expected a boolean'; exit 1 ;;
+	*)
+		# The firmware's ogcli shows lines of the config, too.
+		echo 'Error detected during IMPORT operation: expected a boolean'
+		awk '/_password=/ {printf "%4d | %s\n     | ^^^\n", NR, $0}' "$config"
+		exit 1
+		;;
 esac
 for i in 0 1; do
 	if [ "$i" = 0 ]; then name=root; else name=operator; fi
