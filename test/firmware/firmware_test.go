@@ -124,8 +124,17 @@ func (g guest) dir(t *testing.T) string {
 	}
 	dir := t.TempDir()
 	for _, name := range []string{vmdir.VMFile, vmdir.StatusFile} {
-		// Until the runner writes them, there's nothing to copy.
-		_ = exec.Command("docker", "cp", g.id+":/data/"+name, dir).Run()
+		// The runner replaces them while it runs, and docker cp could then
+		// copy only a part. Until it writes them, there's nothing to copy.
+		path := "/data/" + name
+		data, err := exec.Command("docker", "exec", g.id, "cat", path).Output()
+		if err == nil {
+			if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		} else if docker(t, "inspect", "-f", "{{.State.Running}}", g.id) == "false" {
+			_ = exec.Command("docker", "cp", g.id+":"+path, dir).Run()
+		}
 	}
 	return dir
 }

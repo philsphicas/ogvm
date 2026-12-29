@@ -72,10 +72,14 @@ guest() {
 }
 guest_has() { guest "$1" "$2" "$3" | grep -q -- "$4"; }
 carrier() { [ "$(guest "$1" "$2" cat "/sys/class/net/$3/carrier" 2>/dev/null)" = "$4" ]; }
-# status_json: og1's status snapshot, read from its VM directory in its
-# container, which works while the container is stopped too.
+# status_json: og1's status snapshot, also while its container is stopped.
+# Only then is docker cp safe: ogvm replaces the file while it runs, and
+# docker cp could copy only a part.
 status_json() {
-	json=$(docker cp "clab-$LAB-og1:/data/status.json" - 2>/dev/null | tar -xOf - 2>/dev/null) || return 1
+	json=$(node og1 ogvm show --json 2>/dev/null) || {
+		[ "$(docker inspect -f '{{.State.Running}}' "clab-$LAB-og1" 2>/dev/null)" = false ] || return 1
+		json=$(docker cp "clab-$LAB-og1:/data/status.json" - 2>/dev/null | tar -xOf - 2>/dev/null) || return 1
+	}
 	[ -n "$json" ] && printf '%s\n' "$json"
 }
 # status JQ [RUN]: whether og1's status snapshot satisfies the jq predicate
