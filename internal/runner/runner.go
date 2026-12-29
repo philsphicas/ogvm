@@ -78,6 +78,10 @@ type runner struct {
 	// publishing is false until the directory is known to be ogvm's, so a
 	// refused directory's files are left alone.
 	publishing bool
+	// publishFailed and copyFailed say whether the last update of
+	// status.json, and of its copy in vmdir.StatusCopyDir, failed, so
+	// that a failure is logged once, not at every heartbeat.
+	publishFailed, copyFailed bool
 	// stopHeartbeat stops the heartbeat, once it has started.
 	stopHeartbeat func()
 }
@@ -98,11 +102,15 @@ func (r *runner) publishLast(err error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.publishLocked(func(s *vmdir.Status) {
-		s.State, s.ConnectedPorts, s.UnreachablePorts = vmdir.StateStopped, nil, nil
+		s.State, s.Paused, s.ConnectedPorts, s.UnreachablePorts = vmdir.StateStopped, "", nil, nil
 		if err != nil {
 			s.State, s.Error = vmdir.StateFailed, err.Error()
 		}
 	})
+	if r.publishing && !r.publishFailed {
+		// status.json says it all; otherwise, the copy tells ogvm show.
+		_ = vmdir.RemoveStatusCopy(r.dir)
+	}
 	r.publishing = false
 }
 
@@ -144,15 +152,33 @@ func (r *runner) publish(update func(*vmdir.Status)) {
 	r.publishLocked(update)
 }
 
-// publishLocked is publish, with r.mu held.
+// publishLocked is publish, with r.mu held. It updates a copy of the
+// status in vmdir.StatusCopyDir too, which ogvm show reads while the disk
+// that holds the VM is full.
 func (r *runner) publishLocked(update func(*vmdir.Status)) {
 	update(&r.status)
 	if !r.publishing {
 		return
 	}
-	if err := vmdir.WriteStatus(r.dir, &r.status); err != nil {
-		r.logf("warning: cannot publish the status: %v", err)
+	data, err := vmdir.MarshalStatus(&r.status)
+	if err == nil {
+		copyErr := vmdir.WriteStatusCopy(r.dir, data)
+		switch {
+		case copyErr != nil && !r.copyFailed:
+			r.logf("warning: cannot keep a copy of the status in %s: %v", vmdir.StatusCopyDir, copyErr)
+		case copyErr == nil && r.copyFailed:
+			r.logf("the copy of the status in %s is kept again", vmdir.StatusCopyDir)
+		}
+		r.copyFailed = copyErr != nil
+		err = vmdir.WriteStatusData(r.dir, data)
 	}
+	switch {
+	case err != nil && !r.publishFailed:
+		r.logf("warning: cannot publish the status: %v", err)
+	case err == nil && r.publishFailed:
+		r.logf("the status is published again")
+	}
+	r.publishFailed = err != nil
 }
 
 // Run runs the VM directory o.Dir until the guest powers off or ctx ends
@@ -1136,7 +1162,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		qemu.Stop(children, func(msg string) { r.logf("%s", msg) })
 		if disp != notStarted {
 			// Between boots, or before the run's end.
-			r.publish(func(s *vmdir.Status) { s.State, s.Login = vmdir.StateStarting, "" })
+			r.publish(func(s *vmdir.Status) { s.State, s.Login, s.Paused = vmdir.StateStarting, "", "" })
 		}
 		// Within the container runtime's grace period, after QEMU's stop.
 		if processes != nil && !processes.Close(500*time.Millisecond) {
@@ -1505,6 +1531,15 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	}()
 	var pressAgain <-chan time.Time
 	var consoleLost <-chan time.Time
+	// While the disk that holds the VM is full, QEMU pauses the guest:
+	// what waits for the guest below is held, and spaceFree fires to
+	// check whether there is space again. stoppedAt is when QEMU last
+	// reported that it paused the guest. unsureShown is set while the
+	// status says that QEMU has not yet said why.
+	var pause pauses
+	var spaceFree <-chan time.Time
+	var stoppedAt, lastCont time.Time
+	spaceUnknown, unsureShown := false, false
 	prompt := watch.Prompt
 	limit := setupLimit
 	if !m.spec.KVM() {
@@ -1513,9 +1548,9 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	var deadline, slowUSB <-chan time.Time
 	var observing <-chan struct{}
 	if m.making {
-		deadline = time.After(limit)
+		deadline = pause.after(limit)
 	} else if firstLogin {
-		deadline = time.After(promptWarning)
+		deadline = pause.after(promptWarning)
 	}
 	if m.making || setupID != "" {
 		observing = attached
@@ -1527,11 +1562,77 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 	canLogin := !m.making && !firstLogin
 	var usbBy <-chan time.Time
 	if m.usb != "" && canLogin {
-		usbBy = time.After(promptWarning)
+		usbBy = pause.after(promptWarning)
 	}
 	pendingUSB, noPrompt := m.usb != "", false
 	var access *vmdir.Access
 	ready := false
+	// settle asks QEMU, after it reported a pause or a resumption, whether
+	// it has paused the guest for space, and begins or ends that pause. If
+	// QEMU does not answer, nothing begins or ends: what waits for the
+	// guest stays held, and the next space check asks again. A pause ends
+	// when QEMU says that the guest runs: until then, QEMU may still be
+	// repeating the writes, with the guest not yet running.
+	settle := func() {
+		paused, err := pausedForSpace(call)
+		pause.unsure = err != nil
+		switch {
+		case err != nil:
+			if spaceFree == nil {
+				spaceFree = time.After(spaceCheck)
+			}
+			if !pause.active() && !unsureShown {
+				unsureShown = true
+				text := fmt.Sprintf("since %s: QEMU does not answer, so ogvm cannot tell whether the Opengear is paused", stoppedAt.UTC().Format(time.RFC3339))
+				r.publish(func(s *vmdir.Status) { s.Paused = text })
+			}
+		case paused && !pause.active():
+			unsureShown = false
+			pause.begin(stoppedAt)
+			if spaceFree == nil {
+				spaceFree = time.After(spaceCheck)
+			}
+			r.logf("the disk that holds %s is full, so QEMU has paused the Opengear and kept the writes to its disk that failed. "+
+				"Once 1 GiB is free there, ogvm lets the Opengear go on, trying at most once a minute, and QEMU repeats those writes", r.dir)
+			text := fmt.Sprintf("since %s: the disk that holds %s is full; ogvm lets the Opengear go on once 1 GiB is free there",
+				pause.since.UTC().Format(time.RFC3339), r.dir)
+			r.publish(func(s *vmdir.Status) { s.Paused = text })
+		case !paused && pause.active():
+			d := pause.end(time.Now())
+			spaceFree = nil
+			deadline, slowUSB, usbBy, poweredOff = pause.postpone(deadline, d), pause.postpone(slowUSB, d), pause.postpone(usbBy, d), pause.postpone(poweredOff, d)
+			if !powerOffBy.IsZero() {
+				powerOffBy = powerOffBy.Add(d)
+			}
+			r.logf("%s", resumed(r.dir, m.spec.KVM(), d))
+			r.publish(func(s *vmdir.Status) { s.Paused = "" })
+		case !paused:
+			spaceFree = nil
+			if unsureShown {
+				unsureShown = false
+				r.publish(func(s *vmdir.Status) { s.Paused = "" })
+			}
+		}
+	}
+	// onEvent handles an event from QEMU.
+	onEvent := func(e qemu.Message) {
+		switch e.Event {
+		case "SHUTDOWN":
+			reason, _ = e.Data["reason"].(string)
+		case "STOP":
+			stoppedAt = time.Now()
+			if !pause.active() {
+				settle()
+			}
+		case "RESUME":
+			// If the writes that QEMU repeats fail again, it pauses the
+			// guest again before it runs: the pause goes on. A RESUME
+			// while the guest runs, as when it starts, says nothing new.
+			if pause.active() || pause.unsure {
+				settle()
+			}
+		}
+	}
 	for {
 		// The Opengear gets only one stick at a time. It is safe to plug
 		// in a data-only stick once the setup stick has been removed.
@@ -1581,17 +1682,25 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				r.logf("the Opengear is ready: %s", login)
 			}
 		}
+		// QEMU's events come first: a pause that it reported holds what
+		// waits for the guest, which may have arrived at the same time.
+		select {
+		case e := <-q.Events:
+			onEvent(e)
+			continue
+		default:
+		}
 		// linkErr: setting the carrier failed, which ends the boot.
 		var linkErr error
 		select {
-		case <-started:
+		case <-hold(&pause, started):
 			started, slowUSB = nil, nil
-			deadline = time.After(limit)
+			deadline = pause.after(limit)
 			r.logf(setupStarted)
 			if m.vm.Provisioning.Settings() {
 				r.publish(func(s *vmdir.Status) { s.Provisioning = "running USB setup" })
 			}
-		case res := <-setupResult:
+		case res := <-hold(&pause, setupResult):
 			setupResult, deadline, slowUSB = nil, nil, nil
 			observing, consoleLost = nil, nil
 			// The guest may reset before QEMU replies to device_del.
@@ -1626,10 +1735,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				}
 			}
 			canLogin = true
-		case <-usbBy:
+		case <-hold(&pause, usbBy):
 			r.logf("no console login prompt on this boot; plugging in the USB stick from /usb anyway")
 			noPrompt = true
-		case <-prompt:
+		case <-hold(&pause, prompt):
 			prompt, deadline = nil, nil
 			if m.vm.AwaitingLogin {
 				m.vm.AwaitingLogin = false
@@ -1664,7 +1773,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				}
 				r.logf("first boot: plugged in the setup stick; waiting for the Opengear to run its script")
 				started, setupResult = watch.Started, watch.Result
-				slowUSB, deadline = time.After(stickWarning), time.After(stickTimeout)
+				slowUSB, deadline = pause.after(stickWarning), pause.after(stickTimeout)
 				continue
 			}
 			if !m.making {
@@ -1683,7 +1792,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if !m.spec.KVM() {
 				wait = goldenPowerOffEmulated
 			}
-			powerOffBy, poweredOff = time.Now().Add(wait), time.After(wait)
+			powerOffBy, poweredOff = time.Now().Add(wait), pause.after(wait)
 			press = time.NewTicker(goldenPress)
 			pressAgain = press.C
 		case <-observing:
@@ -1700,10 +1809,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			}
 			setupTimeout = "the console closed before the Opengear reported the USB setup result; create a new VM"
 			return actionStopSetup, sel.Slot, nil
-		case <-slowUSB:
+		case <-hold(&pause, slowUSB):
 			slowUSB = nil
 			r.logf("first boot: still waiting for the Opengear to run the USB setup script; on a busy host it can take several minutes. See %s", serialLog.path)
-		case <-deadline:
+		case <-hold(&pause, deadline):
 			if m.making {
 				return 0, "", fmt.Errorf("making the golden image: timed out waiting for the login prompt; see the serial log %s", serialLog.path)
 			}
@@ -1720,10 +1829,10 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			// already started. Stop it before releasing the console.
 			setupTimeout = message + "; create a new VM with CPU to spare"
 			return actionStopSetup, sel.Slot, nil
-		case <-pressAgain:
+		case <-hold(&pause, pressAgain):
 			// The guest may be shutting down already: QEMU may be gone.
 			_ = pressPower()
-		case <-poweredOff:
+		case <-hold(&pause, poweredOff):
 			select {
 			case <-q.Done():
 				// It shut down in time, at the last moment: handled below.
@@ -1735,10 +1844,38 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case <-ctx.Done():
 			return stop()
 		case e := <-q.Events:
-			if e.Event == "SHUTDOWN" {
-				reason, _ = e.Data["reason"].(string)
+			onEvent(e)
+		case <-spaceFree:
+			spaceFree = time.After(spaceCheck)
+			if pause.unsure {
+				settle()
 			}
-		case <-linksDone:
+			if !pause.active() || pause.unsure {
+				continue
+			}
+			free, err := freeSpace(m.disk)
+			if err != nil && !spaceUnknown {
+				spaceUnknown = true
+				r.logf("warning: cannot check the space on the disk that holds %s (%v), so ogvm tries once a minute to let the Opengear go on", r.dir, err)
+			}
+			space := err == nil && free >= resumeSpace
+			if err != nil {
+				// The first try, a minute after the pause began.
+				space = time.Since(pause.since) >= contAgain
+			}
+			if !space || time.Since(lastCont) < contAgain {
+				continue
+			}
+			lastCont = time.Now()
+			// At QEMU's RESUME, settle ends the pause once QEMU says that
+			// the guest runs.
+			if _, err := call("cont", nil); err != nil {
+				var refused *qemu.Error
+				if errors.As(err, &refused) {
+					r.logf("warning: QEMU did not let the Opengear go on: %v", err)
+				}
+			}
+		case <-hold(&pause, linksDone):
 			// The links are no longer followed, for the rest of the run: as
 			// when the supervisor is gone. Their last states are taken
 			// first.
@@ -1747,7 +1884,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				linkErr = follow()
 				r.lostLinks(m)
 			}
-		case <-linksChanged:
+		case <-hold(&pause, linksChanged):
 			linkErr = follow()
 		case <-tpmDone:
 			tpmDone = nil
@@ -1761,7 +1898,13 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		case <-q.Done():
 			// When QEMU ended, whatever the wait to handle it.
 			exited := q.Ended()
-			m.ran = exited.Sub(began)
+			m.ran = pause.ran(began, exited)
+			if pause.active() && !powerOffBy.IsZero() {
+				// The guest went on and powered off before ogvm heard
+				// that it went on. Its pause, which lasted until QEMU
+				// ended at the most, postpones its time to power off.
+				powerOffBy = powerOffBy.Add(exited.Sub(pause.since))
+			}
 			for len(q.Events) > 0 {
 				if e := <-q.Events; e.Event == "SHUTDOWN" {
 					reason, _ = e.Data["reason"].(string)
@@ -2094,11 +2237,12 @@ func awaitSocket(ctx context.Context, path string, child *qemu.Child) error {
 }
 
 // openQMP connects to QEMU's QMP socket, retrying while it is not yet
-// listening: the socket file exists from bind(), before listen().
+// listening: the socket file exists from bind(), before listen(). Its
+// Events are the guest's shutdown, and its pauses and resumptions.
 func openQMP(ctx context.Context, path, name string) (*qemu.QMP, error) {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
-		q, err := qemu.OpenQMP(ctx, path, name)
+		q, err := qemu.OpenQMP(ctx, path, name, "SHUTDOWN", "STOP", "RESUME")
 		if err == nil || !errors.Is(err, syscall.ECONNREFUSED) || time.Now().After(deadline) {
 			return q, err
 		}

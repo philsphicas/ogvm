@@ -429,6 +429,110 @@ func TestStatusLiveness(t *testing.T) {
 	}
 }
 
+// While status.json cannot be replaced, as when the disk that holds the VM
+// is full, the runner's copy of its status says what it does.
+func TestStatusCopy(t *testing.T) {
+	saved := StatusCopyDir
+	t.Cleanup(func() { StatusCopyDir = saved })
+	StatusCopyDir = t.TempDir()
+	dir := t.TempDir()
+	start, err := ProcessStart(os.Getpid())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Status{RunID: "this run", PID: os.Getpid(), PIDStart: start, BootID: BootID(), PIDNamespace: PIDNamespace(), State: StateRunning,
+		Login: "sign in as root", Access: &Access{Via: "localhost", HTTPS: 443, User: "root"}}
+	if err := WriteStatus(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	copyStatus := func(paused string) {
+		t.Helper()
+		s.Paused = paused
+		data, err := MarshalStatus(s)
+		if err == nil {
+			err = WriteStatusCopy(dir, data)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const paused = "since now: the disk is full"
+	copyStatus(paused)
+	if got, err := ReadStatus(dir); err != nil || got.Paused != paused || got.Login != "" || got.Access != nil {
+		t.Fatalf("a newer copy, paused: %+v, %v", got, err)
+	}
+	if s.Login == "" || s.Access == nil {
+		t.Fatal("MarshalStatus changed the caller's status")
+	}
+	s.Paused = ""
+	if err := WriteStatus(dir, s); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadStatus(dir); err != nil || got.Paused != "" || got.Access == nil {
+		t.Fatalf("a newer status.json: %+v, %v", got, err)
+	}
+	// A copy can outlive its runner: one of another run is not news.
+	s.RunID, s.PID = "the run before", 0
+	copyStatus(paused)
+	if got, err := ReadStatus(dir); err != nil || got.Paused != "" || got.RunID != "this run" {
+		t.Fatalf("a gone runner's copy of another run: %+v, %v", got, err)
+	}
+	// One of this run is the last that its runner saw.
+	s.RunID = "this run"
+	copyStatus(paused)
+	if got, err := ReadStatus(dir); err != nil || got.Paused != paused {
+		t.Fatalf("a gone runner's copy of this run: %+v, %v", got, err)
+	}
+	s.PID = os.Getpid()
+	copyStatus(paused)
+	if err := os.Remove(filepath.Join(dir, StatusFile)); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ReadStatus(dir); err != nil || got.Paused != paused {
+		t.Fatalf("without status.json: %+v, %v", got, err)
+	}
+	if path, _, err := statusCopy(dir); err != nil {
+		t.Fatal(err)
+	} else if os.Geteuid() == 0 {
+		// Anyone can write there.
+		if err := os.Chown(path, 4242, 4242); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := ReadStatus(dir); err == nil {
+			t.Fatalf("another user's copy: %+v", got)
+		}
+		// Unless that user's runner, which need not own dir, wrote
+		// status.json too.
+		s.Paused = ""
+		if err := WriteStatus(dir, s); err != nil {
+			t.Fatal(err)
+		}
+		copyStatus(paused)
+		for _, p := range []string{filepath.Join(dir, StatusFile), path} {
+			if err := os.Chown(p, 4242, 4242); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if got, err := ReadStatus(dir); err != nil || got.Paused != paused {
+			t.Fatalf("the copy of the owner of status.json: %+v, %v", got, err)
+		}
+		if err := os.Remove(filepath.Join(dir, StatusFile)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.PID = 0
+	copyStatus(paused)
+	if got, err := ReadStatus(dir); err == nil {
+		t.Fatalf("an ended runner's copy without status.json: %+v", got)
+	}
+	if err := RemoveStatusCopy(dir); err != nil || RemoveStatusCopy(dir) != nil {
+		t.Fatalf("removing the copy: %v", err)
+	}
+	if entries, err := os.ReadDir(StatusCopyDir); err != nil || len(entries) != 0 {
+		t.Fatalf("left in %s: %v, %v", StatusCopyDir, entries, err)
+	}
+}
+
 func mustJSON(t *testing.T, v any) string {
 	t.Helper()
 	data, err := json.Marshal(v)

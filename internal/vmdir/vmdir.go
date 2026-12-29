@@ -254,8 +254,8 @@ func emptyDir(path string) bool {
 
 // ownStatus reports whether dir's status.json is a status snapshot.
 func ownStatus(dir string) bool {
-	s, err := ReadStatus(dir)
-	return err == nil && s.Program == statusProgram
+	_, _, err := readStatus(dir)
+	return err == nil
 }
 
 // FinishedStaging removes what is left of a preparation once vm.json is

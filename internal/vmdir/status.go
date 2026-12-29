@@ -3,11 +3,14 @@ package vmdir
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/fsutil"
@@ -80,6 +83,10 @@ type Status struct {
 	State        string    `json:"state"`
 	Updated      time.Time `json:"updated"`
 	Error        string    `json:"error,omitempty"`
+	// Paused says since when, and why, QEMU has paused the guest while it
+	// runs: the disk that holds the VM is full. Login and Access are left
+	// out meanwhile.
+	Paused string `json:"paused,omitempty"`
 	// Console is the console socket.
 	Console string `json:"console,omitempty"`
 	// SerialPorts is the directory of the serial ports' sockets,
@@ -198,11 +205,25 @@ const statusProgram = "ogvm"
 // within what ReadStatus reads even if JSON escaping makes every byte six.
 const maxStatusText = 1024
 
-// WriteStatus atomically replaces dir's status.json.
+// WriteStatus atomically replaces dir's status.json with s.
 func WriteStatus(dir string, s *Status) error {
+	data, err := MarshalStatus(s)
+	if err != nil {
+		return err
+	}
+	return WriteStatusData(dir, data)
+}
+
+// MarshalStatus stamps s and returns the snapshot of it that status.json
+// holds.
+func MarshalStatus(s *Status) ([]byte, error) {
 	s.Program, s.StatusVersion, s.Updated = statusProgram, StatusVersion, time.Now().UTC()
 	snapshot := *s
-	texts := []*string{&snapshot.Error, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.BootNote, &snapshot.Console, &snapshot.SerialPorts}
+	if snapshot.Paused != "" {
+		// Nobody can sign in meanwhile.
+		snapshot.Login, snapshot.Access = "", nil
+	}
+	texts := []*string{&snapshot.Error, &snapshot.Paused, &snapshot.Provisioning, &snapshot.Slot, &snapshot.FirmwareVersion, &snapshot.BootNote, &snapshot.Console, &snapshot.SerialPorts}
 	if s.OtherSlot != nil {
 		other := *s.OtherSlot
 		snapshot.OtherSlot = &other
@@ -215,37 +236,148 @@ func WriteStatus(dir string, s *Status) error {
 	}
 	data, err := json.MarshalIndent(&snapshot, "", "  ")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(data) >= maxStatusFile {
-		return fmt.Errorf("status.json would be %d bytes, more than ReadStatus reads", len(data))
+		return nil, fmt.Errorf("status.json would be %d bytes, more than ReadStatus reads", len(data))
 	}
-	return fsutil.WriteAtomic(filepath.Join(dir, StatusFile), append(data, '\n'), 0o644)
+	return append(data, '\n'), nil
+}
+
+// WriteStatusData atomically replaces dir's status.json with data, from
+// MarshalStatus.
+func WriteStatusData(dir string, data []byte) error {
+	return fsutil.WriteAtomic(filepath.Join(dir, StatusFile), data, 0o644)
+}
+
+// StatusCopyDir is where a runner keeps a copy of its status besides
+// status.json, which it cannot update while the disk that holds the VM is
+// full. It is a tmpfs, so in memory, that every container has too. Tests
+// change it.
+var StatusCopyDir = "/dev/shm"
+
+// statusCopy returns the path of the copy of dir's status, named after
+// dir's device and inode, whatever path leads to dir, and dir's owner,
+// whose copy it must be.
+func statusCopy(dir string) (string, uint32, error) {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return "", 0, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return "", 0, fmt.Errorf("%s: no inode number", dir)
+	}
+	return filepath.Join(StatusCopyDir, fmt.Sprintf("ogvm-status-%d-%d.json", st.Dev, st.Ino)), st.Uid, nil
+}
+
+// WriteStatusCopy atomically replaces the copy of dir's status with data,
+// from MarshalStatus.
+func WriteStatusCopy(dir string, data []byte) error {
+	path, _, err := statusCopy(dir)
+	if err != nil {
+		return err
+	}
+	return fsutil.WriteAtomic(path, data, 0o600)
+}
+
+// RemoveStatusCopy removes the copy of dir's status, if there is one.
+func RemoveStatusCopy(dir string) error {
+	path, _, err := statusCopy(dir)
+	if err == nil {
+		err = os.Remove(path)
+	}
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 // maxStatusFile bounds status.json.
 const maxStatusFile = 64 * 1024
 
-// ReadStatus reads dir's status.json.
+// ReadStatus reads dir's status, as ReadStatusData does.
 func ReadStatus(dir string) (*Status, error) {
 	s, _, err := ReadStatusData(dir)
 	return s, err
 }
 
-// ReadStatusData reads dir's status.json, returning it as read too.
+// ReadStatusData reads dir's status, returning it as read too: status.json,
+// or the runner's copy where that is newer and from the same run or a
+// runner that is alive, or where status.json is unreadable and the runner
+// is alive. A copy can outlive its runner, and even its container, if that
+// shares the host's /dev/shm.
 func ReadStatusData(dir string) (*Status, []byte, error) {
-	data, err := fsutil.ReadRegular(filepath.Join(dir, StatusFile), maxStatusFile)
+	s, data, err := readStatus(dir)
+	c, copied, copyErr := readStatusCopy(dir)
+	if copyErr == nil && ((err == nil && c.Updated.After(s.Updated) && (c.RunID == s.RunID || c.Alive())) || (err != nil && c.Alive())) {
+		return c, copied, nil
+	}
+	return s, data, err
+}
+
+// readStatus reads dir's status.json.
+func readStatus(dir string) (*Status, []byte, error) {
+	path := filepath.Join(dir, StatusFile)
+	data, err := fsutil.ReadRegular(path, maxStatusFile)
 	if err != nil {
 		return nil, nil, err
 	}
-	var s Status
-	if err := json.Unmarshal(data, &s); err != nil {
+	s, err := parseStatus(path, data)
+	return s, data, err
+}
+
+// readStatusCopy reads the copy of dir's status.
+func readStatusCopy(dir string) (*Status, []byte, error) {
+	path, owner, err := statusCopy(dir)
+	if err != nil {
 		return nil, nil, err
 	}
-	if s.Program != statusProgram {
-		return nil, nil, fmt.Errorf("%s is not an ogvm status", filepath.Join(dir, StatusFile))
+	file, err := fsutil.OpenRegular(path, maxStatusFile)
+	if err != nil {
+		return nil, nil, err
 	}
-	return &s, data, nil
+	defer file.Close()
+	// Anyone can write to /dev/shm: the copy must be from the runner, which
+	// owns status.json, from dir's owner, or from root.
+	info, err := file.Stat()
+	if err != nil {
+		return nil, nil, err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok || (st.Uid != owner && st.Uid != 0 && !ownedBy(filepath.Join(dir, StatusFile), st.Uid)) {
+		return nil, nil, fmt.Errorf("%s is not from the owner of %s", path, dir)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxStatusFile+1))
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(data) == 0 || len(data) > maxStatusFile {
+		return nil, nil, fmt.Errorf("%s changed size while being read", path)
+	}
+	s, err := parseStatus(path, data)
+	return s, data, err
+}
+
+// ownedBy reports whether path is a regular file of uid's.
+func ownedBy(path string, uid uint32) bool {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && st.Uid == uid
+}
+
+func parseStatus(path string, data []byte) (*Status, error) {
+	var s Status
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil, err
+	}
+	if s.Program != statusProgram {
+		return nil, fmt.Errorf("%s is not an ogvm status", path)
+	}
+	return &s, nil
 }
 
 // Alive reports whether the runner that published s is still running.
