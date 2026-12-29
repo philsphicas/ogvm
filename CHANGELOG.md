@@ -15,7 +15,7 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 ### Also new
 
 - `ogvm show` gives the size of the VM's disk.
-- After first-boot setup, or the first login prompt on a VM without setup, an unexplained restart before the Opengear writes to its disk could leave it back at factory settings. If the other system is untried and the firmware and boot order are unchanged, ogvm now stops with an error each time rather than switching to it. A container restart policy can keep trying the same system. Check the VM's TPM state and settings, restore a backup or create a new VM. [Firmware upgrades](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#firmware-upgrades) still fall back as before.
+- If a VM restarted by itself before writing anything to its disk, its next start could bring up the second, unused system with factory settings. After first-boot setup succeeds, ogvm now stays with the system you set up and stops with an error that names the likely causes. On a VM without setup, this protection starts at the first login prompt. If the error keeps coming back, for example under a container restart policy, check the VM's settings and TPM state, restore a backup or create a new VM. [Firmware upgrades](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#firmware-upgrades) still fall back as before.
 - If the Opengear does fall back to a slot that hasn't booted since it was installed, `ogvm show` warns, even on later starts, that the original settings and root password may not apply.
 
 ### Before you upgrade

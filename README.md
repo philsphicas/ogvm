@@ -852,7 +852,7 @@ timeout) is no sign against the firmware, whose signature ogvm checked when it p
 the VM. That slot keeps its trial, and the next boot tries it again, unless the firmware
 marked the slot bad or changed the boot order.
 
-Once first-boot setup finishes, or the first login prompt appears on a VM without
+Once first-boot setup succeeds, or the first login prompt appears on a VM without
 setup, an unexplained restart before the Opengear writes to its disk stops ogvm
 with an error. If only `platypus_0` has booted, `platypus_1` is untried, both
 still have the original firmware version and the boot order and marks haven't
