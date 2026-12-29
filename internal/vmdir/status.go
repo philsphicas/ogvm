@@ -213,7 +213,7 @@ func WriteStatus(dir string, s *Status) error {
 	if err != nil {
 		return err
 	}
-	return WriteStatusData(dir, data)
+	return WriteStatusData(dir, s, data)
 }
 
 // MarshalStatus stamps s and returns the snapshot of it that status.json
@@ -247,9 +247,18 @@ func MarshalStatus(s *Status) ([]byte, error) {
 }
 
 // WriteStatusData atomically replaces dir's status.json with data, from
-// MarshalStatus.
-func WriteStatusData(dir string, data []byte) error {
-	return fsutil.WriteAtomic(filepath.Join(dir, StatusFile), data, 0o644)
+// MarshalStatus of s. It doesn't wait until the disk has it, which on a slow
+// disk would make a live runner's status stale: what must survive a crash of
+// the host is in vm.json. But a crash can then leave status.json empty, so it
+// does wait while there is no vm.json, as Inspect would take dir for someone
+// else's, and for the last status, which no later one repairs.
+func WriteStatusData(dir string, s *Status, data []byte) error {
+	write := fsutil.Replace
+	_, err := os.Lstat(filepath.Join(dir, VMFile))
+	if err != nil || s.State == StateStopped || s.State == StateFailed {
+		write = fsutil.WriteAtomic
+	}
+	return write(filepath.Join(dir, StatusFile), data, 0o644)
 }
 
 // StatusCopyDir is where a runner keeps a copy of its status besides
@@ -310,9 +319,13 @@ func ReadStatus(dir string) (*Status, error) {
 // is alive. A copy can outlive its runner, and even its container, if that
 // shares the host's /dev/shm.
 func ReadStatusData(dir string) (*Status, []byte, error) {
-	s, data, err := readStatus(dir)
+	// The copy first, and whether its runner is alive: a run that ends
+	// meanwhile has written its last status.json, which this then reads, or
+	// could not, and then the copy counts.
 	c, copied, copyErr := readStatusCopy(dir)
-	if copyErr == nil && ((err == nil && c.Updated.After(s.Updated) && (c.RunID == s.RunID || c.Alive())) || (err != nil && c.Alive())) {
+	alive := copyErr == nil && c.Alive()
+	s, data, err := readStatus(dir)
+	if copyErr == nil && ((err == nil && c.Updated.After(s.Updated) && (c.RunID == s.RunID || alive)) || (err != nil && alive)) {
 		return c, copied, nil
 	}
 	return s, data, err

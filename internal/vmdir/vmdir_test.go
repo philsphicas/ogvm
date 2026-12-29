@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/philsphicas/ogvm/internal/bundle"
+	"github.com/philsphicas/ogvm/internal/fsutil"
 )
 
 func touch(t *testing.T, path string) {
@@ -530,6 +531,45 @@ func TestStatusCopy(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(StatusCopyDir); err != nil || len(entries) != 0 {
 		t.Fatalf("left in %s: %v, %v", StatusCopyDir, entries, err)
+	}
+}
+
+// A runner writes its last status and then removes the copy. Whoever reads
+// at that moment must not get the status from before.
+func TestAStoppedRunIsNotRunningAgain(t *testing.T) {
+	saved := StatusCopyDir
+	t.Cleanup(func() { StatusCopyDir = saved })
+	StatusCopyDir = t.TempDir()
+	dir := t.TempDir()
+	for end := time.Now().Add(time.Second); time.Now().Before(end); {
+		publish := func(state string) error {
+			data, err := MarshalStatus(&Status{State: state})
+			if err == nil {
+				// Without a sync, which would hide a wrong order.
+				err = errors.Join(WriteStatusCopy(dir, data), fsutil.Replace(filepath.Join(dir, StatusFile), data, 0o644))
+			}
+			return err
+		}
+		if err := publish(StateRunning); err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() { done <- errors.Join(publish(StateStopped), RemoveStatusCopy(dir)) }()
+		for stopped, running := false, true; running; {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+				running = false
+			default:
+			}
+			s, err := ReadStatus(dir)
+			if err != nil || stopped && s.State != StateStopped {
+				t.Fatalf("after the end of the run: %+v, %v", s, err)
+			}
+			stopped = s.State == StateStopped
+		}
 	}
 }
 
