@@ -18,6 +18,10 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 - If a VM restarted by itself before writing anything to its disk, its next start could bring up the second, unused system with factory settings. After first-boot setup succeeds, ogvm now stays with the system you set up and stops with an error that names the likely causes. On a VM without setup, this protection starts at the first login prompt. If the error keeps coming back, for example under a container restart policy, check the VM's settings and TPM state, restore a backup or create a new VM. [Firmware upgrades](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#firmware-upgrades) still fall back as before.
 - If the Opengear does fall back to a slot that hasn't booted since it was installed, `ogvm show` warns, even on later starts, that the original settings and root password may not apply.
 
+### Fixed
+
+- If the firmware refuses a startup config, ogvm no longer copies passwords or keys from it into its log, `status.json` and `ogvm show`. The firmware's errors can quote them, for example a password without quotes, or a private SSH key pasted instead of the public one. ogvm now leaves out what may be one, and says where to look in the config. If you have shared the log of such a failed setup, change the password or key. Errors that only mention the word password are no longer left out, and if there are too many errors, ogvm says how many lines are missing.
+
 ### Before you upgrade
 
 **Existing VMs, golden images and clones keep their disk** and work with 0.5.0 as they are: ogvm never resizes a disk, and a clone always has its golden image's size. For the larger disk, create a new VM; it can take over the old one's configuration from `ogcli export` as its [startup config](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#startup-config).

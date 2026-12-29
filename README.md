@@ -566,7 +566,12 @@ password.
 
 If the startup config sets root's password, use that password, not `OGVM_ROOT_PASSWORD`.
 If neither sets it, use `default` and change it at first login. `ogvm show` reports the
-SHA256 of the config applied. If the firmware refuses it, fix the config and use an
+SHA256 of the config applied.
+
+If the firmware refuses the config, `docker logs` and `ogvm show` say why. The firmware's
+errors quote the config, so ogvm leaves out what may be a password or a key, and says
+where to look. For example, `record: line 2, near column 29; ...; see ogcli help users`
+means the second line below the `ogcli` command for `users`. Fix the config and use an
 empty VM directory. Restarting with a corrected file won't change the existing VM.
 
 ## Your own USB stick
@@ -1159,8 +1164,8 @@ CM8148-10G the upgrade must switch to the ogvm kernel for the new release.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.
-It checks that a refused startup config is reported and an interrupted setup starts
-over on a fresh disk.
+It checks that a refused startup config is reported without its password hashes and
+an interrupted setup starts over on a fresh disk.
 
 Only the `ogvm` executable is replaced, with one that trusts this run's signer
 and recognizes the test platforms. The normal image must refuse the bundles and
@@ -1208,7 +1213,8 @@ OM2248-10G (or, given a CM81xx bundle, a CM8148-10G) in containerlab. It kills t
 during setup and checks that the next boot applies the settings once on a fresh disk.
 It checks the root password, added user, static address and LLDP over SSH, then verifies
 that a restarted container, and one recreated with a changed config, do not apply it
-again. A refused config is reported; only a new VM takes the corrected file:
+again. A refused config is reported without the password hash in it; only a new VM takes
+the corrected file:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb test/e2e/startup-config.sh

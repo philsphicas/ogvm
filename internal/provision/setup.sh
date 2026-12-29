@@ -47,16 +47,53 @@ begin() {
 report() {
 	set +e
 	if [ -z "$result" ]; then
-		# Keep the firmware's reason, not its spinner, progress, help or
-		# credentials, and of a Python traceback only the exception.
+		# Keep the firmware's reason, not its spinner, progress or usage, and
+		# of a Python traceback only the exception. The firmware also quotes
+		# the config, which may be a password or a key. Leave that out, too,
+		# and say where to look.
 		reason=$(tr '\r' '\n' <"$work/output" | tr -cd '\11\12\40-\176' | awk '
 			/^Traceback [(]most recent call last[)]:/ { trace=1; next }
 			trace && (!length || /^[ \t]/) { next }
-			{ trace=0; sub(/^[ \t]+/, ""); line=tolower($0) }
-			!length || line ~ /^(running (import|restore)|importing data|import failed with the following error|rolling back config|rollback successful|(version|sku) check passed|type .ogcli help )/ { next }
-			line ~ /password|secret|[$]6[$]|private key/ { next }
-			{ text=text sep $0; sep="; "; if (length(text) >= 768) exit }
-			END { print substr(text, 1, 768) }')
+			{ gsub(/^[ \t]+|[ \t]+$/, "") }
+			trace { trace=0; if (!/[{].error.: [{][}][}]$/) sub(/: .*["\047].*/, "") }
+			# "12 | users[0].password=x", with "| ^^^" below the wrong line.
+			/^[0-9]+ +[|]/ { line=$1; next }
+			sub(/^[|] */, "") {
+				if (/^\^/) $0="line " line
+				else if (/^([^A-Z]|END$)/) next
+				sub(/^Must be:$/, "The line must end with <<\047END\047")
+			}
+			# "near column 32: ^^^ssword=x^^^, Failed to parse key for value: x".
+			# The text between the arrows can end with a line break.
+			arrows { if (!sub(/^.*\^\^\^, /, "")) next; arrows=0 }
+			!sub(/: \^\^\^.*\^\^\^, /, "; ") { arrows=sub(/: \^\^\^.*/, "") }
+			{ sub(/ for value:.*/, " for value") }
+			# "Error: "x" is not a valid SSH key", where x can have several
+			# lines. Only show it if it is a word or number of about 20
+			# characters at most, or something else of up to four.
+			/^([*] |Error: |Type )/ {
+				value=/Error: +["\047]/ && !(match($0, /Error: +.([A-Za-z]+|[0-9.\/]+|..?.?.?)["\047] /) && RLENGTH<32)
+			}
+			value {
+				if (!/["\047] (is|are|has) /) next
+				sub(/^.*["\047] /, "Error: a value ")
+				value=0
+			}
+			{
+				sub(/contents[.] .* is not a valid import command!/, "contents. Not a valid import command!")
+				sub(/Disallowed variable .* declared/, "Disallowed variable declared")
+			}
+			# The line of a record counts from its command: name that.
+			/import failed with/ { import=1 }
+			sub(/^Type .ogcli help /, "see ogcli help ") {
+				if (!import) next
+				sub(/. for examples.*/, "")
+			}
+			!length || tolower($0) ~ /^(running (import|restore)|importing data|import failed with|rolling back config|rollback successful|(version|sku) check passed|see .?ogcli help (entities|operations)|usage: |[[]--|operation [.])/ { next }
+			tolower($0) ~ /(pass?w|secret|communit|psk|token|key)[^ ]* *=|[$][0-9a-z]+[$]/ || seen[$0]++ { next }
+			text && length(text)+length($0)>740 { more++; next }
+			{ text=text sep $0; sep="; " }
+			END { if (more) text=text "; and " more " more lines"; print substr(text, 1, 768) }')
 		if [ -z "$reason" ] && [ "$1" != 0 ]; then reason="exit status $1"; fi
 		result="failed $step: ${reason:-the setup script stopped early}"
 	fi

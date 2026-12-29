@@ -3,8 +3,10 @@ package provision
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -178,6 +180,58 @@ finish
 				t.Errorf("case %d: %s: %q, %v; want %q", i, path, got, err, want)
 			}
 		}
+	}
+}
+
+func TestReason(t *testing.T) {
+	// The secrets in these errors, as from ogcli import, begin with Blue.
+	const (
+		failed = "import failed with the following error(s):\n"
+		error1 = "Error detected during IMPORT operation when attempting to validate the contents. "
+		help   = "Type 'ogcli help users' for examples specific to this entity.\nrunning import\n"
+	)
+	var many strings.Builder
+	for i := range 40 {
+		fmt.Fprintf(&many, "* Error: '10.1.1.%d' is not a valid network address\n", 300+i)
+	}
+	for _, tc := range []struct{ name, output, want string }{
+		{"a password without quotes", failed + "Failed to parse user-supplied record: line 2, near column 29: ^^^lue-4711\n^^^, Failed to parse key for value: Blue-4711\n" + help,
+			"Failed to parse user-supplied record: line 2, near column 29; Failed to parse key for value; see ogcli help users"},
+		{"a missing quote", failed + "Failed to parse user-supplied record: line 3, near column 26: ^^^=\"Blue^^^, 1^^^, Missing = or invalid value\n" + help,
+			"Failed to parse user-supplied record: line 3, near column 26; Missing = or invalid value; see ogcli help users"},
+		{"lines of the config", failed + error1 + "ogcli command didn't have a heredoc.\n     |\n   1 | # Blue\n   2 | ogcli update services/snmpd 'rocommunity=\"Blue\"'\n" +
+			"     | ^^^^^\n     | Must be:\n     | ogcli update services/snmpd 'rocommunity=\"Blue\"' <<'END'\n     |    field=value\n     | END\n",
+			error1 + "ogcli command didn't have a heredoc.; line 2; The line must end with <<'END'"},
+		{"text outside a command", failed + error1 + "'users[1].password=\"Blue-4711\"' is not a valid import command!\n     |\n   6 | users[1].password=\"Blue-4711\"\n     | ^^^\n     | Should be ogcli\n" +
+			error1 + "Disallowed variable \"Blue4711\" declared.\n",
+			error1 + "Not a valid import command!; line 6; Should be ogcli; " + error1 + "Disallowed variable declared."},
+		{"values", failed + "  Error:  \"-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnBlue\n-----END OPENSSH PRIVATE KEY-----\" is not a valid SSH key\n" +
+			"  Error:  'Blue-4711' is not in the list of allowed values\n  Error:  'radiuslocal' is not in the list of allowed values\n" +
+			"  Error:  '" + strings.Repeat("radiuslocal", 75) + "' is not a valid network address\n" +
+			"  Error:  Required field 'priv_protocol' was not provided in the request\n* Error: Password complexity failure: The password contains less than 1 digits.\n" + help,
+			"Error: a value is not a valid SSH key; Error: a value is not in the list of allowed values; Error:  'radiuslocal' is not in the list of allowed values; Error: a value is not a valid network address; " +
+				"Error:  Required field 'priv_protocol' was not provided in the request; * Error: Password complexity failure: The password contains less than 1 digits.; see ogcli help users"},
+		{"an exception", "Traceback (most recent call last):\n  File \"/usr/bin/ogcli\", line 3, in <module>\nValueError: invalid literal for int() with base 10: 'Blue'\n{password=Blue}\n$6$Blue$x\n", "ValueError"},
+		{"many errors", failed + many.String(), "* Error: '10.1.1.300' is not a valid network address" + strings.Repeat("; * Error: '10.1.1.300' is not a valid network address", 12) + "; and 27 more lines"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./").Replace(script) + `
+begin ogvm-test
+run 'applying the startup config' sh -c 'cat ogcli.out >&2; exit 1'
+`
+			if err := os.WriteFile(filepath.Join(dir, "ogcli.out"), []byte(tc.output), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err == nil {
+				t.Fatal("script succeeded")
+			}
+			got, err := os.ReadFile(filepath.Join(dir, "console"))
+			got = regexp.MustCompile(`10\.1\.1\.3\d\d`).ReplaceAll(got, []byte("10.1.1.300"))
+			if want := "\nogvm-test started\n\nogvm-test failed applying the startup config: " + tc.want + "\n"; err != nil || string(got) != want {
+				t.Fatalf("got  %s, %v\nwant %s", got, err, want)
+			}
+		})
 	}
 }
 

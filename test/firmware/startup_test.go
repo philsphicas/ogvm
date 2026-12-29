@@ -106,6 +106,19 @@ func TestStartupConfig(t *testing.T) {
 		!strings.Contains(docker(t, "exec", g.id, "ogvm", "show"), "correct the settings and create a new VM") {
 		t.Fatalf("unexpected import refusal: %s", refusal.Provisioning)
 	}
+	logs, err := filepath.Glob(filepath.Join(g.data, vmdir.LogsDir, "*-serial.log"))
+	if err != nil || len(logs) != 1 {
+		t.Fatalf("unexpected serial logs: %q, %v", logs, err)
+	}
+	serial, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, text := range map[string]string{"status": refusal.Provisioning, "log": docker(t, "logs", g.id), "serial log": string(serial)} {
+		if !strings.Contains(text, "expected a boolean; line ") || strings.Contains(text, "$6$") {
+			t.Errorf("the %s does not say where to look, or has a password hash:\n%s", name, text)
+		}
+	}
 	command(t, g.login(t, password), `test ! -e /etc/net1 && test ! -e /etc/ogvm-before-startup-config`)
 	g.stop(t)
 	g = launch(good)

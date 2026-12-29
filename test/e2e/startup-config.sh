@@ -271,7 +271,9 @@ wait_for 600 "net1's static address, once, after recreating" net1_address_once
 log "a startup config the firmware refuses, then fixed"
 sudo containerlab destroy -t "$work/lab.clab.yml" --cleanup >/dev/null
 mkdir -p "$work/clab-$LAB/og1/data" "$work/clab-$LAB/consoles"
-sed 's/^  enabled=true/  enabled=maybe/' "$work/good.cfg" >"$work/startup.cfg"
+# Without its quotes, the firmware's error repeats root's password hash.
+hash=$(sed -n 's/^  users\[0\]\.hashed_password="\(.*\)"/\1/p' "$work/good.cfg")
+sed 's/^\(  users\[0\]\.hashed_password=\)"\(.*\)"/\1\2/' "$work/good.cfg" >"$work/startup.cfg"
 deploy
 # refusal: the provisioning failure a refused startup config makes, in a
 # run that is not over.
@@ -285,6 +287,12 @@ refusal() {
 }
 wait_for "$LIMIT" "the refusal" refusal
 logged "provisioning failed: applying the startup config: " || fail "the failure was not the firmware's refusal"
+# recorded TEXT: whether og1's log, status, metadata or serial log has TEXT.
+recorded() {
+	logged "$1" || sudo grep -rqF --include='*.json' --include='*.log' -- "$1" "$work/clab-$LAB/og1/data"
+}
+recorded "; see ogcli help users" || fail "the reason does not say where to look"
+if recorded "$(printf %s "$hash" | tail -c 8)"; then fail "ogvm recorded the password hash"; fi
 node og1 ogvm show | grep -q "^Provisioning *failed: .*create a new VM" || fail "ogvm show does not report failure"
 wait_for 120 "the login prompt on the console" console_shows 'og1 login:'
 id=$(identity) refused=$(field .run_id)
