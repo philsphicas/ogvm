@@ -119,7 +119,7 @@ func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 	}
 	theirs.Close()
 	q := &QMP{conn: ours, reader: bufio.NewScanner(ours), pending: map[uint64]chan Message{},
-		Events: make(chan Message, 64), done: make(chan struct{})}
+		Events: make(chan Message, 64), watch: []string{"SHUTDOWN"}, done: make(chan struct{})}
 	if _, err := q.Call("system_powerdown", nil); err == nil {
 		t.Fatal("a command reached an exited QEMU")
 	}
@@ -139,6 +139,62 @@ func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 		t.Fatalf("the event was lost: %v", q.Err())
 	}
 	q.Close()
+}
+
+func TestQMPDropsUnwatchedEvents(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "qmp.sock")
+	l, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = l.Close() }()
+	go func() {
+		conn, err := l.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		fmt.Fprintln(conn, `{"QMP": {"version": {}}}`)
+		requests := bufio.NewScanner(conn)
+		for requests.Scan() {
+			var request struct {
+				Execute string `json:"execute"`
+				ID      uint64 `json:"id"`
+			}
+			if json.Unmarshal(requests.Bytes(), &request) != nil {
+				return
+			}
+			result := `{}`
+			switch request.Execute {
+			case "query-name":
+				result = `{"name": "vm"}`
+			case "query-status":
+				// The disk is full: QEMU reports each failed write, far
+				// more than the queue holds, and pauses the guest.
+				for range 500 {
+					fmt.Fprintln(conn, `{"event": "BLOCK_IO_ERROR", "data": {"device": "osdisk", "operation": "write", "action": "stop", "nospace": true}}`)
+				}
+				fmt.Fprintln(conn, `{"event": "STOP"}`)
+				result = `{"running": false, "status": "io-error"}`
+			}
+			fmt.Fprintf(conn, `{"return": %s, "id": %d}`+"\n", result, request.ID)
+		}
+	}()
+	q, err := OpenQMP(context.Background(), path, "vm", "STOP", "RESUME")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	// The reply comes after the events: they have all been read.
+	if _, err := q.Call("query-status", nil); err != nil {
+		t.Fatalf("the events ended the connection: %v", err)
+	}
+	if len(q.Events) != 1 {
+		t.Fatalf("%d events queued", len(q.Events))
+	}
+	if e := <-q.Events; e.Event != "STOP" {
+		t.Fatalf("event %+v", e)
+	}
 }
 
 // unixPair is a connected pair of Unix stream sockets.

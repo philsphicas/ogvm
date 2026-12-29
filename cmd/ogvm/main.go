@@ -227,7 +227,8 @@ func attach(dir string) error {
 }
 
 // show describes the VM and its last observed state.
-// showJSON prints dir's status snapshot, status.json, as it is.
+// showJSON prints dir's status snapshot as it is: status.json, or the
+// runner's copy of it while the disk is full (vmdir.ReadStatusData).
 func showJSON(out io.Writer, dir string) error {
 	_, data, err := vmdir.ReadStatusData(dir)
 	if errors.Is(err, os.ErrNotExist) {
@@ -346,6 +347,9 @@ func show(out io.Writer, dir string) error {
 		}
 	}
 	row("State", "%s%s at %s", label, state, status.Updated.Local().Format(time.RFC3339))
+	if status.Paused != "" {
+		row("Paused", "%s%s", label, status.Paused)
+	}
 	if status.Error != "" {
 		row("Error", "%s", status.Error)
 	}

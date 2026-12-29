@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -38,12 +39,25 @@ import (
 func TestMain(m *testing.M) {
 	switch os.Getenv("OGVM_FAKE") {
 	case "qemu":
+		// It reads the status as ogvm show does.
+		vmdir.StatusCopyDir = os.Getenv("OGVM_FAKE_COPIES")
 		os.Exit(fakeQEMU(os.Args[1:]))
 	case "swtpm":
 		os.Exit(fakeSwtpm(os.Args[1:]))
 	}
 	listenAccess = func(int) (net.Listener, error) { return nil, syscall.EADDRINUSE }
-	os.Exit(m.Run())
+	copies, err := os.MkdirTemp("", "ogvm-status-copies-")
+	if err == nil {
+		err = os.Setenv("OGVM_FAKE_COPIES", copies)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	vmdir.StatusCopyDir = copies
+	code := m.Run()
+	os.RemoveAll(copies)
+	os.Exit(code)
 }
 
 // fakeBoot is what the fake QEMU's guest does in one launch: it prints Say
@@ -54,13 +68,28 @@ func TestMain(m *testing.M) {
 // replying (ContNoReply), exit without a shutdown once it has (Crash), or
 // keep it running until it is stopped (Hang) or powers off on the QMP command
 // PowersOffOn, the only one of system_powerdown and send-key that it reacts to;
-// or it does not start with the temporary network card (RefuseEth0).
+// or it does not start with the temporary network card (RefuseEth0). With
+// FullDisk, QEMU pauses the guest after Say, as when the disk that holds the
+// VM is full, until ogvm lets it go on.
 type fakeBoot struct {
 	Say                                  string
 	Write, MarkGood, RemoveTPM, Poweroff bool
 	RefuseCont, ContNoReply, Crash, Hang bool
-	RefuseEth0                           bool
-	PowersOffOn                          string
+	RefuseEth0, FullDisk                 bool
+	// The first cont of a FullDisk guest finds the disk full again.
+	FullAgain bool
+	// The first query-status after each pause of a FullDisk guest fails,
+	// as when QEMU does not answer in time. The next one logs what the
+	// status said meanwhile.
+	FailStatus bool
+	// QEMU answers the first query-status after the cont that lets a
+	// FullDisk guest go on only after slowAnswer, as while it repeats the
+	// writes that failed.
+	SlowAnswer bool
+	// What the console says while a FullDisk guest is paused, as output
+	// that ogvm reads only then.
+	SayWhilePaused string
+	PowersOffOn    string
 	// Wait for ogvm to log this before ending the boot.
 	WaitFor string
 	// A reset can race the last bytes on the console or the unplug reply.
@@ -108,13 +137,26 @@ func fakeQEMU(args []string) int {
 	}
 	boot := boots[min(n, len(boots)-1)]
 	var logStart int64
-	if boot.WaitFor != "" {
+	if boot.WaitFor != "" || boot.SayWhilePaused != "" {
 		info, err := os.Stat(script + ".runner")
 		if err != nil {
 			logf("runner log: %v", err)
 			return 1
 		}
 		logStart = info.Size()
+	}
+	// waitFor waits for ogvm to log s during this launch.
+	waitFor := func(s string) {
+		for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			data, err := os.ReadFile(script + ".runner")
+			if err != nil || time.Now().After(end) {
+				logf("waiting for %q: %v", s, err)
+				os.Exit(1)
+			}
+			if bytes.Contains(data[logStart:], []byte(s)) {
+				return
+			}
+		}
 	}
 	// The temporary network card needs all of these.
 	all, parts := strings.Join(args, " "), 0
@@ -184,6 +226,22 @@ func fakeQEMU(args []string) int {
 	send(map[string]any{"QMP": map[string]any{"version": map[string]any{}, "capabilities": []string{}}})
 	// up is closed once a guest that waits to be powered off has booted.
 	up := make(chan struct{})
+	// paused is set while a FullDisk guest waits for space, until resumed
+	// closes. unanswered is set after a query-status failed, and slow
+	// after the guest went on, while the next query-status waits.
+	var paused, failStatus atomic.Bool
+	var unanswered, slow bool
+	resumed := make(chan struct{})
+	fullAgain := boot.FullAgain
+	// stamp records, for fakeStamps, when a FullDisk guest was paused, when
+	// ogvm let it go on, and when QEMU answered that the guest is paused,
+	// or slowly that it runs.
+	stamp := func(what string) {
+		if f, err := os.OpenFile(script+"."+what, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+			fmt.Fprintln(f, time.Now().UnixNano())
+			f.Close()
+		}
+	}
 	requests := bufio.NewScanner(conn)
 	for requests.Scan() {
 		var request struct {
@@ -192,6 +250,37 @@ func fakeQEMU(args []string) int {
 			ID        any             `json:"id"`
 		}
 		if json.Unmarshal(requests.Bytes(), &request) != nil {
+			continue
+		}
+		if request.Execute == "cont" && paused.Load() && fullAgain {
+			// The repeated writes fail again, and QEMU pauses the guest
+			// again before it runs and before cont returns.
+			stamp("conts")
+			fullAgain = false
+			failStatus.Store(boot.FailStatus)
+			send(map[string]any{"event": "RESUME"})
+			send(map[string]any{"event": "BLOCK_IO_ERROR", "data": map[string]any{"device": "", "node-name": "disk",
+				"operation": "write", "action": "stop", "nospace": true, "reason": "No space left on device"}})
+			send(map[string]any{"event": "STOP"})
+			send(map[string]any{"return": map[string]any{}, "id": request.ID})
+			logf("full again")
+			continue
+		}
+		if request.Execute == "cont" && paused.Load() {
+			// QEMU repeats the failed writes, which succeed now.
+			stamp("conts")
+			send(map[string]any{"event": "RESUME"})
+			send(map[string]any{"return": map[string]any{}, "id": request.ID})
+			paused.Store(false)
+			slow = boot.SlowAnswer
+			logf("resumed")
+			close(resumed)
+			continue
+		}
+		if request.Execute == "query-status" && failStatus.CompareAndSwap(true, false) {
+			send(map[string]any{"error": map[string]string{"class": "GenericError", "desc": "no answer in time"}, "id": request.ID})
+			logf("query-status failed")
+			unanswered = true
 			continue
 		}
 		if request.Execute == "cont" && boot.RefuseCont {
@@ -216,6 +305,23 @@ func fakeQEMU(args []string) int {
 			result = map[string]bool{"enabled": true, "present": true}
 		case "query-name":
 			result = map[string]string{"name": name}
+		case "query-status":
+			if slow {
+				slow = false
+				time.Sleep(slowAnswer)
+				stamp("answer")
+			}
+			result = map[string]any{"running": true, "status": "running"}
+			if paused.Load() {
+				result = map[string]any{"running": false, "status": "io-error"}
+				stamp("io-error")
+			}
+			if unanswered {
+				unanswered = false
+				if s, err := vmdir.ReadStatus(dir); err == nil {
+					logf("meanwhile: %s", s.Paused)
+				}
+			}
 		case "device_add", "device_del":
 			logf("%s on boot %d: %s", request.Execute, n+1, request.Arguments)
 			if request.Execute == "device_del" && boot.ResetOnUnplug {
@@ -228,6 +334,7 @@ func fakeQEMU(args []string) int {
 			data, _ := os.ReadFile(filepath.Join(dir, vmdir.VMFile))
 			_ = json.Unmarshal(data, &vm)
 			logf("cont, tpm_initialized %v, qemu %s", vm.TPMInitialized, vm.Assets.QEMU)
+			send(map[string]any{"event": "RESUME"})
 		}
 		send(map[string]any{"return": result, "id": request.ID})
 		switch request.Execute {
@@ -244,17 +351,30 @@ func fakeQEMU(args []string) int {
 						lastOutput <- c
 						return
 					}
-					if boot.WaitFor != "" {
-						for end := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
-							data, err := os.ReadFile(script + ".runner")
-							if err != nil || time.Now().After(end) {
-								logf("waiting for %q: %v", boot.WaitFor, err)
-								os.Exit(1)
-							}
-							if bytes.Contains(data[logStart:], []byte(boot.WaitFor)) {
-								break
-							}
+					if boot.FullDisk {
+						// QEMU 10.0.10 and later report each failed write.
+						for range 500 {
+							send(map[string]any{"event": "BLOCK_IO_ERROR", "data": map[string]any{"device": "", "node-name": "disk",
+								"operation": "write", "action": "stop", "nospace": true, "reason": "No space left on device"}})
 						}
+						paused.Store(true)
+						failStatus.Store(boot.FailStatus)
+						stamp("pause")
+						send(map[string]any{"event": "STOP"})
+						logf("paused")
+						if boot.SayWhilePaused != "" {
+							waitFor("so QEMU has paused the Opengear")
+							_, _ = io.WriteString(c, strings.ReplaceAll(boot.SayWhilePaused, "\n", "\r\n"))
+						}
+						select {
+						case <-resumed:
+						case <-time.After(30 * time.Second):
+							logf("still paused")
+							os.Exit(1)
+						}
+					}
+					if boot.WaitFor != "" {
+						waitFor(boot.WaitFor)
 						// Give the broker time to read the output, and any
 						// short deadline left armed at login time to fire.
 						time.Sleep(200 * time.Millisecond)
@@ -659,6 +779,256 @@ func TestAPoweroffEndsTheRun(t *testing.T) {
 	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
 	if err != nil || !strings.Contains(log, "the guest powered off") || strings.Count(qemu, "launch") != 1 {
 		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+// When the disk that holds the VM is full, QEMU pauses the guest, after an
+// event for each write that failed. ogvm says so, also while status.json
+// cannot be replaced, and lets the guest go on once there is space again,
+// trying at most once every contAgain. A first try finds the disk full
+// again, which does not end the pause. After each pause begins, QEMU does
+// not answer the first question whether the guest is paused, which neither
+// misses a pause nor ends one; the status says meanwhile that ogvm cannot
+// tell before the pause has begun, and that the guest is paused after.
+func TestAFullDiskPausesTheGuest(t *testing.T) {
+	check, again, free, beat := spaceCheck, contAgain, freeSpace, heartbeatEvery
+	t.Cleanup(func() { spaceCheck, contAgain, freeSpace, heartbeatEvery = check, again, free, beat })
+	spaceCheck, contAgain, heartbeatEvery = 10*time.Millisecond, 400*time.Millisecond, 10*time.Millisecond
+	const unpublished = "warning: cannot publish the status: "
+	const goesOn = "there is space again on the disk that holds "
+	var checks int
+	var spaceAt time.Time
+	var paused, unwritable *vmdir.Status
+	freeSpace = func(path string) (uint64, error) {
+		checks++
+		dir := filepath.Dir(path)
+		status := filepath.Join(dir, vmdir.StatusFile)
+		switch checks {
+		case 1:
+			paused, _ = vmdir.ReadStatus(dir)
+			// A directory in its place: status.json can no longer be
+			// replaced, as on a full disk.
+			for {
+				if err := os.Remove(status); err != nil && !errors.Is(err, os.ErrNotExist) {
+					t.Error(err)
+					break
+				}
+				if err := os.Mkdir(status, 0o700); !errors.Is(err, os.ErrExist) {
+					if err != nil {
+						t.Error(err)
+					}
+					break
+				}
+			}
+		case 2:
+			for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(10 * time.Millisecond) {
+				if log, _ := os.ReadFile(os.Getenv("OGVM_FAKE_SCRIPT") + ".runner"); bytes.Contains(log, []byte(unpublished)) {
+					break
+				}
+			}
+			unwritable, _ = vmdir.ReadStatus(dir)
+			if err := os.Remove(status); err != nil {
+				t.Error(err)
+			}
+		default:
+			if spaceAt.IsZero() {
+				spaceAt = time.Now()
+			}
+			return resumeSpace, nil
+		}
+		return 0, nil
+	}
+	// The guest powers off once ogvm has seen it go on.
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", FullDisk: true, FullAgain: true, FailStatus: true, WaitFor: goesOn, Poweroff: true})
+	var played, meanwhile []string
+	for line := range strings.Lines(qemu) {
+		if text, ok := strings.CutPrefix(line, "meanwhile: "); ok {
+			meanwhile = append(meanwhile, text)
+		} else if line != "query-status failed\n" {
+			played = append(played, line)
+		}
+	}
+	if err != nil || checks < 3 || !strings.Contains(log, "the guest powered off") ||
+		!strings.Contains(strings.Join(played, ""), "paused\nfull again\nresumed\n") || strings.Count(qemu, "query-status failed") != 2 ||
+		len(meanwhile) != 2 || !strings.HasSuffix(meanwhile[0], ": QEMU does not answer, so ogvm cannot tell whether the Opengear is paused\n") ||
+		!strings.Contains(meanwhile[1], ": the disk that holds "+dir+" is full; ") ||
+		strings.Count(log, "the disk that holds "+dir+" is full, so QEMU has paused the Opengear") != 1 ||
+		strings.Count(log, goesOn+dir+": the Opengear goes on, after a pause of ") != 1 ||
+		strings.Count(log, unpublished) != 1 || strings.Count(log, "the status is published again") != 1 {
+		t.Fatalf("Run: %v, %d checks\nlog:\n%s\nQEMU:\n%s", err, checks, log, qemu)
+	}
+	for _, s := range []*vmdir.Status{paused, unwritable} {
+		if s == nil || s.State != vmdir.StateRunning || !strings.Contains(s.Paused, ": the disk that holds "+dir+" is full; ogvm lets the Opengear go on once 1 GiB is free there") {
+			t.Fatalf("while paused: %+v", s)
+		}
+	}
+	if s, err := vmdir.ReadStatus(dir); err != nil || s.State != vmdir.StateStopped || s.Paused != "" {
+		t.Fatalf("after poweroff: %+v, %v", s, err)
+	}
+	conts, err := fakeStamps("conts")
+	// ogvm sends the first cont once there is space, the second at least a
+	// contAgain after the first, and QEMU gets each later still.
+	if err != nil || len(conts) != 2 || !conts[0].After(spaceAt) || conts[1].Sub(spaceAt) < contAgain {
+		t.Fatalf("let the guest go on at %v (%v), at most once every %s, and only once there was space, from %v", conts, err, contAgain, spaceAt)
+	}
+}
+
+// fakeStamps returns when the fake QEMU recorded what, with stamp.
+func fakeStamps(what string) ([]time.Time, error) {
+	data, err := os.ReadFile(os.Getenv("OGVM_FAKE_SCRIPT") + "." + what)
+	var stamps []time.Time
+	for line := range strings.Lines(string(data)) {
+		if n, err := strconv.ParseInt(strings.TrimSpace(line), 10, 64); err == nil {
+			stamps = append(stamps, time.Unix(0, n))
+		}
+	}
+	return stamps, err
+}
+
+// When ogvm cannot check the space on the disk that holds the VM, it says
+// so once and still lets the guest go on: first a contAgain after the
+// pause began, and then at most once every contAgain.
+func TestAPauseEndsWithoutTheSpaceKnown(t *testing.T) {
+	check, again, free := spaceCheck, contAgain, freeSpace
+	t.Cleanup(func() { spaceCheck, contAgain, freeSpace = check, again, free })
+	// Well above the time that the runner takes to publish the pause.
+	spaceCheck, contAgain = 10*time.Millisecond, 500*time.Millisecond
+	freeSpace = func(string) (uint64, error) { return 0, syscall.EIO }
+	const goesOn = "there is space again on the disk that holds "
+	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", FullDisk: true, FullAgain: true, WaitFor: goesOn, Poweroff: true})
+	if err != nil || !strings.Contains(log, "the guest powered off") || !strings.Contains(qemu, "paused\nfull again\nresumed\n") ||
+		strings.Count(log, "warning: cannot check the space on the disk that holds "+dir+" (") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	pause, err := fakeStamps("pause")
+	conts, contErr := fakeStamps("conts")
+	if err != nil || contErr != nil || len(pause) != 1 || len(conts) != 2 || conts[0].Sub(pause[0]) < contAgain || conts[1].Sub(pause[0]) < 2*contAgain {
+		t.Fatalf("paused at %v (%v), let go on at %v (%v); want the first at least %s after the pause began, and the second at least twice that", pause, err, conts, contErr, contAgain)
+	}
+}
+
+// slowAnswer is how long the fake QEMU takes to answer, with SlowAnswer:
+// whole seconds, as ogvm logs a pause, and more than one, so that a pause
+// that ended when ogvm asked would be logged shorter.
+const slowAnswer = 2 * time.Second
+
+// A pause ends when QEMU says that the guest runs, not at its RESUME: ogvm's
+// QEMU reports that before it repeats the writes that failed, and the guest
+// runs only after them.
+func TestAPauseEndsWhenQEMUSaysTheGuestRuns(t *testing.T) {
+	check, free := spaceCheck, freeSpace
+	t.Cleanup(func() { spaceCheck, freeSpace = check, free })
+	spaceCheck = 10 * time.Millisecond
+	freeSpace = func(string) (uint64, error) { return resumeSpace, nil }
+	const goesOn = ": the Opengear goes on, after a pause of "
+	_, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", FullDisk: true, SlowAnswer: true, WaitFor: goesOn, Poweroff: true})
+	_, after, _ := strings.Cut(log, goesOn)
+	took, _, _ := strings.Cut(after, "\n")
+	took, _, _ = strings.Cut(took, ".")
+	d, perr := time.ParseDuration(took)
+	// The pause lasted at least from QEMU's first answer that the guest is
+	// paused to its answer that it runs.
+	paused, serr := fakeStamps("io-error")
+	runs, rerr := fakeStamps("answer")
+	if err != nil || perr != nil || serr != nil || rerr != nil || len(paused) == 0 || len(runs) != 1 ||
+		d < runs[0].Sub(paused[0]).Round(time.Second) {
+		t.Fatalf("Run: %v, a pause of %q (%v), QEMU said paused at %v (%v) and runs at %v (%v)\nlog:\n%s\nQEMU:\n%s",
+			err, took, perr, paused, serr, runs, rerr, log, qemu)
+	}
+}
+
+// What the guest said before QEMU paused it, but ogvm reads after, waits
+// for the end of the pause: here a first login prompt, after which ogvm
+// opens the forwarded ports.
+func TestAPauseHoldsWhatTheGuestSaid(t *testing.T) {
+	check, free := spaceCheck, freeSpace
+	t.Cleanup(func() { spaceCheck, freeSpace = check, free })
+	spaceCheck = 10 * time.Millisecond
+	checks := 0
+	freeSpace = func(string) (uint64, error) {
+		if checks++; checks < 50 {
+			return 0, nil
+		}
+		return resumeSpace, nil
+	}
+	// TestMain makes each bind fail, so the log shows the attempt.
+	const opened = "cannot listen on container port 22"
+	_, log, qemu, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.NeverBooted, vm.AwaitingLogin = true, true },
+		fakeBoot{Say: "Welcome\n", FullDisk: true, SayWhilePaused: "om2248-10g login: ", WaitFor: opened, Poweroff: true})
+	goesOn := strings.Index(log, "there is space again on the disk that holds ")
+	if err != nil || goesOn < 0 || strings.Index(log, opened) < goesOn {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+// A copy of the status that cannot be kept is said once, and so is its
+// return, though the heartbeat tries again and again.
+func TestAStatusCopyFailureIsSaidOnce(t *testing.T) {
+	saved := vmdir.StatusCopyDir
+	t.Cleanup(func() { vmdir.StatusCopyDir = saved })
+	vmdir.StatusCopyDir = filepath.Join(t.TempDir(), "shm")
+	var log bytes.Buffer
+	r := &runner{dir: t.TempDir(), log: &log, publishing: true}
+	for range 3 {
+		r.publish(func(*vmdir.Status) {})
+	}
+	if err := os.Mkdir(vmdir.StatusCopyDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		r.publish(func(*vmdir.Status) {})
+	}
+	if out := log.String(); strings.Count(out, "warning: cannot keep a copy of the status in ") != 1 || strings.Count(out, " is kept again") != 1 {
+		t.Fatalf("log:\n%s", out)
+	}
+}
+
+// A pause holds a boot's deadlines, and what else waits for the guest, and
+// postpones the deadlines by its length, which does not count as time the
+// guest ran: the guest does not run meanwhile. While ogvm cannot tell
+// whether the guest is paused, the same is held, but nothing is postponed.
+func TestAPausePostponesTheDeadlines(t *testing.T) {
+	const limit = 20 * time.Millisecond
+	var p pauses
+	began := time.Now()
+	deadline := p.after(limit)
+	due := p.ends[deadline]
+	p.unsure = true
+	if hold(&p, deadline) != nil {
+		t.Fatal("the deadline is not held while ogvm cannot tell whether the guest is paused")
+	}
+	p.unsure = false
+	p.begin(time.Now())
+	if hold(&p, deadline) != nil {
+		t.Fatal("the deadline is not held during the pause")
+	}
+	time.Sleep(5 * limit)
+	d := p.end(time.Now())
+	if hold(&p, deadline) != deadline || p.postpone(nil, d) != nil {
+		t.Fatal("the pause has not ended")
+	}
+	later := p.postpone(deadline, d)
+	if by := p.ends[later].Sub(due); by < d || by > d+d/2 {
+		t.Fatalf("a pause of %s postponed the deadline by %s", d, by)
+	}
+	<-later
+	if waited := time.Since(began); waited < limit+d {
+		t.Fatalf("the deadline came after %s, before the %s it was postponed to", waited, limit+d)
+	}
+	// One that lasts until QEMU ends.
+	p.begin(time.Now())
+	if ran := p.ran(began, p.since.Add(time.Hour)); ran != p.since.Sub(began)-d {
+		t.Fatalf("the guest ran %s of %s, with a pause of %s", ran, p.since.Sub(began), d)
+	}
+}
+
+// After a pause, a CM8100's clock, which stood still meanwhile, is behind,
+// and the log says so. An OM2200's went on.
+func TestTheEndOfAPauseSaysWhetherTheClockIsBehind(t *testing.T) {
+	for _, kvm := range []bool{true, false} {
+		if line := resumed("/data", kvm, time.Hour); strings.Contains(line, "clock") == kvm {
+			t.Errorf("KVM %t: %s", kvm, line)
+		}
 	}
 }
 

@@ -17,9 +17,11 @@ You need:
 - 4 CPUs and 8 GiB of memory to spare
 - about 4 GiB of free disk space to start with, for ogvm's image and for creating the
   Opengear, whose disk then takes about 2 GiB and grows as the Opengear writes to it, up to
-  64 GiB (29.18 GiB on a CM8100). If the host's disk fills up, the Opengear freezes,
-  although `docker ps` and `ogvm show` still say it's running; free some space, then
-  restart its container, which to the Opengear is like a power cut.
+  64 GiB (29.18 GiB on a CM8100). If the host's disk fills up, the Opengear pauses, and
+  ogvm says so in its log and in `ogvm show`; once 1 GiB is free on that disk again, ogvm
+  lets the Opengear go on within about a minute, and nothing it was writing to its disk is
+  lost. A CM8100's clock then lags by the length of the pause, until NTP corrects it or the
+  container is restarted.
 - the firmware, such as `OM22xx-26.11.1-production-signed.raucb`, from Opengear's customer
   portal (which needs a login)
 
@@ -672,7 +674,7 @@ UID 1000.
 | `disk.qcow2`, `tpm/` | The disk and the software TPM's state, which belong together: the firmware seals its disk keys to the TPM. Once the TPM has made its state (recorded in `vm.json`), ogvm refuses to run the VM without it, before touching the disk. To back up or restore a VM, stop it and copy the whole directory; for a clone, whose disk is an overlay on its golden image's, keep the golden image too, at the same path and with its disk's modification time (as `cp -a` does). |
 | `logs/` | Each boot's serial console log and QEMU log (QEMU's and the software TPM's output), for the last ten boots. A log that reaches its limit (16 MiB for the serial log, 4 MiB for the QEMU log) moves to `NAME.1`, replacing the one there, so a boot keeps at most twice that, its latest; a QEMU log that was moved aside starts with a line saying so. |
 | `consoles/` | The console, `console.sock`, unless consoles live elsewhere (see [Serial ports](#serial-ports)). |
-| `status.json` | The runner's last published status, which `ogvm show` reads. |
+| `status.json` | The runner's last published status, which `ogvm show` reads. The runner also keeps a copy in the container's memory, in `/dev/shm`, which `ogvm show` in the container reads instead when it is newer: while the disk is full, `status.json` can't be updated. (With `docker run --ipc=host`, that is the host's `/dev/shm`, where a copy, `ogvm-status-*.json`, can outlive its container.) |
 | `tmp/`, `lock` | Runtime files, and the lock that one `ogvm run` holds. A CM8100's unpacked initramfs stays in `tmp/`: a boot by the same ogvm uses it again if its SHA256, and that of the signed kernel it came from, are still those recorded with it. |
 
 ogvm prepares a VM only in an empty directory, staging its work inside it and writing
@@ -696,16 +698,19 @@ Keep `-s` and `any` in conditions of your own: in the first moments, ogvm has no
 yet, and jq 1.6 with `-e` alone takes the empty answer for a yes.
 
 A waiter also checks that it is the run it waits for and that the snapshot is fresh, as below.
-The runner replaces it atomically whenever something in it changes. Within its
-`status_version` (1), fields are only ever added, never changed or removed. Fields that
-don't apply yet are left out, so test them with defaults, as with `jq`'s `//`.
+The runner replaces it atomically whenever something in it changes. While the disk that
+holds the VM is full, `status.json` goes stale, but `ogvm show --json` in the container
+prints the runner's copy of it, which stays fresh. Within its `status_version` (1), fields
+are only ever added, never changed or removed. Fields that don't apply yet are left out, so
+test them with defaults, as with `jq`'s `//`.
 
 | Field | |
 |---|---|
 | `status_version` | 1. |
 | `run_id` | Identifies the `ogvm run` that wrote it. A restarted container has a new one, so wait for a different `run_id` before reading the rest. |
 | `state` | `preparing`, `starting` (QEMU is being started; between boots too), `running` (the guest has been started), or, once the run is over, `stopped` or `failed` (with `error`). |
-| `updated`, `heartbeat_seconds` | While the runner runs, it rewrites the snapshot at least every `heartbeat_seconds` (10). A snapshot in a non-final state that is much older than that, say three heartbeats, is stale: its runner is gone or stuck. Within the runner's PID namespace, `pid`, `pid_start`, `boot_id` and `pid_namespace` identify the runner for an exact check; `ogvm show` makes it. |
+| `paused` | Since when and why QEMU has paused the Opengear: the disk that holds the VM is full. In the rare case that QEMU doesn't answer ogvm's question why, it says that instead. `state` stays `running`, and `access` and `login` are left out until the Opengear goes on, which ogvm lets it do within about a minute once 1 GiB is free on that disk. |
+| `updated`, `heartbeat_seconds` | While the runner runs, it rewrites the snapshot at least every `heartbeat_seconds` (10). A snapshot in a non-final state that is much older than that, say three heartbeats, is stale: its runner is gone or stuck, or, if `ogvm show --json` in the container prints a fresh one, the disk that holds the VM is full. Within the runner's PID namespace, `pid`, `pid_start`, `boot_id` and `pid_namespace` identify the runner for an exact check; `ogvm show` makes it. |
 | `boots` | The QEMU launches of this run: it goes up at each guest reboot. |
 | `qemu` | The QEMU build of this run. |
 | `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |

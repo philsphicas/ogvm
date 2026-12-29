@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,9 +35,12 @@ type QMP struct {
 	mu      sync.Mutex
 	nextID  uint64
 	pending map[uint64]chan Message
-	// Events delivers QMP events in order. The reader queues every event
-	// it has read before Done closes.
+	// Events delivers the QMP events named in watch, in order. The reader
+	// queues every one it has read before Done closes, and drops the
+	// others: QEMU can send some in floods, such as BLOCK_IO_ERROR, one
+	// for each failed request since QEMU 10.0.10.
 	Events chan Message
+	watch  []string
 	done   chan struct{}
 	err    error
 	// ended is when the connection ended, set before done closes.
@@ -44,8 +48,9 @@ type QMP struct {
 }
 
 // OpenQMP connects to the QMP socket at path and checks that QEMU's -name
-// is name. Cancelling ctx abandons the handshake.
-func OpenQMP(ctx context.Context, path, name string) (q *QMP, err error) {
+// is name. Events delivers the events named in watch. Cancelling ctx
+// abandons the handshake.
+func OpenQMP(ctx context.Context, path, name string, watch ...string) (q *QMP, err error) {
 	dialer := net.Dialer{Timeout: 3 * time.Second}
 	conn, err := dialer.DialContext(ctx, "unix", path)
 	if err != nil {
@@ -62,7 +67,7 @@ func OpenQMP(ctx context.Context, path, name string) (q *QMP, err error) {
 		}
 	}()
 	q = &QMP{conn: conn, reader: bufio.NewScanner(conn), pending: map[uint64]chan Message{},
-		Events: make(chan Message, 64), done: make(chan struct{})}
+		Events: make(chan Message, 64), watch: watch, done: make(chan struct{})}
 	q.reader.Buffer(make([]byte, 4096), 1024*1024)
 	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 	if !q.reader.Scan() {
@@ -110,6 +115,9 @@ func (q *QMP) readLoop() {
 			return
 		}
 		if m.Event != "" {
+			if !slices.Contains(q.watch, m.Event) {
+				continue
+			}
 			select {
 			case q.Events <- m:
 			default:
