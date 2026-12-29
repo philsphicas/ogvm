@@ -75,6 +75,22 @@ func TestModels(t *testing.T) {
 	}
 }
 
+// A new CM8100 disk is a physical CM8148's eMMC, partitioned the same way.
+func TestCM8100DiskIsTheHardwares(t *testing.T) {
+	spec, _ := SpecFor(CM8100)
+	want := []Partition{
+		{"boot", 2048, 497664},
+		{"rootfs-0", 499712, 3129344},
+		{"config-0", 3629056, 780288},
+		{"rootfs-1", 4409344, 3129344},
+		{"config-1", 7538688, 780288},
+		{"nvram", 8318976, 52873216},
+	}
+	if spec.DiskBytes != 61194240*512 || !slices.Equal(spec.Partitions, want) {
+		t.Errorf("a new disk has %d bytes, partitioned %v", spec.DiskBytes, spec.Partitions)
+	}
+}
+
 func TestModelExamples(t *testing.T) {
 	for _, c := range []struct {
 		name             string

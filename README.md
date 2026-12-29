@@ -15,6 +15,11 @@ You need:
   Linux shell)
 - KVM (`/dev/kvm`); without it, start with the CM8148-10G below
 - 4 CPUs and 8 GiB of memory to spare
+- about 4 GiB of free disk space to start with, for ogvm's image and for creating the
+  Opengear, whose disk then takes about 2 GiB and grows as the Opengear writes to it, up to
+  64 GiB (29.18 GiB on a CM8100). If the host's disk fills up, the Opengear freezes,
+  although `docker ps` and `ogvm show` still say it's running; free some space, then
+  restart its container, which to the Opengear is like a power cut.
 - the firmware, such as `OM22xx-26.11.1-production-signed.raucb`, from Opengear's customer
   portal (which needs a login)
 
@@ -318,7 +323,8 @@ error (`error={}`).
 VMs that finished setup with 0.3.2 keep their settings. Finish an interrupted 0.3.2
 setup with that version before upgrading, or create a new VM. A VM made with this
 version can run on 0.3.2 again once it has finished setup or, without settings,
-reached its first login prompt.
+reached its first login prompt. A CM8100 VM with a 29.18 GiB disk can't: 0.4.0 and
+older refuse it (see [CM8100](#cm8100)).
 
 ### CPUs and memory
 
@@ -793,6 +799,16 @@ The ogvm kernel has the drivers built in. ogvm prevents it from loading the firm
 modules and from running `modprobe` on demand. Otherwise the kernel can run `modprobe`
 thousands of times during first-boot configuration, enough to make it time out.
 
+The disk is that of a physical CM8148: 29.18 GiB, with the same partitions, and 25 GiB
+of it for `/mnt/nvram`, where the Opengear keeps its logs and its Docker containers and
+images. On the host, it takes only what the Opengear has written, about 2 GiB after the
+first setup. ogvm 0.4.0 and older refuse a VM with this disk, which still runs with this
+version afterwards. A VM or golden image created by ogvm 0.4.0 or older, and a clone of
+such a golden image, keeps the disk it was created with: 8 GiB, with about 3.9 GiB for
+`/mnt/nvram`. ogvm never resizes a disk, and `ogvm show` gives its size. For the larger
+disk, create a new VM; it can take over the old one's configuration from `ogcli export`
+as its [startup config](#startup-config).
+
 Differences from the hardware:
 
 - A Cortex-A15 rather than a Cortex-A9.
@@ -916,8 +932,8 @@ its TPM state is a copy. So the golden image must stay at the same path in the c
 unchanged, for as long as its clones exist. ogvm checks the golden image's SHA256s when it
 creates a clone, and its size and modification time each time a clone starts. Each running
 clone holds the golden image's lock shared. A clone stores only what it writes: about
-15 MiB per boot on an OM2200, a few hundred MiB on a CM8100. An upgrade writes the new slot
-into the clone's own disk, too.
+15 MiB per boot on an OM2200, and 500 to 800 MiB on a CM8100 by the end of its first
+setup. An upgrade writes the new slot into the clone's own disk, too.
 
 A clone has the golden image's model, firmware and BIOS: `OGVM_MODEL` and `OGVM_FIRMWARE`
 may be unset or repeat them. It starts with the golden image's CPUs and memory, which

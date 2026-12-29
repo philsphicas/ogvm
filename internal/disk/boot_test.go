@@ -446,6 +446,69 @@ func TestCheckBacking(t *testing.T) {
 	}
 }
 
+// A CM8100 disk can have either size, a new one's or one's from ogvm 0.4.0
+// and older, and a clone has its golden image's.
+func TestCheckSizes(t *testing.T) {
+	if err := tool.Require("qemu-img"); err != nil {
+		t.Skip(err)
+	}
+	cm, _ := model.SpecFor(model.CM8100)
+	om, _ := model.SpecFor(model.OM2200)
+	const legacy = 8 << 30
+	dir := t.TempDir()
+	ctx := context.Background()
+	sizes := map[string]int64{}
+	image := func(name string, size int64, backing string) string {
+		path := filepath.Join(dir, name)
+		args := []string{"create", "-q", "-f", "qcow2"}
+		if backing != "" {
+			args = append(args, "-b", backing, "-F", "qcow2")
+		}
+		if _, err := tool.Run(ctx, nil, 0, "qemu-img", append(args, path, fmt.Sprint(size))...); err != nil {
+			t.Fatal(err)
+		}
+		sizes[path] = size
+		return path
+	}
+	newDisk, oldDisk := image("new.qcow2", cm.DiskBytes, ""), image("old.qcow2", legacy, "")
+	tools := Tools{QEMUImg: "qemu-img"}
+	for _, tc := range []struct {
+		name          string
+		spec          model.Spec
+		disk, backing string
+		ok            bool
+	}{
+		{"a new disk", cm, newDisk, "", true},
+		{"a disk from ogvm 0.4.0", cm, oldDisk, "", true},
+		{"a clone of a new golden image", cm, image("new-clone.qcow2", cm.DiskBytes, newDisk), newDisk, true},
+		{"a clone of an old golden image", cm, image("old-clone.qcow2", legacy, oldDisk), oldDisk, true},
+		{"a larger clone of an old golden image", cm, image("larger.qcow2", cm.DiskBytes, oldDisk), oldDisk, false},
+		{"a smaller clone of a new golden image", cm, image("smaller.qcow2", legacy, newDisk), newDisk, false},
+		{"a sector more", cm, image("more.qcow2", cm.DiskBytes+512, ""), "", false},
+		{"a sector less", cm, image("less.qcow2", legacy-512, ""), "", false},
+		{"an OM2200 disk", om, image("om.qcow2", om.DiskBytes, ""), "", true},
+		{"a CM8100 disk from ogvm 0.4.0 on an OM2200", om, oldDisk, "", false},
+		{"an empty disk on an OM2200", om, image("empty.qcow2", 0, ""), "", false},
+	} {
+		if err := Check(ctx, tc.disk, tc.spec, tools, tc.backing); (err == nil) != tc.ok {
+			t.Errorf("%s: %v", tc.name, err)
+		}
+		if size, err := Size(tc.disk); err != nil || size != sizes[tc.disk] {
+			t.Errorf("%s: Size = %d, %v", tc.name, size, err)
+		}
+	}
+	raw := filepath.Join(dir, "raw")
+	if _, err := Size(raw); err == nil {
+		t.Error("Size read a missing disk")
+	}
+	if err := os.WriteFile(raw, make([]byte, 512), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Size(raw); err == nil {
+		t.Error("Size read a raw disk")
+	}
+}
+
 func TestUnwindAgain(t *testing.T) {
 	attempted := maps.Clone(initialEnvironment())
 	attempted["platypus_0_TRY"] = "1"

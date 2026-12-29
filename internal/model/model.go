@@ -44,15 +44,24 @@ type Spec struct {
 	// minimum and maximum bound OGVM_CPUS and OGVM_MEMORY.
 	DefaultCPUs, MinCPUs, MaxCPUs       int
 	DefaultMemory, MinMemory, MaxMemory int
-	// DiskBytes is the virtual size of the disk.
+	// DiskBytes is the virtual size of a new disk.
 	DiskBytes int64
-	// Partitions is the disk's GPT layout, in table order.
+	// LegacyDiskBytes, if not 0, is the size of the disks that ogvm
+	// 0.4.0 and older made, which still run as they are.
+	LegacyDiskBytes int64
+	// Partitions is a new disk's GPT layout, in table order.
 	Partitions []Partition
 }
 
 // KVM reports whether the platform runs under KVM and needs /dev/kvm;
 // otherwise it is emulated.
 func (s Spec) KVM() bool { return s.Accel == "kvm" }
+
+// DiskSize reports whether a disk of bytes is one of the platform's: a new
+// disk, or one that an older ogvm made.
+func (s Spec) DiskSize(bytes int64) bool {
+	return bytes == s.DiskBytes || s.LegacyDiskBytes != 0 && bytes == s.LegacyDiskBytes
+}
 
 // Partition is one GPT partition, in 512-byte sectors.
 type Partition struct {
@@ -67,6 +76,9 @@ const (
 )
 
 const gib int64 = 1 << 30
+
+// cm8100DiskBytes is the size of a CM8148's eMMC: 61194240 sectors.
+const cm8100DiskBytes int64 = 61194240 * 512
 
 // layout is the firmware's GPT layout: boot, two rootfs/config slot pairs,
 // and nvram filling the rest of the disk, before the backup GPT.
@@ -92,10 +104,13 @@ var specs = map[Platform]Spec{
 		DiskBytes:  64 * gib,
 		Partitions: layout(64*gib, 12505088, 3125248),
 	},
-	// The hardware's 1.5 GiB rootfs and 381 MiB config partitions are kept,
-	// but not its 29 GiB eMMC: first boot erases nvram, and QEMU writes
-	// every block the guest erases. Without highmem, a 32-bit guest has at
-	// most 3 GiB.
+	// The disk is a CM8148's eMMC, partitioned as on the hardware, with
+	// 25 GiB of nvram. The firmware discards nvram as it formats it on first
+	// boot, and QEMU writes nothing for that, so the qcow2 file grows only
+	// with what the guest writes. Disks made by ogvm 0.4.0 and older have
+	// 8 GiB, and rootfs partitions of 3145728 sectors; they stay as they
+	// are. Once a disk is made, ogvm uses only its boot partition, which is
+	// the same on both. Without highmem, a 32-bit guest has at most 3 GiB.
 	CM8100: {
 		Compatible: "opengear-ogarmada", DefaultModel: "CM8148-10G",
 		Machine: "virt-8.2,highmem=off", CPU: "cortex-a15", Accel: "tcg,thread=multi",
@@ -121,8 +136,9 @@ var specs = map[Platform]Spec{
 			"mitigations=off norandmaps printk.time=1",
 		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
 		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
-		DiskBytes:  8 * gib,
-		Partitions: layout(8*gib, 3145728, 780288),
+		DiskBytes:       cm8100DiskBytes,
+		LegacyDiskBytes: 8 * gib,
+		Partitions:      layout(cm8100DiskBytes, 3129344, 780288),
 	},
 }
 

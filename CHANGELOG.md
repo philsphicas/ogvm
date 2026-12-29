@@ -4,6 +4,26 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.5.0
+
+**New CM8100 VMs get the disk of a physical CM8148:** 29.18 GiB instead of 8, with the same partitions as on the hardware. `/mnt/nvram`, where the Opengear keeps its logs and its Docker containers and images, now has 25 GiB instead of about 3.9, so what fits on a CM8148 fits in the VM too. The same goes for new golden images and their clones. See [CM8100](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#cm8100).
+
+In our tests, the larger disk made no measurable difference to how long a VM takes to set up or restart. On the host, a new CM8100 VM's disk took 1.8 to 1.9 GiB after its first setup, 540 to 590 MiB more than before, and it grows from there as the Opengear writes to it. A new golden image's disk took 160 to 360 MiB more, and a clone's 190 to 280 MiB more. If the host's disk fills up, the Opengear freezes; the [quick start](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#quick-start) says what to do then.
+
+### Also new
+
+- `ogvm show` gives the size of the VM's disk.
+
+### Before you upgrade
+
+**Existing VMs, golden images and clones keep their disk** and work with 0.5.0 as they are: ogvm never resizes a disk, and a clone always has its golden image's size. For the larger disk, create a new VM; it can take over the old one's configuration from `ogcli export` as its [startup config](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#startup-config).
+
+**A CM8100 VM with a 29.18 GiB disk can't go back to 0.4.0 or older.** 0.5.0 creates every new CM8100 VM and golden image with that disk, and a clone always has its golden image's. The older versions refuse such a VM, with an error such as `ogvm: /data/disk.qcow2 is not the VM's 8 GiB qcow2 disk`, and 0.5.0 can still use it afterwards. All other VMs can go back to 0.4.0, even after they have run with 0.5.0. `ogvm show` tells which disk a VM has.
+
+**OM2200 VMs don't change.**
+
+**Coming from a version before 0.4.0?** Then please read "Before you upgrade" in the [notes of 0.4.0](https://github.com/philsphicas/ogvm/releases/tag/v0.4.0) first.
+
 ## 0.4.0
 
 **Trying out an Opengear now takes one command.** In the folder with the firmware, run this with the name of your file:

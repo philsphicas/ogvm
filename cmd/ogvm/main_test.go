@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
+	"encoding/binary"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -97,13 +98,21 @@ func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
+	// Only a qcow2 header, of a 64 GiB disk.
+	header := append([]byte("QFI\xfb\x00\x00\x00\x03"), make([]byte, 24)...)
+	binary.BigEndian.PutUint32(header[20:], 16)
+	binary.BigEndian.PutUint64(header[24:], 64<<30)
+	if err := os.WriteFile(filepath.Join(dir, vmdir.DiskFile), header, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	// With no status: the record is vm.json's.
 	var out bytes.Buffer
 	if err := show(&out, dir); err != nil {
 		t.Fatal(err)
 	}
 	want := "failed: invalid username; correct the settings and create a new VM"
-	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "Assets        BIOS abababababab, the VM's own; last used QEMU 9.2.4-0123456789ab\n") {
+	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "Assets        BIOS abababababab, the VM's own; last used QEMU 9.2.4-0123456789ab\n") ||
+		!strings.Contains(out.String(), "Disk          64 GiB\n") {
 		t.Fatalf("show:\n%s", out.String())
 	}
 	vm.Provisioning = vmdir.Provisioning{Complete: true, StartupConfigPartial: true, StartupConfig: sum}
@@ -136,6 +145,24 @@ func TestBIOSPin(t *testing.T) {
 	} {
 		if got := biosPin(sum); got != want {
 			t.Errorf("got %q, want %q", got, want)
+		}
+	}
+}
+
+func TestDiskSize(t *testing.T) {
+	cm, _ := model.SpecFor(model.CM8100)
+	om, _ := model.SpecFor(model.OM2200)
+	for _, tc := range []struct {
+		size int64
+		spec model.Spec
+		want string
+	}{
+		{cm.DiskBytes, cm, "29.18 GiB"},
+		{8 << 30, cm, "8 GiB, from ogvm 0.4.0 or older (a new VM gets 29.18 GiB)"},
+		{64 << 30, om, "64 GiB"},
+	} {
+		if got := diskSize(tc.size, tc.spec); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
 		}
 	}
 }
