@@ -135,7 +135,7 @@ func (r *runner) heartbeat() (stop func()) {
 			}
 		}
 	})
-	return func() { close(done); wg.Wait() }
+	return sync.OnceFunc(func() { close(done); wg.Wait() })
 }
 
 // publishSerial publishes which of ports have a client, and which of those

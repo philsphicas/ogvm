@@ -236,9 +236,13 @@ func TestServeAccess(t *testing.T) {
 	}
 	stop := r.serveAccess(t.Context(), m.access(), false, call)
 	want := vmdir.Access{Via: "net3", HTTPS: 443, User: "root", InitialPassword: "default"}
-	if a := r.status.Access; a == nil || *a != want || !strings.Contains(log.String(), "cannot listen on container port 22") ||
-		!strings.Contains(log.String(), want.String()) {
-		t.Fatalf("access %+v, log %q", a, log)
+	// The listener's goroutine can still write to the log.
+	r.logMu.Lock()
+	out := log.String()
+	r.logMu.Unlock()
+	if a := r.status.Access; a == nil || *a != want || !strings.Contains(out, "cannot listen on container port 22") ||
+		!strings.Contains(out, want.String()) {
+		t.Fatalf("access %+v, log %q", a, out)
 	}
 	client, err := net.DialTimeout("tcp4", front.Addr().String(), 5*time.Second)
 	if err != nil {
