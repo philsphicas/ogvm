@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -526,10 +527,13 @@ type Selection struct {
 	// Note says how the boot order led to this slot, if not as usual: a
 	// fall back past a slot that did not boot, or a new slot's first boot.
 	Note string
+	// FallbackToNew: the slot picked in a fall back has not booted
+	// since it was installed.
+	FallbackToNew bool
 	// Other is the other slot, as this boot found it.
 	Other Slot
-	// previous is the GRUB environment before this boot attempt.
-	previous []byte
+	// The GRUB environment before and as written by Prepare.
+	previous, prepared []byte
 	// again: Unwind left the boot order picking Slot again.
 	again bool
 }
@@ -705,15 +709,18 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 	if err := os.Rename(filepath.Join(work, slot+".bin"), kernel); err != nil {
 		return nil, err
 	}
+	// A slot selected without a BOOTED mark must be good and untried.
+	// Require an explicit zero: a missing mark tells us nothing.
+	fallbackToNew := strings.Fields(env["ORDER"])[0] != slot && env[slot+"_BOOTED"] == "0"
 	env[slot+"_TRY"], env[slot+"_BOOTED"] = "1", "0"
 	block, err := encodeEnvironment(env)
 	if err != nil {
 		return nil, err
 	}
 	sel := &Selection{
-		Slot: slot, Kernel: kernel, Version: slots[slot].Version, previous: current,
+		Slot: slot, Kernel: kernel, Version: slots[slot].Version, previous: current, prepared: block,
 		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
-		Note:    bootNote(env, slot, slots),
+		Note:    bootNote(env, slot, slots), FallbackToNew: fallbackToNew,
 	}
 	for _, name := range Slots {
 		if name != slot {
@@ -824,6 +831,39 @@ func (s *Selection) Restore(ctx context.Context, diskPath, rundir string, tools 
 	}
 	defer v.close()
 	return writeEnvironment(ctx, diskPath, v, s.previous, tools)
+}
+
+// UndoEarlyRestart is for a quiet guest restart before any disk write.
+// Keep the only slot that has booted, but only with the original firmware
+// in both slots and the original order and marks except for that one boot.
+// Unlike Unwind, do nothing if the guest changed even one other entry.
+// version is the VM's original firmware version, required by vm.json.
+// On any error keep the attempt record for Recover.
+func (s *Selection) UndoEarlyRestart(ctx context.Context, diskPath, rundir, version string, tools Tools) (Recovery, error) {
+	if s.Version != version || s.Other.Version != version {
+		return Untouched, nil
+	}
+	previous, err := parseEnvironment(s.previous)
+	if err != nil {
+		return Untouched, err
+	}
+	want := initialEnvironment()
+	want[Slots[0]+"_BOOTED"] = "1"
+	if !maps.Equal(previous, want) {
+		return Untouched, nil
+	}
+	v, err := openView(ctx, diskPath, rundir, tools)
+	if err != nil {
+		return Untouched, err
+	}
+	defer v.close()
+	if err := v.environment(ctx); err != nil {
+		return Untouched, err
+	}
+	if !bytes.Equal(v.raw, s.prepared) {
+		return Untouched, nil
+	}
+	return Undone, writeEnvironment(ctx, diskPath, v, s.previous, tools)
 }
 
 // Unwind undoes the boot attempt that Prepare recorded if the guest ran but

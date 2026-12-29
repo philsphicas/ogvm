@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
@@ -74,6 +75,8 @@ func TestMain(m *testing.M) {
 type fakeBoot struct {
 	Say                                  string
 	Write, MarkGood, RemoveTPM, Poweroff bool
+	// Other changes the firmware makes to the GRUB environment.
+	Marks                                map[string]string
 	RefuseCont, ContNoReply, Crash, Hang bool
 	RefuseEth0, FullDisk                 bool
 	// The first cont of a FullDisk guest finds the disk full again.
@@ -382,8 +385,8 @@ func fakeQEMU(args []string) int {
 				case <-time.After(5 * time.Second):
 					logf("no console")
 				}
-				if boot.MarkGood {
-					if err := markGood(filepath.Join(dir, vmdir.DiskFile), filepath.Join(dir, vmdir.TmpDir)); err != nil {
+				if boot.MarkGood || boot.Marks != nil {
+					if err := markSlot(filepath.Join(dir, vmdir.DiskFile), filepath.Join(dir, vmdir.TmpDir), boot); err != nil {
 						logf("marking good: %v", err)
 					}
 				}
@@ -432,10 +435,9 @@ func fakeQEMU(args []string) int {
 	return 0
 }
 
-// markGood marks the slot being booted, as the runner's attempt record in
-// rundir names it, booted in the GRUB environment of the disk at path, as
-// the firmware does once it has booted.
-func markGood(path, rundir string) error {
+// markSlot makes the firmware's changes to the GRUB environment of the
+// disk at path. The runner's attempt record in rundir names the slot.
+func markSlot(path, rundir string, boot fakeBoot) error {
 	ctx := context.Background()
 	data, err := os.ReadFile(filepath.Join(rundir, "attempt.json"))
 	if err != nil {
@@ -471,7 +473,10 @@ func markGood(path, rundir string) error {
 			env[k] = v
 		}
 	}
-	env[attempt.Slot+"_TRY"], env[attempt.Slot+"_BOOTED"] = "0", "1"
+	if boot.MarkGood {
+		env[attempt.Slot+"_TRY"], env[attempt.Slot+"_BOOTED"] = "0", "1"
+	}
+	maps.Copy(env, boot.Marks)
 	block := "# GRUB Environment Block\n"
 	for _, k := range slices.Sorted(maps.Keys(env)) {
 		block += k + "=" + env[k] + "\n"
@@ -591,7 +596,7 @@ func fakeRun(t *testing.T, env map[string]string, change func(*vmdir.VM), boots 
 	}
 	vm := &vmdir.VM{Schema: vmdir.Schema, ID: "0123456789abcdef01234567", Created: time.Unix(0, 0).UTC(), CreatedBy: "ogvm test",
 		Model: "OM2248-10G", Platform: "om2200",
-		Firmware: vmdir.Firmware{Version: "25.11.9", BundleSHA256: strings.Repeat("0", 64), SignerSHA256: bundle.CertPin(cert),
+		Firmware: vmdir.Firmware{Version: disktest.Version, BundleSHA256: strings.Repeat("0", 64), SignerSHA256: bundle.CertPin(cert),
 			SignerCertificate: string(bundle.EncodeCertificate(cert))},
 		Assets: pins, Resources: &vmdir.Resources{CPUs: 2, MemoryMiB: 2048},
 		Provisioning: vmdir.Provisioning{OptedOut: true, Complete: true}, TPMInitialized: true}
@@ -731,6 +736,158 @@ func TestARestartAfterDiskWritesFallsBack(t *testing.T) {
 var fresh = map[string]string{"ORDER": "platypus_0 platypus_1",
 	"platypus_0_OK": "1", "platypus_0_TRY": "0", "platypus_0_BOOTED": "0",
 	"platypus_1_OK": "1", "platypus_1_TRY": "0", "platypus_1_BOOTED": "0"}
+
+var onlyFirst = with(fresh, "platypus_0_BOOTED", "1")
+
+func TestAQuietRestartKeepsTheOnlyBootedSlot(t *testing.T) {
+	dir, log, qemu, err := fakeRun(t, onlyFirst, func(vm *vmdir.VM) {
+		// After a clean first poweroff the mark on disk is how ogvm
+		// learns on this start that the first boot finished.
+		vm.NeverBooted = true
+		vm.Provisioning = vmdir.Provisioning{Complete: true, Hostname: "lab"}
+	}, fakeBoot{Say: kernelSays + "reboot: Restarting system\n"})
+	if err == nil || !strings.Contains(err.Error(), "before writing anything to its disk. Its firmware gave no reason") ||
+		!strings.Contains(err.Error(), "the VM's TPM state, or its model or BIOS") ||
+		!strings.Contains(err.Error(), "Check that the VM directory and its settings are as they were") ||
+		!strings.Contains(err.Error(), "the next start tries the same system (platypus_0) again") ||
+		!strings.Contains(err.Error(), "platypus_1) has never been set up") || strings.Count(qemu, "launch") != 1 {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if s, readErr := vmdir.ReadStatus(dir); readErr != nil || s.State != vmdir.StateFailed || s.Error != err.Error() || s.FallbackToNew {
+		t.Fatalf("status: %+v, %v", s, readErr)
+	}
+	got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
+	if recorded, _ := attempted(t, dir); recorded || !maps.Equal(got, onlyFirst) {
+		t.Fatalf("the GRUB environment %v, attempt recorded %t", got, recorded)
+	}
+}
+
+func TestAQuietRestartLeavesOtherAttemptsAlone(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		env     map[string]string
+		change  func(*vmdir.VM)
+		marks   map[string]string
+		unknown bool
+	}{
+		{name: "upgrade trial", env: installed},
+		{name: "both booted", env: booted},
+		{name: "other tried", env: with(onlyFirst, "platypus_1_TRY", "1")},
+		{name: "one in the order", env: with(onlyFirst, "ORDER", "platypus_0")},
+		{name: "stale booted mark", env: with(onlyFirst, "platypus_0_OK", "0")},
+		{name: "not the original version", change: func(vm *vmdir.VM) { vm.Firmware.Version = "2.0.0" }},
+		{name: "awaiting first login", change: func(vm *vmdir.VM) { vm.AwaitingLogin = true }},
+		{name: "awaiting setup", change: pendingSetup},
+		{name: "unknown disk stamp", unknown: true},
+		{name: "changed order", marks: map[string]string{"ORDER": "platypus_1 platypus_0"}},
+		{name: "marked bad", marks: map[string]string{"platypus_0_OK": "0"}},
+		{name: "other mark changed", marks: map[string]string{"platypus_1_TRY": "1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := tc.env
+			if env == nil {
+				env = onlyFirst
+			}
+			if tc.unknown || tc.marks != nil {
+				// Even a change invisible in the file's size and timestamp
+				// must keep ogvm from undoing the attempt.
+				saved := stampDisk
+				t.Cleanup(func() { stampDisk = saved })
+				stampDisk = func(string) (diskStamp, error) {
+					if tc.unknown {
+						return diskStamp{}, syscall.EIO
+					}
+					return diskStamp{}, nil
+				}
+			}
+			dir, log, qemu, err := fakeRun(t, env, tc.change, fakeBoot{Say: kernelSays, Marks: tc.marks})
+			if err == nil || !strings.Contains(err.Error(), "restarted without marking platypus_0 good") ||
+				strings.Contains(err.Error(), "could not tell whether") != tc.unknown || strings.Count(qemu, "launch") != 1 {
+				t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+			}
+			want := with(env, "platypus_0_TRY", "1", "platypus_0_BOOTED", "0")
+			maps.Copy(want, tc.marks)
+			got := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile))
+			if recorded, _ := attempted(t, dir); recorded || !maps.Equal(got, want) {
+				t.Fatalf("the GRUB environment %v, want %v; attempt recorded %t", got, want, recorded)
+			}
+		})
+	}
+}
+
+func TestAFailedUndoOfAQuietRestartKeepsTheRecord(t *testing.T) {
+	// After Prepare and the launch, fail either the read of the boot
+	// partition or the write of the restored environment.
+	for _, name := range []string{"qemu-img", "qemu-io"} {
+		t.Run(name, func(t *testing.T) {
+			real, err := exec.LookPath(name)
+			if err != nil {
+				t.Skip(err)
+			}
+			bin := t.TempDir()
+			writeFile(t, filepath.Join(bin, name), []byte(`#!/bin/sh
+if test -f "$OGVM_FAKE_SCRIPT.n"; then exit 1; fi
+exec "$OGVM_REAL_TOOL" "$@"
+`), 0o755)
+			t.Setenv("OGVM_REAL_TOOL", real)
+			path := os.Getenv("PATH")
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+path)
+			dir, log, qemu, err := fakeRun(t, onlyFirst, nil, fakeBoot{Say: kernelSays})
+			recorded, started := attempted(t, dir)
+			if err == nil || !strings.Contains(err.Error(), "undoing the boot attempt") || strings.Contains(err.Error(), "next start tries") ||
+				!recorded || !started || strings.Count(qemu, "launch") != 1 {
+				t.Fatalf("Run: %v, attempt %t, started %t\nlog:\n%s\nQEMU:\n%s", err, recorded, started, log, qemu)
+			}
+			t.Setenv("PATH", path)
+			image := filepath.Join(dir, vmdir.DiskFile)
+			got, _, err := disk.Recover(t.Context(), image, filepath.Join(dir, vmdir.TmpDir), disk.Tools{QEMUImg: "qemu-img", QEMUIO: "qemu-io"})
+			if recorded, _ := attempted(t, dir); err != nil || got != disk.Undone || recorded || !maps.Equal(grubEnvironment(t, image), onlyFirst) {
+				t.Fatalf("Recover: %v, %v; attempt recorded %t", got, err, recorded)
+			}
+		})
+	}
+}
+
+func TestAFallbackToANewSlotOutlastsItsFirstBoot(t *testing.T) {
+	for _, tc := range []struct {
+		first  fakeBoot
+		change func(*vmdir.VM)
+	}{
+		{fakeBoot{Say: kernelSays, Write: true}, nil},
+		{fakeBoot{Say: "Starting services\n"}, func(vm *vmdir.VM) {
+			vm.Provisioning = vmdir.Provisioning{Complete: true, Hostname: "lab"}
+		}},
+	} {
+		dir, log, qemu, err := fakeRun(t, onlyFirst, tc.change, tc.first,
+			fakeBoot{Say: "Welcome\n", MarkGood: true, WaitFor: "cannot listen on container port 22"},
+			fakeBoot{Say: "Welcome\n", Poweroff: true, WaitFor: "cannot listen on container port 22"})
+		boots := strings.Split(log, "booting platypus_1")
+		if err != nil || len(boots) != 3 || !strings.Contains(boots[1], "use default") || !strings.Contains(boots[2], "use default") ||
+			strings.Count(qemu, "launch") != 3 {
+			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+		}
+		if vm, err := vmdir.Load(dir); err != nil || !vm.FallbackToNew {
+			t.Fatalf("vm.json: %+v, %v", vm, err)
+		}
+		if s, err := vmdir.ReadStatus(dir); err != nil || !s.FallbackToNew || s.Slot != "platypus_1" {
+			t.Fatalf("status: %+v, %v", s, err)
+		}
+	}
+}
+
+func TestAStartAfterAFallbackKeepsTheWarning(t *testing.T) {
+	// A later upgrade can put the original slot first again without
+	// bringing back its old settings.
+	dir, log, qemu, err := fakeRun(t, installed, func(vm *vmdir.VM) {
+		vm.FallbackToNew = true
+	}, fakeBoot{Say: "Welcome\n", MarkGood: true, Poweroff: true})
+	if err != nil {
+		t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+	if s, err := vmdir.ReadStatus(dir); err != nil || !s.FallbackToNew || s.Slot != "platypus_0" {
+		t.Fatalf("status: %+v, %v", s, err)
+	}
+}
 
 func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
 	_, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) { vm.NeverBooted = true },
@@ -1369,12 +1526,13 @@ func TestAHostStopLeavesTheAttemptForTheNextStart(t *testing.T) {
 }
 
 func TestAPoweroffSettlesTheAttempt(t *testing.T) {
-	dir, log, qemu, err := fakeRun(t, booted, nil, fakeBoot{Say: "Welcome\n", Poweroff: true})
+	// Even a quiet poweroff without a disk write is not a restart.
+	dir, log, qemu, err := fakeRun(t, onlyFirst, nil, fakeBoot{Say: kernelSays, Poweroff: true})
 	if recorded, _ := attempted(t, dir); err != nil || recorded {
 		t.Fatalf("Run: %v, attempt recorded %v\nlog:\n%s\nQEMU:\n%s", err, recorded, log, qemu)
 	}
 	// As the guest left it: it did not mark the slot.
-	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); !maps.Equal(env, with(booted, "platypus_0_TRY", "1", "platypus_0_BOOTED", "0")) {
+	if env := grubEnvironment(t, filepath.Join(dir, vmdir.DiskFile)); !maps.Equal(env, with(onlyFirst, "platypus_0_TRY", "1", "platypus_0_BOOTED", "0")) {
 		t.Fatalf("the GRUB environment %v", env)
 	}
 }

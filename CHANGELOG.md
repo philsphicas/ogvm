@@ -15,6 +15,8 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 ### Also new
 
 - `ogvm show` gives the size of the VM's disk.
+- After first-boot setup, or the first login prompt on a VM without setup, an unexplained restart before the Opengear writes to its disk could leave it back at factory settings. If the other system is untried and the firmware and boot order are unchanged, ogvm now stops with an error each time rather than switching to it. A container restart policy can keep trying the same system. Check the VM's TPM state and settings, restore a backup or create a new VM. [Firmware upgrades](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#firmware-upgrades) still fall back as before.
+- If the Opengear does fall back to a slot that hasn't booted since it was installed, `ogvm show` warns, even on later starts, that the original settings and root password may not apply.
 
 ### Before you upgrade
 
@@ -22,7 +24,7 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 
 **A CM8100 VM with a 29.18 GiB disk can't go back to 0.4.0 or older.** 0.5.0 creates every new CM8100 VM and golden image with that disk, and a clone always has its golden image's. The older versions refuse such a VM, with an error such as `ogvm: /data/disk.qcow2 is not the VM's 8 GiB qcow2 disk`, and 0.5.0 can still use it afterwards. All other VMs can go back to 0.4.0, even after they have run with 0.5.0. `ogvm show` tells which disk a VM has.
 
-**OM2200 VMs don't change.**
+**OM2200 VMs need no changes.**
 
 **Coming from a version before 0.4.0?** Then please read "Before you upgrade" in the [notes of 0.4.0](https://github.com/philsphicas/ogvm/releases/tag/v0.4.0) first.
 

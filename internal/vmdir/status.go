@@ -111,6 +111,8 @@ type Status struct {
 	// BootNote says how the boot order led to the last boot's slot, if
 	// not as usual: a fall back, or a new slot's first boot.
 	BootNote string `json:"boot_note,omitempty"`
+	// FallbackToNew is vm.json's record, not just this boot's.
+	FallbackToNew bool `json:"fallback_to_new,omitempty"`
 	// OtherSlot is the other boot slot, as the last boot found it.
 	OtherSlot *SlotStatus `json:"other_slot,omitempty"`
 	// Provisioning describes first-boot provisioning in this run, for

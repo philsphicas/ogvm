@@ -714,6 +714,7 @@ test them with defaults, as with `jq`'s `//`.
 | `boots` | The QEMU launches of this run: it goes up at each guest reboot. |
 | `qemu` | The QEMU build of this run. |
 | `slot`, `firmware_version`, `other_slot` | The boot slot and firmware of the last boot, and the other slot as it found it. |
+| `fallback_to_new` | The Opengear once fell back to a slot that had not booted since it was installed. This stays true on later starts and after upgrades. `provisioning_state` describes the VM's original setup, not necessarily its current settings. |
 | `provisioning_state` | First-boot setup: `pending`, `in_progress`, `complete`, `opted_out` (nothing to set up), or `failed` (`provisioning` says why). On later boots, `complete` doesn't mean the Opengear is ready yet. Give up on `failed`, on a final `state`, or on a stale snapshot. |
 | `startup_config_partial` | An older ogvm was interrupted during import, so the guest may hold only part of the startup config. |
 | `wiring` | `followed` (links are followed as they come and go) or `lost` (the links are no longer followed, so their states are as last seen). Older snapshots may say `fixed` (links set for the whole run). |
@@ -845,11 +846,25 @@ before the console shows its login prompt. On a CM8100 that can be minutes after
 guest answers SSH. If the slot's first boot ends before that, the next boot falls back
 to the other slot, as on hardware.
 
-A new VM is the exception: until one of its slots has booted, a guest reboot before the
+On a new VM, until one of its slots has booted, a guest reboot before the
 firmware marks its slot booted (such as the firmware restarting a slow first boot after a
 timeout) is no sign against the firmware, whose signature ogvm checked when it prepared
 the VM. That slot keeps its trial, and the next boot tries it again, unless the firmware
 marked the slot bad or changed the boot order.
+
+Once first-boot setup finishes, or the first login prompt appears on a VM without
+setup, an unexplained restart before the Opengear writes to its disk stops ogvm
+with an error. If only `platypus_0` has booted, `platypus_1` is untried, both
+still have the original firmware version and the boot order and marks haven't
+changed, the next start tries `platypus_0` again. Even if this keeps happening,
+ogvm never switches to the factory system just for that. An upgrade's first boot
+still falls back as before.
+
+ogvm doesn't retry on its own. A container restart policy can keep trying, with
+the same error each time. If so, stop the container and check that the VM's
+settings and TPM state (`tpm/` in [the VM directory](#the-vm-directory)) still
+match its disk. If you can't restore them, restore a backup of the whole VM
+directory or create a new VM.
 
 `ogvm show` reports which slot and firmware the last boot used, and the other slot:
 
@@ -861,8 +876,12 @@ Other slot    platypus_0, firmware 22.11.0; as boot 2 found it, it has booted
 A boot that falls back says so in `ogvm show` and the log, for example
 `falling back: platypus_1 (firmware 25.11.9), first in the boot order, did not finish
 its last boot`. So an Opengear back at its login prompt after an upgrade hasn't
-necessarily upgraded: check the slot and firmware. `Created` still names the bundle the
-VM was created from, and `OGVM_FIRMWARE`, if set, must still name that bundle.
+necessarily upgraded: check the slot and firmware. If the slot it falls back to hadn't
+booted since it was installed, `ogvm show` warns that the original settings and root
+password may not apply. That warning stays even after the slot boots successfully
+or you upgrade. If the password is still the factory one, use `default`.
+`Created` still names the bundle the VM was created from, and `OGVM_FIRMWARE`, if
+set, must still name that bundle.
 
 On a CM8100, the new slot's kernel release needs an ogvm kernel in this ogvm (see
 [CM8100](#cm8100)). A CM8148-10G upgraded from 25.11.9 to 26.08.2 and then to 26.11.1,
@@ -1045,8 +1064,8 @@ machine type, `pc-q35-8.2`, and SeaBIOS measures nothing else QEMU supplies into
 the disk keys are sealed against, so as far as the BIOS goes, a VM can run on another QEMU
 build. The firmware itself also extends PCR15, from inputs ogvm doesn't know. So before a
 VM's first boot on another build, back up its directory (see
-[The VM directory](#the-vm-directory)): a boot that cannot unseal the disk keys uses up its
-slot's trial. Its CPUs and memory can change on each run (see
+[The VM directory](#the-vm-directory)): a boot that cannot unseal the disk keys can use up
+its [slot's trial](#firmware-upgrades). Its CPUs and memory can change on each run (see
 [Configuration](#configuration)), and a clone of a golden image on it has its own serial
 number (see [Golden images](#golden-images)).
 

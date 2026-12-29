@@ -786,7 +786,9 @@ func TestQuietRestartError(t *testing.T) {
 		diskUnwritten: "or writing to its disk;",
 		diskUnknown:   "could not tell whether it wrote",
 	} {
-		err := quietRestartError("platypus_0", "/data/logs", wrote, "the VM's TPM state is", false)
+		m := machine{vm: testVM(), wrote: wrote}
+		m.vm.Platform, m.vm.Model = "cm8100", "CM8148-10G"
+		err := m.quietRestartError("platypus_0", "/data/logs", "")
 		if !strings.Contains(err.Error(), want) || !strings.Contains(err.Error(), "restarted itself") ||
 			!strings.Contains(err.Error(), "because the VM's TPM state is not what it was") {
 			t.Errorf("%v: %v", wrote, err)

@@ -115,7 +115,7 @@ func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 		!strings.Contains(out.String(), "Disk          64 GiB\n") {
 		t.Fatalf("show:\n%s", out.String())
 	}
-	vm.Provisioning = vmdir.Provisioning{Complete: true, StartupConfigPartial: true, StartupConfig: sum}
+	vm.Provisioning = vmdir.Provisioning{Complete: true, Hostname: "og1", StartupConfigPartial: true, StartupConfig: sum}
 	if err := vm.Save(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -125,6 +125,26 @@ func TestShowReportsFailedSetupAndLegacyPartialImport(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "complete: ") || !strings.Contains(out.String(), "perhaps partly applied (sha256 "+sum+")") {
 		t.Fatalf("show, complete:\n%s", out.String())
+	}
+	for _, fresh := range []bool{true, false} {
+		// The VM remembers a fall back even when the status doesn't.
+		vm.FallbackToNew = fresh
+		if err := vm.Save(dir); err != nil {
+			t.Fatal(err)
+		}
+		s := &vmdir.Status{Slot: "platypus_1", Provisioning: "complete"}
+		if err := vmdir.WriteStatus(dir, s); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := show(&out, dir); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out.String(), "original settings and root password may not apply") != fresh ||
+			strings.Contains(out.String(), "hostname og1") == fresh || strings.Contains(out.String(), "root password may have changed") == fresh ||
+			strings.Contains(out.String(), "provisioning complete") == fresh {
+			t.Fatalf("show, fall back to new slot %t:\n%s", fresh, out.String())
+		}
 	}
 	vm.Clone = &vmdir.Clone{Golden: "/golden", InstanceID: "fedcba987654321001234567", DiskSHA256: sum, DiskSize: 1, DiskModTime: vm.Created}
 	vm.Provisioning = vmdir.Provisioning{OptedOut: true, Complete: true}
