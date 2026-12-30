@@ -24,7 +24,10 @@ func Format(ctx context.Context, path, dir, size string) error {
 	if err := image.Close(); err != nil {
 		return err
 	}
-	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-E", "root_owner=0:0", "-d", dir, path, size); err != nil {
+	// e2fsck before version 1.47 doesn't know orphan files, which newer
+	// versions of mkfs.ext4 make by default. Firmware 25.11.9 has 1.46 and
+	// won't mount a writable stick with one.
+	if _, err := tool.Run(ctx, nil, 0, "mkfs.ext4", "-q", "-F", "-O", "^orphan_file", "-E", "root_owner=0:0", "-d", dir, path, size); err != nil {
 		return err
 	}
 	// mkfs copies the builder's UIDs. Restrict the root directory itself

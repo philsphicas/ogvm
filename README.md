@@ -598,6 +598,11 @@ Only an unconfigured Opengear runs the script. **Wait for it to finish before
 signing in.** Unlike [ogvm's setup](#first-boot), your script runs without ogvm
 holding the console or waiting to open the published ports. Keep them private.
 
+Firmware before version 26 often misses the stick, because it is still busy starting,
+and then doesn't run the script. If the script hasn't started a few minutes after the
+login prompt, sign in as root on the Opengear and run it by hand. For the example
+above: `cd /run/media/sd* && bash start.sh`.
+
 Use `manifest.og` **or** first-boot settings, not both. A new clone needs ogvm's
 stick for its own keys, so it can't take your manifest. Nor can a VM whose setup
 failed or was interrupted. Without a manifest, you can use `/usb` alongside
