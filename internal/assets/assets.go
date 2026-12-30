@@ -203,6 +203,14 @@ func Locate(explicit string) (Store, error) {
 	return Store{filepath.Join(cache, "ogvm")}, nil
 }
 
+func (s Store) missing(asset string, err error) error {
+	err = fmt.Errorf("the asset store %s does not have %s: %w", s.Dir, asset, err)
+	if errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("%w; if you use your own store, update it with 'sh container/fetch-assets.sh DIR' or unset OGVM_ASSETS", err)
+	}
+	return err
+}
+
 // QEMU is a checked QEMU build.
 type QEMU struct {
 	// Dir is the build's directory.
@@ -223,7 +231,7 @@ func (s Store) QEMU(id, manifestSHA256 string) (QEMU, error) {
 	}
 	dir := filepath.Join(s.Dir, "qemu", id)
 	missing := func(err error) error {
-		return fmt.Errorf("the asset store %s does not have ogvm's QEMU build %s: %w", s.Dir, id, err)
+		return s.missing("ogvm's QEMU build "+id, err)
 	}
 	if err := noSymlinks(s.Dir, filepath.Join("qemu", id, buildManifest)); err != nil {
 		return QEMU{}, missing(err)
@@ -341,11 +349,11 @@ func (s Store) BIOS(sum string) (string, error) {
 	}
 	path := filepath.Join(s.Dir, "bios", sum+".bin")
 	if err := noSymlinks(s.Dir, filepath.Join("bios", sum+".bin")); err != nil {
-		return "", fmt.Errorf("the asset store %s does not have the BIOS %s: %w", s.Dir, sum, err)
+		return "", s.missing("the BIOS "+sum, err)
 	}
 	got, _, err := fsutil.HashRegular(path, maxBIOS)
 	if err != nil {
-		return "", fmt.Errorf("the asset store %s does not have the BIOS %s: %w", s.Dir, sum, err)
+		return "", s.missing("the BIOS "+sum, err)
 	}
 	if got != sum {
 		return "", fmt.Errorf("%s does not match its SHA256", path)
@@ -363,16 +371,13 @@ func (s Store) Kernel(sum string) (string, error) {
 		return "", fmt.Errorf("invalid kernel SHA256 %q", sum)
 	}
 	rel := filepath.Join("kernels", sum+".zImage")
-	missing := func(err error) error {
-		return fmt.Errorf("the asset store %s does not have the ogvm kernel %s: %w", s.Dir, sum, err)
-	}
 	if err := noSymlinks(s.Dir, rel); err != nil {
-		return "", missing(err)
+		return "", s.missing("the ogvm kernel "+sum, err)
 	}
 	path := filepath.Join(s.Dir, rel)
 	got, _, err := fsutil.HashRegular(path, maxKernel)
 	if err != nil {
-		return "", missing(err)
+		return "", s.missing("the ogvm kernel "+sum, err)
 	}
 	if got != sum {
 		return "", fmt.Errorf("%s does not match its SHA256", path)

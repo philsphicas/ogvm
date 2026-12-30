@@ -80,6 +80,10 @@ func (g guest) checkBoot(t *testing.T, s *vmdir.Status, slot, version string) ne
 		if got := command(t, c, "cat /proc/sys/kernel/randomize_va_space"); got != "1" {
 			t.Fatalf("randomize_va_space = %s, want 1", got)
 		}
+		stack := command(t, c, `grep '\[stack\]$' /proc/self/maps | cut -d- -f1`)
+		if start, err := strconv.ParseUint(stack, 16, 32); err != nil || start <= 0xb0000000 {
+			t.Fatalf("stack starts at %q, want above 0xb0000000 for the 3G/1G split", stack)
+		}
 		features := strings.Fields(command(t, c, "grep '^Features' /proc/cpuinfo"))
 		if !slices.Contains(features, "vfpv3") || !slices.Contains(features, "neon") ||
 			slices.Contains(features, "vfpv4") || slices.Contains(features, "idiva") || slices.Contains(features, "idivt") {

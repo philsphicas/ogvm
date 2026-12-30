@@ -6,22 +6,26 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 ## 0.5.0
 
-**In a CM8100 VM, x86-64 programs in the Opengear's Docker containers run much faster.** Restarting the VM and running the Opengear's own commands took about as long as before in our tests:
+**In our CM8100 tests, x86-64 programs started much faster in the Opengear's Docker containers.** Longer computations can gain much less: compressing 256 MiB took only about 3% less time. Restarting the VM and running the Opengear's own commands took about as long as before.
 
 | CM8148-10G, firmware 26.11.1 | 0.4.0 | 0.5.0 |
 |---|---:|---:|
 | `docker version` in an x86-64 container | 21.8 s | 6.7 s |
 | Two SSH connections in a row to an x86-64 OpenSSH server in a container | 45.8 s | 19.1 s |
+| `gzip -1` in an x86-64 container (256 MiB of zeros, all in memory) | 15.5 s | 15.1 s |
+| First start of a new VM, from container start to the login prompt | 195.8 s | 201.6 s |
 | A restart, from container start to the login prompt | 56.3 s | 57.2 s |
 | Eight shell commands together (starting programs, a Python loop, three `ogcli` queries) | 5.06 s | 5.02 s |
 
-We ran the two versions side by side twice, each VM with 2 vCPUs and 2 GiB of memory, swapping their sets of four host CPUs for the second run. The table gives the average of the two runs. In each run we timed one restart and took the median of three tries for each x86-64 test and of four rounds for the eight commands.
+We ran the two versions side by side, each VM with 2 vCPUs and 2 GiB of memory, swapping their sets of four host CPUs between runs. First starts varied much more than the 6 seconds between the averages: in eight runs with empty VM directories, they took 158 to 280 seconds with 0.4.0 and 167 to 307 seconds with 0.5.0.
 
-**A program in a CM8100 VM again has 3,056 MiB of address space,** as on a physical CM8148, instead of the 1,776 MiB it had in 0.4.0. The VM also randomizes memory addresses as the hardware does. Its CPU is still a Cortex-A15, but an ARM program that tries to use the integer divide instructions (`SDIV` or `UDIV`) or VFPv4 now gets `Illegal instruction`, just as on the CM8148's Cortex-A9.
+The other rows give the average of two runs each. We timed each restart once. For each x86-64 test we took the median of three tries per run, and for the eight commands the median of four rounds.
+
+**A program in a CM8100 VM again has 3,056 MiB of address space,** as on a physical CM8148, instead of the 1,776 MiB it had in 0.4.0. The VM also randomizes memory addresses as the hardware does. Its CPU is still a Cortex-A15, but like the CM8148's Cortex-A9 it no longer offers integer divide or VFPv4.
 
 **New CM8100 VMs get the disk of a physical CM8148:** 29.18 GiB instead of 8, with the same partitions as on the hardware. `/mnt/nvram`, where the Opengear keeps its logs and its Docker containers and images, now has 25 GiB instead of about 3.9, so what fits on a CM8148 fits in the VM too. The same goes for new golden images and their clones. See [CM8100](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#cm8100).
 
-In our tests, the larger disk made no measurable difference to how long a VM takes to set up or restart. On the host, a new CM8100 VM's disk took 1.8 to 1.9 GiB after its first setup, 540 to 590 MiB more than before, and it grows from there as the Opengear writes to it. A new golden image's disk took 160 to 360 MiB more, and a clone's 190 to 280 MiB more.
+In two more pairs of first starts where only the disk layout changed, the login prompt came about 4 seconds later on average with the larger disk. On the host, a new CM8100 VM's disk took 1.8 to 1.9 GiB after its first setup, 540 to 590 MiB more than before, and it grows from there as the Opengear writes to it. A new golden image's disk took 160 to 360 MiB more, and a clone's 190 to 280 MiB more.
 
 **If the host's disk fills up, the Opengear now pauses, and ogvm lets it go on once 1 GiB is free there again.** ogvm says so in its log, and `ogvm show` says since when the Opengear has been paused. Once there is space again, the Opengear goes on within about a minute and loses nothing of what it was writing to its disk, but a CM8100's clock lags by the length of the pause afterwards, until NTP corrects it or the container is restarted. With 0.4.0, a full disk ended a CM8100 VM's container, and an OM2200 VM froze without a word from ogvm until you restarted its container. While the disk is full, `status.json` can't be updated, so `ogvm show` in the container now also reads a copy that the runner keeps in memory; see [Waiting for a VM](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#waiting-for-a-vm).
 
@@ -38,7 +42,9 @@ In our tests, the larger disk made no measurable difference to how long a VM tak
 
 ### Before you upgrade
 
-**Existing CM8100 VMs and clones get the new QEMU, CPU features and kernels at their next start.** No firmware upgrade is needed. If you use your own asset store (`OGVM_ASSETS`), update it too, with `sh container/fetch-assets.sh DIR` from the 0.5.0 source.
+**Existing CM8100 VMs and clones get the new QEMU, CPU features and kernels at their next start.** No firmware upgrade is needed. If an ARM program you installed yourself uses `SDIV`, `UDIV` or VFPv4 instructions, it will stop with `Illegal instruction`. Use a build for the CM8148's Cortex-A9 instead.
+
+If you use your own asset store (`OGVM_ASSETS`), update it with `sh container/fetch-assets.sh DIR` from the 0.5.0 source or unset `OGVM_ASSETS` to use the image's store.
 
 **Existing VMs, golden images and clones keep their disk** and work with 0.5.0 as they are: ogvm never resizes a disk, and a clone always has its golden image's size. For the larger disk, create a new VM; it can take over the old one's configuration from `ogcli export` as its [startup config](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#startup-config).
 

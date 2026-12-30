@@ -69,7 +69,8 @@ docker rm -f og1
 ```
 
 **A CM8148-10G** comes from a CM81xx bundle. It is emulated, so it needs no `/dev/kvm`, only
-2 CPUs and 2 GiB of memory, and is ready after about 3 minutes:
+2 CPUs and 2 GiB of memory. Allow 3 to 4 minutes for the first start, longer on a busy
+computer:
 
 ```sh
 docker run -d --name cm1 -p 8444:443 -p 2223:22 \
@@ -778,10 +779,11 @@ belongs to 1000 as it is.
 ## CM8100
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
-`/dev/kvm`. On an x86-64 WSL 2 host, a CM8148-10G with firmware 26.11.1 and the default
-2 vCPUs took a little under 3 minutes from an empty VM directory to the end of provisioning,
-and a restart a little under 50 seconds until the login prompt. On a busy host, both take
-longer. Give the container at least as many CPUs as the guest.
+`/dev/kvm`. We timed a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs on four
+CPUs of an x86-64 WSL 2 host. From container start with an empty VM directory, it took
+on average 3 minutes 22 seconds to reach the login prompt and 3 minutes 47 seconds to
+finish provisioning. On a restart the login prompt came after 57 seconds. Allow more
+time on a busy host. Give the container at least as many CPUs as the guest.
 
 If the host has at least four CPUs to spare, `OGVM_CPUS=4` can make a restart faster: with
 0.3.1 on the same host, the login prompt came about 8 seconds sooner. Commands in the guest
@@ -809,6 +811,8 @@ firmware's signing certificate.
 The ogvm kernel has the drivers built in. ogvm prevents it from loading the firmware's
 modules and from running `modprobe` on demand. Otherwise the kernel can run `modprobe`
 thousands of times during first-boot configuration, enough to make it time out.
+As on a CM8148, a program has 3,056 MiB of address space and the kernel randomizes its
+memory map.
 
 The disk is that of a physical CM8148: 29.18 GiB, with the same partitions, and 25 GiB
 of it for `/mnt/nvram`, where the Opengear keeps its logs and its Docker containers and
@@ -825,13 +829,11 @@ Differences from the hardware:
 - The CPU is a Cortex-A15, not the CM8148's Cortex-A9. In `/proc/cpuinfo`, programs see
   part `0xc0f`, revision 0, rather than `0xc09`, revision 1, and two extra features,
   `lpae` and `evtstrm`. As on the Cortex-A9, the integer divide instructions (`SDIV`
-  and `UDIV`) and VFPv4 are absent.
+  and `UDIV`) and VFPv4 are absent. An ARM program you installed yourself that uses
+  them stops with `Illegal instruction`, even if it ran on ogvm 0.4.0.
 - The switch isn't emulated: `net1` and `net2` are separate ports, and the switch's
   internal uplink (`sw0`) leads nowhere.
 - The USB console ports and cellular modems aren't emulated.
-- The guest randomizes programs' memory maps as the hardware does, but boots without
-  CPU vulnerability mitigations (`mitigations=off`) for speed. These protect the guest,
-  not the host; keep CM8100 VMs off untrusted networks.
 
 ## Firmware upgrades
 
@@ -1047,7 +1049,10 @@ that ogvm checks against the SHA256s pinned in
 on the image's QEMU for its platform and, on a CM8100, boots the image's kernel for its
 firmware kernel's release, whatever it used before. The machine types (`pc-q35-8.2`,
 `virt-8.2,highmem=off`) stay the same, but the CPU features can change. `OGVM_ASSETS`
-selects a store, not a QEMU build: it must have the image's build for the VM's platform.
+selects a store, not a QEMU build: it must have the image's build for the VM's platform
+and, on a CM8100, the kernel for the firmware release. When you change ogvm versions,
+update the store with `sh container/fetch-assets.sh DIR` from the new source or unset
+`OGVM_ASSETS` to use the image's store.
 An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-bios)).
 `vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
 boot on another QEMU build or kernel logs it.
@@ -1162,7 +1167,7 @@ On both models it checks carrier and ping as links come and go and after a
 guest reboot. In containers that cannot wire links it checks forwarding through
 Docker's published ports 443 and 22, using TCP echo rather than HTTPS or SSH. On the
 CM8148-10G the upgrade must switch to the ogvm kernel for the new release. It checks
-the CPU features and address randomization before and after the upgrade.
+the CPU features, address space and address randomization before and after the upgrade.
 On the OM2248-10G it also checks interruptions during download, install and first
 boot, and fallback to the old slot. It makes a golden image, starts two clones with
 their own identities and upgrades one without changing the other or the golden image.

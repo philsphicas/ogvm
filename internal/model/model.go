@@ -128,14 +128,13 @@ var specs = map[Platform]Spec{
 		// Emulation is slow: units get ten minutes to start, and
 		// devices ten minutes to appear, not 90 seconds (on a busy host,
 		// udev can still be naming the serial ports minutes after systemd
-		// starts waiting for the TPM). Disable CPU vulnerability mitigations
-		// for speed, but keep the hardware's address randomization.
-		// Kernel messages carry their time, as on OM2200, so that ogvm
-		// tells them apart from the firmware's output.
+		// starts waiting for the TPM). Kernel messages carry their time,
+		// as on OM2200, so that ogvm tells them apart from the firmware's
+		// output.
 		KernelOptions: "sysctl.kernel.modules_disabled=1 sysctl.kernel.modprobe=/dev/null " +
 			"systemd.mask=systemd-modules-load.service " +
 			"systemd.default_timeout_start_sec=600 systemd.default_device_timeout_sec=600 " +
-			"mitigations=off printk.time=1",
+			"printk.time=1",
 		DefaultCPUs: 2, MinCPUs: 1, MaxCPUs: 8,
 		DefaultMemory: 2048, MinMemory: 1024, MaxMemory: 3072,
 		DiskBytes:       cm8100DiskBytes,
