@@ -47,6 +47,14 @@ type QMP struct {
 	ended time.Time
 }
 
+// replyLimit is how long QEMU may take to answer a command. It answers the
+// first one only once it has created the whole VM, which can take longer on a
+// slow host: firstReplyLimit.
+var (
+	replyLimit      = 10 * time.Second
+	firstReplyLimit = time.Minute
+)
+
 // OpenQMP connects to the QMP socket at path and checks that QEMU's -name
 // is name. Events delivers the events named in watch. Cancelling ctx
 // abandons the handshake.
@@ -84,7 +92,7 @@ func OpenQMP(ctx context.Context, path, name string, watch ...string) (q *QMP, e
 	}
 	conn.SetReadDeadline(time.Time{})
 	go q.readLoop()
-	if _, err := q.Call("qmp_capabilities", nil); err != nil {
+	if _, err := q.call("qmp_capabilities", nil, firstReplyLimit); err != nil {
 		q.Close()
 		return nil, err
 	}
@@ -186,6 +194,10 @@ func Forward(call func(string, any) (json.RawMessage, error), network string, po
 
 // Call runs a QMP command and returns its result.
 func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {
+	return q.call(command, arguments, replyLimit)
+}
+
+func (q *QMP) call(command string, arguments any, limit time.Duration) (json.RawMessage, error) {
 	q.mu.Lock()
 	q.nextID++
 	id := q.nextID
@@ -224,7 +236,7 @@ func (q *QMP) Call(command string, arguments any) (json.RawMessage, error) {
 		}
 		return m.Return, nil
 	}
-	timeout := time.NewTimer(10 * time.Second)
+	timeout := time.NewTimer(limit)
 	defer timeout.Stop()
 	select {
 	case m := <-reply:

@@ -107,6 +107,32 @@ func TestQMPReplyBeforeClose(t *testing.T) {
 	}
 }
 
+// QEMU answers the first command only once it has created the VM, so it may
+// take longer for that than for any other.
+func TestQMPSlowFirstReply(t *testing.T) {
+	limit := replyLimit
+	t.Cleanup(func() { replyLimit = limit })
+	replyLimit = 2 * time.Second
+	path := filepath.Join(t.TempDir(), "qmp.sock")
+	fakeQEMU(t, path, "", func(command string) string {
+		switch command {
+		case "qmp_capabilities", "stop":
+			time.Sleep(3 * time.Second)
+		case "query-name":
+			return `{"name": "vm"}`
+		}
+		return `{}`
+	})
+	q, err := OpenQMP(context.Background(), path, "vm")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer q.Close()
+	if _, err := q.Call("stop", nil); err == nil || !strings.Contains(err.Error(), "QMP stop timed out") {
+		t.Fatalf("a later command got as much time: %v", err)
+	}
+}
+
 func TestQMPFailedWriteKeepsTheEvents(t *testing.T) {
 	ours, theirs, err := unixPair()
 	if err != nil {

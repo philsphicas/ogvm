@@ -105,7 +105,7 @@ while [ ! -S /t/run/swtpm.sock ]; do sleep 0.1; done
 shift 2
 exec "$@"`
 	cmd := exec.CommandContext(ctx, "docker", append([]string{"run", "--rm", "--name", container,
-		"--network", "none", "--device", "/dev/kvm", "-v", dir + ":/t", "--entrypoint", "timeout", *image, "-k", "5", "60",
+		"--network", "none", "--device", "/dev/kvm", "-v", dir + ":/t", "--entrypoint", "timeout", *image, "-k", "5", "90",
 		"sh", "-c", script, "sh", build.Bin("qemu-img"), fmt.Sprint(spec.DiskBytes), build.Bin(spec.Emulator)}, args...)...)
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
