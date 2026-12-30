@@ -1049,8 +1049,16 @@ func TestInterruptedSetup(t *testing.T) {
 	if saved, err := vmdir.Load(r.dir); err != nil || saved.Schema != vmdir.SetupSchema {
 		t.Fatalf("older runners could open the pending VM: %v", err)
 	}
+	qemu, err := os.Open(filepath.Join(dir, stick))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer qemu.Close()
 	if err := r.finishSetup(&machine{vm: vm, rundir: tmp}, true, ""); err != nil {
 		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(qemu); err != nil || len(data) != 0 {
+		t.Fatalf("QEMU can still read the setup stick: %q, %v", data, err)
 	}
 	saved, err := vmdir.Load(r.dir)
 	if err != nil || saved.Schema != vmdir.Schema || !saved.Provisioning.Complete || saved.ID != "0123456789abcdef01234567" {

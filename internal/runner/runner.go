@@ -1730,7 +1730,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 				return 0, "", err
 			}
 			started = nil
-			if _, err := call("device_del", map[string]string{"id": "ogvm-setup"}); err != nil {
+			if err := unplugSetup(call); err != nil {
 				var refused *qemu.Error
 				if !errors.As(err, &refused) {
 					endQMP(ctx, q)
@@ -1776,8 +1776,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			if m.vm.Provisioning.Pending() {
 				// A stick present at power-on can stall early disk
 				// discovery. The console is still held at this prompt.
-				usb := map[string]string{"driver": "usb-storage", "id": "ogvm-setup", "bus": "usb.0", "drive": "setup"}
-				if _, err := call("device_add", usb); err != nil {
+				if _, err := call("device_add", setupUSB); err != nil {
 					var refused *qemu.Error
 					if !errors.As(err, &refused) {
 						// Without a reply the stick may already be in.
@@ -1833,7 +1832,23 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			return actionStopSetup, sel.Slot, nil
 		case <-hold(&pause, slowUSB):
 			slowUSB = nil
-			r.logf("first boot: still waiting for the Opengear to run the USB setup script; on a busy host it can take several minutes. See %s", serialLog.path)
+			if !missedStick(m.vm.Firmware.Version, started) {
+				r.logf("first boot: still waiting for the Opengear to run the USB setup script; on a busy host it can take several minutes. See %s", serialLog.path)
+				continue
+			}
+			r.logf("first boot: the Opengear has not run the USB setup script: firmware %s can miss the stick while it is busy; plugging it in again", m.vm.Firmware.Version)
+			err := unplugSetup(call)
+			if err == nil {
+				_, err = call("device_add", setupUSB)
+			}
+			var refused *qemu.Error
+			if errors.As(err, &refused) {
+				r.logf("warning: could not plug in the setup stick again: %v", err)
+			} else if err != nil {
+				endQMP(ctx, q)
+				continue
+			}
+			slowUSB = pause.after(stickWarning)
 		case <-hold(&pause, deadline):
 			if m.making {
 				return 0, "", fmt.Errorf("making the golden image: timed out waiting for the login prompt; see the serial log %s", serialLog.path)

@@ -98,6 +98,9 @@ type fakeBoot struct {
 	// A reset can race the last bytes on the console or the unplug reply.
 	AfterQMP      string
 	ResetOnUnplug bool
+	// The guest runs the setup script, successfully, when ogvm plugs in the
+	// setup stick for the SetupOnPlug-th time. QEMU refuses the RefusePlug-th.
+	SetupOnPlug, RefusePlug int
 }
 
 func fakeQEMU(args []string) int {
@@ -245,6 +248,7 @@ func fakeQEMU(args []string) int {
 			f.Close()
 		}
 	}
+	plugs, plugged, setup := 0, map[string]bool{}, make(chan struct{})
 	requests := bufio.NewScanner(conn)
 	for requests.Scan() {
 		var request struct {
@@ -330,6 +334,25 @@ func fakeQEMU(args []string) int {
 			if request.Execute == "device_del" && boot.ResetOnUnplug {
 				shutdown("guest-reset")
 			}
+			var device struct{ ID string }
+			_ = json.Unmarshal(request.Arguments, &device)
+			add, refusal := request.Execute == "device_add", ""
+			if add {
+				if plugs++; plugs == boot.SetupOnPlug {
+					close(setup)
+				}
+				if plugs == boot.RefusePlug {
+					refusal = "GenericError"
+				}
+			} else if !plugged[device.ID] {
+				refusal = "DeviceNotFound"
+			}
+			if refusal != "" {
+				logf("refused: %s", refusal)
+				send(map[string]any{"error": map[string]string{"class": refusal, "desc": "refused"}, "id": request.ID})
+				continue
+			}
+			plugged[device.ID] = add
 		}
 		if request.Execute == "cont" {
 			// As the guest starts, before ogvm hears it has.
@@ -376,8 +399,17 @@ func fakeQEMU(args []string) int {
 							os.Exit(1)
 						}
 					}
+					if boot.SetupOnPlug > 0 {
+						select {
+						case <-setup:
+							_, _ = io.WriteString(c, "\r\nogvm-0123456789abcdef01234567 started\r\nogvm-0123456789abcdef01234567 complete\r\n")
+						case <-time.After(10 * time.Second):
+							logf("not plugged in %d times", boot.SetupOnPlug)
+						}
+					}
 					if boot.WaitFor != "" {
 						waitFor(boot.WaitFor)
+						logf("ogvm said %q", boot.WaitFor)
 						// Give the broker time to read the output, and any
 						// short deadline left armed at login time to fire.
 						time.Sleep(200 * time.Millisecond)
@@ -1328,17 +1360,22 @@ func TestSetupReplyAtShutdown(t *testing.T) {
 func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
 	warning, timeout, limit := stickWarning, stickTimeout, setupLimit
 	t.Cleanup(func() { stickWarning, stickTimeout, setupLimit = warning, timeout, limit })
-	stickWarning, stickTimeout, setupLimit = 10*time.Millisecond, 100*time.Millisecond, 100*time.Millisecond
-	for _, tc := range []struct{ output, reason string }{
-		{"", "did not run the USB setup script"},
-		{"\nogvm-0123456789abcdef01234567 started\n", "started but did not report its result"},
+	stickWarning, setupLimit = 10*time.Millisecond, 100*time.Millisecond
+	for _, tc := range []struct {
+		output, waitFor, reason string
+		timeout                 time.Duration
+	}{
+		{"", "", "did not run the USB setup script", 100 * time.Millisecond},
+		{"\nogvm-0123456789abcdef01234567 started\n", setupStarted, "started but did not report its result", time.Hour},
 	} {
+		stickTimeout = tc.timeout
 		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
-			fakeBoot{Say: "om2248-10g login: " + tc.output, Hang: true},
+			fakeBoot{Say: "om2248-10g login: " + tc.output, WaitFor: tc.waitFor, Hang: true},
 			fakeBoot{Say: "om2248-10g login: ", WaitFor: "console only: sign in as root", Poweroff: true})
-		if err != nil || strings.Count(qemu, "device_add") != 1 || strings.Count(qemu, "launch ") != 2 ||
+		// The stick stays in once ogvm knows that the script has started.
+		_, started, _ := strings.Cut(qemu, "ogvm said "+strconv.Quote(setupStarted))
+		if err != nil || !strings.Contains(qemu, "device_add") || strings.Contains(started, "device_") || strings.Count(qemu, "launch ") != 2 ||
 			strings.Contains(log, "cannot listen on container port") ||
-			strings.Contains(log, "still waiting for the Opengear to run the USB setup script") != (tc.output == "") ||
 			!strings.Contains(log, "create a new VM with CPU to spare") || strings.Contains(log, "correct the settings") ||
 			!strings.Contains(log, "the guest powered off") {
 			t.Fatalf("Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
@@ -1347,6 +1384,44 @@ func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
 		if err != nil || vm.Provisioning.Pending() || !strings.Contains(vm.Provisioning.Failure, tc.reason) {
 			t.Fatalf("after timeout: %+v, %v", vm, err)
 		}
+	}
+}
+
+// Firmware before version 26 can miss the setup stick, so it is plugged in
+// again until the script starts. Here, QEMU refuses it the second time. If
+// the script starts all the same, there is no stick left to unplug.
+func TestSetupStickIsPluggedInAgain(t *testing.T) {
+	warning := stickWarning
+	t.Cleanup(func() { stickWarning = warning })
+	stickWarning = 10 * time.Millisecond
+	for _, script := range []int{3, 2} {
+		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
+			fakeBoot{Say: "om2248-10g login: ", SetupOnPlug: script, RefusePlug: 2, WaitFor: "cannot listen on container port 22", Poweroff: true})
+		if err != nil || !strings.Contains(log, "warning: could not plug in the setup stick again") || strings.Contains(qemu, "not plugged in") {
+			t.Fatalf("script %d: Run: %v\nlog:\n%s\nQEMU:\n%s", script, err, log, qemu)
+		}
+		if vm, err := vmdir.Load(dir); err != nil || !vm.Provisioning.Complete {
+			t.Fatalf("script %d: after setup: %+v, %v", script, vm, err)
+		}
+	}
+	// Later firmware is just slow.
+	_, log, qemu, err := fakeRun(t, fresh, func(vm *vmdir.VM) {
+		pendingSetup(vm)
+		vm.Firmware.Version = "26.08.2"
+	}, fakeBoot{Say: "om2248-10g login: ", WaitFor: "still waiting for the Opengear to run the USB setup script", Poweroff: true})
+	if err != nil || strings.Count(qemu, "device_") != 1 {
+		t.Fatalf("26.08.2: Run: %v\nlog:\n%s\nQEMU:\n%s", err, log, qemu)
+	}
+}
+
+func TestMissedStick(t *testing.T) {
+	started := make(chan struct{}, 1)
+	if !missedStick("25.11.9", started) || missedStick("26.08.2", started) {
+		t.Fatal("only firmware before version 26 can miss the stick")
+	}
+	started <- struct{}{}
+	if missedStick("25.11.9", started) {
+		t.Fatal("missed the stick, though the script has just started")
 	}
 }
 
