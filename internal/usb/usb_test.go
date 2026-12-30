@@ -83,6 +83,26 @@ func TestFolderStick(t *testing.T) {
 	}
 }
 
+func TestStickForOldFirmware(t *testing.T) {
+	if err := tool.Require("mkfs.ext4", "debugfs"); err != nil {
+		t.Skip(err)
+	}
+	// The default in the container, but not on every system.
+	config := filepath.Join(t.TempDir(), "mke2fs.conf")
+	if err := os.WriteFile(config, []byte("[fs_types]\next4 = {\nfeatures = has_journal,extent,orphan_file\n}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("MKE2FS_CONFIG", config)
+	path := filepath.Join(t.TempDir(), "usb.img")
+	if err := Format(t.Context(), path, t.TempDir(), "8M"); err != nil {
+		t.Fatal(err)
+	}
+	out, err := tool.Run(t.Context(), nil, 0, "debugfs", "-R", "features", path)
+	if err != nil || !strings.Contains(string(out), "has_journal") || strings.Contains(string(out), "orphan_file") {
+		t.Fatalf("features: %s, %v", out, err)
+	}
+}
+
 func TestInspect(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "file")
