@@ -99,8 +99,9 @@ type fakeBoot struct {
 	AfterQMP      string
 	ResetOnUnplug bool
 	// The guest runs the setup script, successfully, when ogvm plugs in the
-	// setup stick for the SetupOnPlug-th time. QEMU refuses the RefusePlug-th.
-	SetupOnPlug, RefusePlug int
+	// setup stick for the SetupOnPlug-th time. From the second time on, QEMU
+	// refuses the stick RefusePlugs times.
+	SetupOnPlug, RefusePlugs int
 }
 
 func fakeQEMU(args []string) int {
@@ -330,7 +331,11 @@ func fakeQEMU(args []string) int {
 				}
 			}
 		case "device_add", "device_del":
-			logf("%s on boot %d: %s", request.Execute, n+1, request.Arguments)
+			when := ""
+			if data, err := os.ReadFile(script + ".runner"); err == nil && bytes.Contains(data, []byte(setupStarted)) {
+				when = " after the setup script started"
+			}
+			logf("%s on boot %d: %s%s", request.Execute, n+1, request.Arguments, when)
 			if request.Execute == "device_del" && boot.ResetOnUnplug {
 				shutdown("guest-reset")
 			}
@@ -341,7 +346,7 @@ func fakeQEMU(args []string) int {
 				if plugs++; plugs == boot.SetupOnPlug {
 					close(setup)
 				}
-				if plugs == boot.RefusePlug {
+				if plugs > 1 && plugs <= 1+boot.RefusePlugs {
 					refusal = "GenericError"
 				}
 			} else if !plugged[device.ID] {
@@ -409,7 +414,6 @@ func fakeQEMU(args []string) int {
 					}
 					if boot.WaitFor != "" {
 						waitFor(boot.WaitFor)
-						logf("ogvm said %q", boot.WaitFor)
 						// Give the broker time to read the output, and any
 						// short deadline left armed at login time to fire.
 						time.Sleep(200 * time.Millisecond)
@@ -1362,19 +1366,19 @@ func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
 	t.Cleanup(func() { stickWarning, stickTimeout, setupLimit = warning, timeout, limit })
 	stickWarning, setupLimit = 10*time.Millisecond, 100*time.Millisecond
 	for _, tc := range []struct {
-		output, waitFor, reason string
-		timeout                 time.Duration
+		output, reason string
+		timeout        time.Duration
 	}{
-		{"", "", "did not run the USB setup script", 100 * time.Millisecond},
-		{"\nogvm-0123456789abcdef01234567 started\n", setupStarted, "started but did not report its result", time.Hour},
+		{"", "did not run the USB setup script", 100 * time.Millisecond},
+		{"\nogvm-0123456789abcdef01234567 started\n", "started but did not report its result", time.Hour},
 	} {
 		stickTimeout = tc.timeout
 		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
-			fakeBoot{Say: "om2248-10g login: " + tc.output, WaitFor: tc.waitFor, Hang: true},
+			fakeBoot{Say: "om2248-10g login: " + tc.output, Hang: true},
 			fakeBoot{Say: "om2248-10g login: ", WaitFor: "console only: sign in as root", Poweroff: true})
 		// The stick stays in once ogvm knows that the script has started.
-		_, started, _ := strings.Cut(qemu, "ogvm said "+strconv.Quote(setupStarted))
-		if err != nil || !strings.Contains(qemu, "device_add") || strings.Contains(started, "device_") || strings.Count(qemu, "launch ") != 2 ||
+		if err != nil || !strings.Contains(qemu, "device_add on boot 1") || strings.Contains(qemu, "after the setup script started") ||
+			strings.Contains(qemu, "device_add on boot 2") || strings.Count(qemu, "launch ") != 2 ||
 			strings.Contains(log, "cannot listen on container port") ||
 			!strings.Contains(log, "create a new VM with CPU to spare") || strings.Contains(log, "correct the settings") ||
 			!strings.Contains(log, "the guest powered off") {
@@ -1388,20 +1392,20 @@ func TestSetupTimeoutRestartsWithoutTheStick(t *testing.T) {
 }
 
 // Firmware before version 26 can miss the setup stick, so it is plugged in
-// again until the script starts. Here, QEMU refuses it the second time. If
-// the script starts all the same, there is no stick left to unplug.
+// again until the script starts, even after QEMU has refused it. If QEMU
+// refuses it every time, there is no stick left to unplug in the end.
 func TestSetupStickIsPluggedInAgain(t *testing.T) {
 	warning := stickWarning
 	t.Cleanup(func() { stickWarning = warning })
 	stickWarning = 10 * time.Millisecond
-	for _, script := range []int{3, 2} {
-		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup,
-			fakeBoot{Say: "om2248-10g login: ", SetupOnPlug: script, RefusePlug: 2, WaitFor: "cannot listen on container port 22", Poweroff: true})
+	for _, boot := range []fakeBoot{{SetupOnPlug: 5, RefusePlugs: 1}, {SetupOnPlug: 2, RefusePlugs: 1000}} {
+		boot.Say, boot.WaitFor, boot.Poweroff = "om2248-10g login: ", "cannot listen on container port 22", true
+		dir, log, qemu, err := fakeRun(t, fresh, pendingSetup, boot)
 		if err != nil || !strings.Contains(log, "warning: could not plug in the setup stick again") || strings.Contains(qemu, "not plugged in") {
-			t.Fatalf("script %d: Run: %v\nlog:\n%s\nQEMU:\n%s", script, err, log, qemu)
+			t.Fatalf("script on plug-in %d: Run: %v\nlog:\n%s\nQEMU:\n%s", boot.SetupOnPlug, err, log, qemu)
 		}
 		if vm, err := vmdir.Load(dir); err != nil || !vm.Provisioning.Complete {
-			t.Fatalf("script %d: after setup: %+v, %v", script, vm, err)
+			t.Fatalf("script on plug-in %d: after setup: %+v, %v", boot.SetupOnPlug, vm, err)
 		}
 	}
 	// Later firmware is just slow.
