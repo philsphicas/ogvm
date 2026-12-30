@@ -1069,10 +1069,8 @@ An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-
 `vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
 boot on another QEMU build or kernel logs it.
 
-In `assets.txt`, each platform names its QEMU build; they can be the same, and the image then
-holds that build once. They may differ because only a CM8100, which is emulated, gets faster
-with a QEMU that emulates faster. An OM2200 runs under KVM and gains nothing from it, so it
-can stay on a build it is known to run well on.
+In `assets.txt`, each platform names its QEMU build. Both platforms use the same build, which
+the image holds once; if they named different builds, the image would hold both.
 
 ### The OM2200 BIOS
 
