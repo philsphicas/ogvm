@@ -8,7 +8,7 @@
 #   manifest lists the SHA256 of every file. Each platform names its build;
 #   they can be the same: then only one of the lines has the URL and SHA256s.
 qemu om2200 9.2.4-4c3e68a5c561 https://github.com/philsphicas/ogvm-qemu/releases/download/v3/ogvm-qemu-9.2.4-4c3e68a5c561-linux-x86_64.tar.gz 19145fbe5dfd005b13d1065cb8a492c32b9e1868e6104378e77f7c6d059bd2c8 8ee43f393934ba57136c69b15daa29323dfebdd4e1fd49649ab94f60594e2a0d
-qemu cm8100 10.0.16-9f6843670bce https://github.com/philsphicas/ogvm-qemu/releases/download/v7/ogvm-qemu-10.0.16-9f6843670bce-linux-x86_64.tar.gz 1ae101d85df310e87380f2803e31056d516ae8748d6c2e95cf624ab45bdc4430 fa16de07e79955e274e3a7ab9cd47c9e49fed54e9aa0b8e34ad37f4db0845400
+qemu cm8100 10.0.16-8eb58aac42da https://github.com/philsphicas/ogvm-qemu/releases/download/v8/ogvm-qemu-10.0.16-8eb58aac42da-linux-x86_64.tar.gz 40d1750c7e89b84d44197c8343814b60281ec67572a0d7208a87ca4be7674e49 e27bdb889af797411e623218b74fba07dcb56eba10010dab0ecf56094271321b
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
