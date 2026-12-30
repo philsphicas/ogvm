@@ -2,7 +2,10 @@
 # The Opengear invokes this script with tracing enabled.
 set +xv
 set -eu
-umask 077
+# The usual umask, for the firmware's commands: on 25.11.9, the first ogcli
+# creates the folder of access rights that every other user's login reads.
+# The script's own files stay in its private work directory.
+umask 022
 
 # Rolling back a refused import stops the USB service and all its children.
 # Run separately so we can still report the Opengear's reason. The second
@@ -32,7 +35,7 @@ begin() {
 	marker=$1
 	printf '\n%s started\n' "$marker" >/dev/console
 	work=/tmp/$marker
-	if ! mkdir "$work"; then
+	if ! mkdir -m 700 "$work"; then
 		printf '\n%s failed creating a private directory for setup\n' "$marker" >/dev/console
 		exit 1
 	fi
@@ -122,7 +125,12 @@ identity() {
 	run 'making SSH keys' /etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files
 	run 'checking SSH keys' /usr/libexec/openssh/sshd_check_keys
 	run 'removing the shared HTTPS certificate' rm -f /etc/config/cert/default.*
+	# The firmware's script leaves the key's mode to the umask. Only root
+	# may read the key; anyone may read the certificate.
+	umask 077
 	run 'making an HTTPS certificate' /etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs
+	umask 022
+	run 'sharing the HTTPS certificate' chmod 644 /etc/config/cert/default.cert.pem
 	run 'loading the HTTPS certificate' systemctl reload-or-restart nginx
 	run 'removing the shared machine ID' rm -f /etc/machine-id
 	run 'making a machine ID' systemd-machine-id-setup

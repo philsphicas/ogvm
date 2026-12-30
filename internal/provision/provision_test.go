@@ -129,6 +129,85 @@ finish
 	}
 }
 
+func TestUmask(t *testing.T) {
+	// On 25.11.9, the first ogcli creates the folder of access rights that
+	// the login of every user but root reads. The firmware's commands get
+	// the usual umask; the work directory, with what the firmware said,
+	// stays private.
+	dir := t.TempDir()
+	sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./", "/sys/fs/cgroup/", "./cgroup/").Replace(script) + `
+ogcli() {
+	umask >umask
+	find "$work" -prune -perm /077 >open
+}
+begin ogvm-test
+run 'setting the hostname' ogcli update system/hostname 'hostname="og1"'
+result=complete
+`
+	if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err != nil {
+		t.Fatal(err)
+	}
+	if umask, err := os.ReadFile(filepath.Join(dir, "umask")); err != nil || string(umask) != "0022\n" {
+		t.Fatalf("umask of the firmware's commands: %q, %v", umask, err)
+	}
+	if open, err := os.ReadFile(filepath.Join(dir, "open")); err != nil || len(open) != 0 {
+		t.Fatalf("work directory open to others: %q, %v", open, err)
+	}
+}
+
+func TestHTTPSKey(t *testing.T) {
+	// The firmware's script makes a clone's HTTPS key and certificate with
+	// the caller's umask. Only root may read the key, but anyone may read
+	// the certificate, and the firmware's later commands get the usual
+	// umask again. The fake makes the key 600 itself, as umask 077 would,
+	// because a default ACL on TMPDIR would override the umask.
+	dir := t.TempDir()
+	fakes := map[string]string{
+		"etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files": "",
+		"usr/libexec/openssh/sshd_check_keys":                                     "",
+		"etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs": "umask >key.umask && cd etc/config/cert && " +
+			": >default.key.pem && chmod 600 default.key.pem && : >default.cert.pem",
+		"bin/systemctl":                "",
+		"bin/systemd-machine-id-setup": "",
+	}
+	for name, body := range fakes {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "etc", "config", "cert"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", filepath.Join(dir, "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	sh := strings.NewReplacer("\r\n", "\n", ">/dev/console", ">>console", "/tmp/", "./", "/sys/fs/cgroup/", "./cgroup/",
+		"/etc/", "./etc/", "/usr/libexec/", "./usr/libexec/").Replace(script) + `
+begin ogvm-test
+identity
+umask >umask
+result=complete
+`
+	if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err != nil {
+		t.Fatal(err)
+	}
+	if umask, err := os.ReadFile(filepath.Join(dir, "key.umask")); err != nil || string(umask) != "0077\n" {
+		t.Fatalf("umask of the HTTPS key: %q, %v", umask, err)
+	}
+	if umask, err := os.ReadFile(filepath.Join(dir, "umask")); err != nil || string(umask) != "0022\n" {
+		t.Fatalf("umask after the certificate: %q, %v", umask, err)
+	}
+	for name, want := range map[string]os.FileMode{"default.key.pem": 0o600, "default.cert.pem": 0o644} {
+		if info, err := os.Stat(filepath.Join(dir, "etc", "config", "cert", name)); err != nil {
+			t.Fatal(err)
+		} else if info.Mode().Perm() != want {
+			t.Fatalf("%s: %v, not %v", name, info.Mode(), want)
+		}
+	}
+}
+
 func TestReport(t *testing.T) {
 	// The reason leaves out ogcli's help and, of a Python traceback, all but
 	// the exception. Until the result, ogconfig-srv.service has more CPU
