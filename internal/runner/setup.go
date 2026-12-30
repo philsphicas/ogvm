@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"github.com/philsphicas/ogvm/internal/fsutil"
 	"github.com/philsphicas/ogvm/internal/model"
 	"github.com/philsphicas/ogvm/internal/provision"
+	"github.com/philsphicas/ogvm/internal/qemu"
 	"github.com/philsphicas/ogvm/internal/usb"
 	"github.com/philsphicas/ogvm/internal/vmdir"
 )
@@ -261,6 +263,10 @@ func (r *runner) finishSetup(m *machine, factory bool, failure string) error {
 		return fmt.Errorf("recording first-boot setup: %w", err)
 	}
 	*m.vm = next
+	// QEMU has the stick open until the next boot, so empty it, too.
+	if err := os.Truncate(filepath.Join(m.rundir, setupDir, stick), 0); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("emptying the setup stick: %w", err)
+	}
 	if err := os.RemoveAll(filepath.Join(m.rundir, setupDir)); err != nil {
 		return fmt.Errorf("removing the setup stick and original disk: %w", err)
 	}
@@ -274,4 +280,29 @@ func (r *runner) finishSetup(m *machine, factory bool, failure string) error {
 		}
 	})
 	return nil
+}
+
+// setupUSB is the setup stick for QEMU's device_add.
+var setupUSB = map[string]string{"driver": "usb-storage", "id": "ogvm-setup", "bus": "usb.0", "drive": "setup"}
+
+// unplugSetup unplugs the setup stick, if it is plugged in.
+func unplugSetup(call func(string, any) (json.RawMessage, error)) error {
+	_, err := call("device_del", map[string]string{"id": "ogvm-setup"})
+	var refused *qemu.Error
+	if errors.As(err, &refused) && refused.Class == "DeviceNotFound" {
+		return nil
+	}
+	return err
+}
+
+// missedStick reports whether the firmware may have missed the setup stick,
+// as the script hasn't started. Before version 26, the firmware unmounts a
+// stick again if its setup service doesn't use it within about two seconds,
+// which also stops the service, before it has run anything. A busy guest is
+// slower, such as a clone at its first login prompt. The next stick has no
+// such limit: the stopped service still holds the mount, so the firmware
+// can't make a new one that expires. In rare cases, the old service first
+// blocks new ones for about six minutes.
+func missedStick(version string, started <-chan struct{}) bool {
+	return version < "26" && len(started) == 0
 }

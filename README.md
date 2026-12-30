@@ -315,7 +315,11 @@ change anything, wait until ogvm says how to sign in, in its log or
 On a busy host, the Opengear may take a while to run the script, so the script gives
 itself and the Opengear's configuration service about ten times the default CPU weight.
 ogvm logs a warning after two minutes and waits up to ten minutes for the script to
-start. If setup **fails**, `docker logs` and `ogvm show` say why. The VM keeps
+start. Firmware before version 26 can miss the stick while the Opengear is busy, as a
+clone is during its first boot. With that firmware, ogvm plugs the stick in again every
+two minutes until the script has started.
+
+If setup **fails**, `docker logs` and `ogvm show` say why. The VM keeps
 running if the Opengear reports an error. If no result comes back in time, ogvm
 restarts the Opengear without the stick to stop any script still running. Either way,
 you can use the [console](#the-console), but ogvm doesn't open the web and SSH ports or

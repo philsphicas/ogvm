@@ -126,7 +126,7 @@ func TestUSBDrivesWaitForHotplug(t *testing.T) {
 	drivers := strings.Join(option(args, "-device"), " ")
 	drives := option(args, "-drive")
 	if strings.Count(drivers, "qemu-xhci") != 1 || strings.Contains(drivers, "usb-storage") ||
-		!slices.Contains(drives, "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on") ||
+		!slices.Equal(option(args, "-blockdev"), []string{"driver=raw,node-name=setup,read-only=on,file.driver=file,file.filename=" + m.Setup}) ||
 		!slices.Contains(drives, "file="+m.USB+",format=raw,if=none,id=stick,werror=report") {
 		t.Fatalf("expected two drives with no USB devices at boot: %s, %v", drivers, drives)
 	}

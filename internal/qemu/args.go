@@ -208,7 +208,9 @@ func (m Machine) Args() ([]string, error) {
 		args = append(args, "-device", "qemu-xhci,id=usb,bus=pcie.0,addr=0x11")
 	}
 	if m.Setup != "" {
-		args = append(args, "-drive", "file="+m.Setup+",format=raw,if=none,id=setup,readonly=on")
+		// Unplugging the stick would remove a -drive, too, and the runner may
+		// have to plug it in again.
+		args = append(args, "-blockdev", "driver=raw,node-name=setup,read-only=on,file.driver=file,file.filename="+m.Setup)
 	}
 	if m.USB != "" {
 		// A full host disk should fail a write, not pause the whole VM.
