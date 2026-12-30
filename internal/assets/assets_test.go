@@ -3,6 +3,7 @@ package assets
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,6 +129,15 @@ func fakeBuild(t *testing.T, store, id string) string {
 	return hexSum(manifest)
 }
 
+func checkMissing(t *testing.T, err error) {
+	t.Helper()
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "does not have") ||
+		!strings.Contains(err.Error(), "sh container/fetch-assets.sh") || !strings.Contains(err.Error(), "this version's source") ||
+		!strings.Contains(err.Error(), "unset OGVM_ASSETS") {
+		t.Fatalf("missing asset: want the error and how to update or stop using an old store, got %v", err)
+	}
+}
+
 func TestQEMU(t *testing.T) {
 	store := Store{t.TempDir()}
 	id := "9.2.4-0123456789ab"
@@ -142,9 +152,8 @@ func TestQEMU(t *testing.T) {
 	if _, err := store.QEMU(id, strings.Repeat("0", 64)); err == nil {
 		t.Fatal("a manifest with another SHA256 was accepted")
 	}
-	if _, err := store.QEMU("9.2.4-ffffffffffff", pin); err == nil || !strings.Contains(err.Error(), "does not have") {
-		t.Fatalf("missing build: %v", err)
-	}
+	_, err = store.QEMU("9.2.4-ffffffffffff", pin)
+	checkMissing(t, err)
 	// A symlinked directory in the build is refused.
 	bin := filepath.Join(store.Dir, "qemu", id, "bin")
 	if err := os.Rename(bin, bin+".real"); err != nil {
@@ -153,8 +162,8 @@ func TestQEMU(t *testing.T) {
 	if err := os.Symlink(bin+".real", bin); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.QEMU(id, pin); err == nil {
-		t.Fatal("a symlinked bin directory was accepted")
+	if _, err := store.QEMU(id, pin); err == nil || strings.Contains(err.Error(), "fetch-assets.sh") {
+		t.Fatalf("a symlinked bin directory is not an old store: %v", err)
 	}
 	if err := os.Remove(bin); err != nil {
 		t.Fatal(err)
@@ -179,6 +188,8 @@ func TestBIOS(t *testing.T) {
 	store := Store{t.TempDir()}
 	data := []byte("bios")
 	sum := hexSum(data)
+	_, err := store.BIOS(sum)
+	checkMissing(t, err)
 	write(t, filepath.Join(store.Dir, "bios", sum+".bin"), data)
 	if path, err := store.BIOS(sum); err != nil || path != filepath.Join(store.Dir, "bios", sum+".bin") {
 		t.Fatal(path, err)
@@ -250,9 +261,8 @@ func TestKernel(t *testing.T) {
 	if _, err := store.Kernel(other); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("a kernel that does not match its name: %v", err)
 	}
-	if _, err := store.Kernel(hexSum([]byte("missing"))); err == nil || !strings.Contains(err.Error(), "does not have") {
-		t.Fatalf("a missing kernel: %v", err)
-	}
+	_, err := store.Kernel(hexSum([]byte("missing")))
+	checkMissing(t, err)
 	if _, err := store.Kernel("../x"); err == nil {
 		t.Fatal("an invalid SHA256 was accepted")
 	}
