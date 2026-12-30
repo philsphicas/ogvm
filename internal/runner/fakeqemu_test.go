@@ -168,7 +168,7 @@ func fakeQEMU(args []string) int {
 	// The temporary network card needs all of these.
 	all, parts := strings.Join(args, " "), 0
 	for _, part := range []string{" -netdev hubport,id=spare,hubid=3 ",
-		" -device igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x10,mac=", " net.ifnames=0 "} {
+		" -device igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x3,mac=", " net.ifnames=0 "} {
 		if strings.Contains(all, part) {
 			parts++
 		}

@@ -924,7 +924,7 @@ func (r *runner) run(ctx context.Context, vm *vmdir.VM, lock *os.File, consoles 
 		}
 		action, slot, err := r.boot(ctx, m, boot)
 		if _, ok := err.(eth0Error); ok {
-			r.logf("warning: %v; starting it without the temporary network card eth0", err)
+			r.logf("warning: %v; starting it without the temporary network card eth0, so this first boot may take about twice as long", err)
 			m.withoutEth0 = true
 			continue
 		}

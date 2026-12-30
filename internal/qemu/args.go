@@ -188,8 +188,12 @@ func (m Machine) Args() ([]string, error) {
 			"-smbios", "type=2,manufacturer=Opengear,product=platypus")
 		if m.SpareMAC != "" {
 			// The kernel gets to the root bus before the ports' buses.
+			// QEMU places the card's eight virtual functions 16 slots
+			// behind it, one in every other function: behind slot 0x3, at
+			// 0x13.0 to 0x14.6, which are free on every model. It refuses
+			// the card where they would not fit on the bus, as at 0x10.
 			args = append(args, "-netdev", fmt.Sprintf("hubport,id=spare,hubid=%d", len(m.Model.Ports)),
-				"-device", "igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x10,mac="+m.SpareMAC)
+				"-device", "igb,netdev=spare,id=ogvm-spare,bus=pcie.0,addr=0x3,mac="+m.SpareMAC)
 		}
 	} else {
 		// The firmware's initramfs mounts the eMMC, mmcblk0: the ogvm

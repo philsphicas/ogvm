@@ -8,13 +8,14 @@
 #     test/e2e/upgrade.sh [SCENARIO...]
 #
 # Scenarios (default: all of them, each on a new VM):
-#   upgrade        upgrade, reboot into the new slot, reboot again, and stop
-#                  and start the container: it stays on the new slot
+#   upgrade        upgrade, reboot into the new slot, wait for the firmware
+#                  to mark it booted, reboot again, and stop and start the
+#                  container: it stays on the new slot
 #   stop-download  stop the container while the bundle downloads
 #   stop-install   stop the container while the bundle installs
-#   stop-reboot    stop the container early in the new slot's first boot
-#   stop-booting   stop the container late in the new slot's first boot,
-#                  while it migrates the configuration
+#   stop-reboot    stop the container 5 s into the new slot's first boot
+#   stop-booting   stop the container 25 s into the new slot's first boot,
+#                  before the firmware marks it booted
 #   kill-install   kill the container (docker kill) while the bundle installs
 # After each stop, the same container is started again, with its VM: the
 # VM must boot, on the slot the firmware chooses, with ogvm reporting it; the
@@ -166,11 +167,18 @@ version_of() {
 check() {
 	running=$(guest cat /etc/sw_version) || fail "no SSH to og1"
 	[ "$running" = "$2" ] || fail "og1 runs firmware $running, not $2"
-	guest rauc status 2>/dev/null | grep -q "^Booted from: .*($1)" || fail "og1 did not boot from $1"
+	guest rauc status | grep -q "^Booted from: .*($1)" || fail "og1 did not boot from $1"
 	node og1 ogvm show >"$work/show"
 	grep -q "^Boot  *$1, firmware $2 " "$work/show" || fail "ogvm show does not report $1, firmware $2"
 	grep -E '^(Boot|Other slot) ' "$work/show" >&2
 	log "og1 runs firmware $2 from $1"
+}
+# marked SLOT: the firmware has marked SLOT booted, which ends its trial;
+# rauc then reports the slot's boot status as good.
+marked() {
+	rauc=$(guest rauc status --output-format=shell) || return 1
+	n=$(printf '%s\n' "$rauc" | sed -n "s/^RAUC_SLOT_BOOTNAME_\([0-9]*\)='$1'\$/\1/p")
+	[ -n "$n" ] && printf '%s\n' "$rauc" | grep -qx "RAUC_SLOT_BOOT_STATUS_$n='good'"
 }
 # up: wait for the guest to answer SSH on net3, after a boot.
 up() { wait_for 600 "og1 to answer SSH" guest true; }
@@ -197,7 +205,8 @@ restart() {
 		fi
 	fi
 	docker start "$og1" >/dev/null
-	sudo containerlab tools veth create -a "$og1:net3" -b "clab-$LAB-web:eth1" >/dev/null 2>&1
+	sudo containerlab tools veth create -a "$og1:net3" -b "clab-$LAB-web:eth1" >/dev/null ||
+		fail "could not link og1 to web again"
 	node web sh -c 'ip link set eth1 up && ip addr add 10.0.1.1/30 dev eth1'
 	wait_for 300 "og1 to boot again" restarted_since "$mark"
 	# What ogvm said about the boots since the stop.
@@ -255,20 +264,25 @@ YAML
 	check platypus_0 "$v_from"
 }
 
+# upgrade: upgrade og1, and wait for the firmware to mark the new slot
+# booted. Until then, a reboot ends the slot's trial and goes back to the old
+# slot, as on a physical Opengear. After an upgrade from 25.11.9 to 26.11.1,
+# the firmware marked it booted some 20 s after SSH answered.
+upgrade() {
+	install
+	wait_for 600 "the install" installed
+	reboot_guest
+	check platypus_1 "$v_to"
+	wait_for 600 "the firmware to mark platypus_1 booted" marked platypus_1
+}
 # finish: complete an upgrade after an interruption left og1 on the old slot.
 finish() {
 	log "upgrading again"
-	install
-	wait_for 600 "the install" installed
-	reboot_guest
-	check platypus_1 "$v_to"
+	upgrade
 }
 
 scenario_upgrade() {
-	install
-	wait_for 600 "the install" installed
-	reboot_guest
-	check platypus_1 "$v_to"
+	upgrade
 	log "rebooting again"
 	reboot_guest
 	check platypus_1 "$v_to"
@@ -317,7 +331,8 @@ stop_in_first_boot() {
 	restart stop
 	# As after a power cut on hardware, the trial failed: the firmware falls
 	# back to the old slot.
-	logged "the previous run stopped during platypus_1's first boot" || fail "ogvm did not report the failed trial"
+	logged "the previous run stopped during platypus_1's first boot" ||
+		fail "ogvm did not report the failed trial (or there was none: the firmware may have marked platypus_1 booted before the stop)"
 	check platypus_0 "$v_from"
 	grep -q "^Boot .*falling back: platypus_1 (firmware $v_to), first in the boot order, did not finish its last boot" "$work/show" ||
 		fail "ogvm show does not report the fall back"
@@ -326,7 +341,9 @@ stop_in_first_boot() {
 scenario_stop_install() { interrupt_install stop; }
 scenario_kill_install() { interrupt_install kill; }
 scenario_stop_reboot() { stop_in_first_boot 5; }
-scenario_stop_booting() { stop_in_first_boot 40; }
+# In testing, the firmware marked the new slot booted as early as 37 s
+# into its first boot.
+scenario_stop_booting() { stop_in_first_boot 25; }
 
 docker build -q -t "$PEER_IMAGE" "$here/peer" >/dev/null
 v_from=$(version_of "$from")

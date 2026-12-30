@@ -141,6 +141,12 @@ the first address unless a snapshot was restored. For a USB retry on a
 fresh disk, plug in `net2` on the second attempt to release the pause
 without changing the read-only stick.
 
+The device test needs no bundle. For each OM2200 model, it starts the
+image's QEMU paused, with everything a first boot has, including the
+temporary network card, and quits it over QMP. QEMU ends at once if it
+cannot place a device, and the test fails. If QEMU refuses the temporary
+card, ogvm retries without it, which works but can take about twice as long.
+
 This does not replace [pre-release testing with real firmware](../../README.md#development).
 
 ## Sources and licences

@@ -860,9 +860,10 @@ order. When the guest reboots, ogvm starts QEMU again and, as the firmware's boo
 loader does, boots the first slot in the boot order that can boot, after checking its
 signed kernel and command line against the pinned signer. The firmware marks the new
 slot booted once it is up: its `rauc-mark-good` service runs when boot completes, just
-before the console shows its login prompt. On a CM8100 that can be minutes after the
-guest answers SSH. If the slot's first boot ends before that, the next boot falls back
-to the other slot, as on hardware.
+before the console shows its login prompt. If the slot's first boot ends before that, the
+next boot falls back to the other slot, as on hardware. The guest can answer SSH earlier:
+about 20 s earlier on an OM2248-10G upgraded from 25.11.9 to 26.11.1, and minutes
+earlier on a CM8100.
 
 On a new VM, until one of its slots has booted, a guest reboot before the
 firmware marks its slot booted (such as the firmware restarting a slow first boot after a
@@ -1069,10 +1070,8 @@ An OM2200 keeps the BIOS it was created with (see [The OM2200 BIOS](#the-om2200-
 `vm.json` records the QEMU build and kernels the VM last used, which `ogvm show` names; a
 boot on another QEMU build or kernel logs it.
 
-In `assets.txt`, each platform names its QEMU build; they can be the same, and the image then
-holds that build once. They may differ because only a CM8100, which is emulated, gets faster
-with a QEMU that emulates faster. An OM2200 runs under KVM and gains nothing from it, so it
-can stay on a build it is known to run well on.
+In `assets.txt`, each platform names its QEMU build. Both platforms use the same build, which
+the image holds once; if they named different builds, the image would hold both.
 
 ### The OM2200 BIOS
 
@@ -1242,9 +1241,10 @@ IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/OM22xx-25.11.9-production-signed.raucb tes
 [`test/e2e/upgrade.sh`](test/e2e/upgrade.sh) creates an OM2248-10G from an older bundle
 and upgrades it with `puginstall` from a Linux node on `net3`. It checks the firmware
 and slot the guest runs, and what `ogvm show` reports, after the upgrade, after another
-reboot, and after the container restarts. It also stops the container during the
-download, the install and the new slot's first boot, kills it during the install, and
-checks that the VM boots again each time. Without both bundles it skips:
+reboot once the firmware has marked the new slot booted, and after the container restarts.
+It also stops the container during the download, the install and the new slot's first
+boot, kills it during the install, and checks that the VM boots again each time. Without
+both bundles it skips:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/operations_manager-22.11.0-production-signed.raucb \
