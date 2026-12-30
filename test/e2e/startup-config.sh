@@ -294,7 +294,9 @@ recorded() {
 recorded "; see ogcli help users" || fail "the reason does not say where to look"
 if recorded "$(printf %s "$hash" | tail -c 8)"; then fail "ogvm recorded the password hash"; fi
 node og1 ogvm show | grep -q "^Provisioning *failed: .*create a new VM" || fail "ogvm show does not report failure"
-wait_for 120 "the login prompt on the console" console_shows 'og1 login:'
+# On an OM2200, firmware 25.11.9 keeps the hostname it had at boot, the
+# factory one, in the console's prompt until someone signs out there.
+wait_for 120 "the login prompt on the console" console_shows '\(og1\|om2248-10g\) login:'
 id=$(identity) refused=$(field .run_id)
 cp "$work/good.cfg" "$work/startup.cfg"
 destroy
