@@ -206,7 +206,7 @@ func Locate(explicit string) (Store, error) {
 func (s Store) missing(asset string, err error) error {
 	err = fmt.Errorf("the asset store %s does not have %s: %w", s.Dir, asset, err)
 	if errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("%w; if you use your own store, update it with 'sh container/fetch-assets.sh DIR' or unset OGVM_ASSETS", err)
+		return fmt.Errorf("%w; if you use your own store, run 'sh container/fetch-assets.sh DIR' from this version's source or unset OGVM_ASSETS", err)
 	}
 	return err
 }

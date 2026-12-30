@@ -780,14 +780,16 @@ belongs to 1000 as it is.
 
 The CM8100 models run on QEMU's `virt` machine under emulation (TCG), so they need no
 `/dev/kvm`. We timed a CM8148-10G with firmware 26.11.1 and the default 2 vCPUs on four
-CPUs of an x86-64 WSL 2 host. From container start with an empty VM directory, it took
-on average 3 minutes 22 seconds to reach the login prompt and 3 minutes 47 seconds to
-finish provisioning. On a restart the login prompt came after 57 seconds. Allow more
-time on a busy host. Give the container at least as many CPUs as the guest.
+CPUs of an x86-64 WSL 2 host. Each time, a second VM started alongside it on four other
+CPUs. From container start with an empty VM directory, it took on average 3 minutes
+22 seconds to reach the login prompt and 3 minutes 47 seconds to finish provisioning.
+On a restart the login prompt came after 57 seconds. In a separate test on a quiet host,
+a new VM starting alone reached the login prompt after 157 seconds. Allow more time on
+a busy host. Give the container at least as many CPUs as the guest.
 
-If the host has at least four CPUs to spare, `OGVM_CPUS=4` can make a restart faster: with
-0.3.1 on the same host, the login prompt came about 8 seconds sooner. Commands in the guest
-didn't get faster, and the restart used about 16% more CPU time in total.
+If the host has at least four CPUs to spare, `OGVM_CPUS=4` can make a restart faster.
+In an earlier test with 0.3.1, the login prompt came about 8 seconds sooner. Commands
+in the guest didn't get faster, and the restart used about 16% more CPU time in total.
 
 Leave the host CPU to spare. The firmware's connection manager gives its actions a time
 limit, which a guest starved of CPU (several CM8100s booting at once, say) can exceed: it
@@ -984,12 +986,13 @@ COPY --chown=1000:1000 golden /golden
 ENV OGVM_GOLDEN=/golden
 ```
 
-In testing, its containers reached the login prompt after 47 seconds (OM2248-10G) and 51
-seconds (CM8148-10G), against 133 and 142 seconds from the bundle. A clone kept in a volume
-or folder (see [Keeping a VM](#keeping-a-vm)) runs only in images that hold the same golden
-image at the same path: one built again from the same `golden` folder does, since `COPY`
-keeps the files' modification times. The golden image holds the installed firmware, so
-never push such an image to a public registry.
+In an earlier test, its containers reached the login prompt after 47 seconds (OM2248-10G)
+and 51 seconds (CM8148-10G).
+
+A clone kept in a volume or folder (see [Keeping a VM](#keeping-a-vm)) runs only in images
+that hold the same golden image at the same path: one built again from the same `golden`
+folder does, since `COPY` keeps the files' modification times. The golden image holds the
+installed firmware, so never push such an image to a public registry.
 
 **What clones share.** Each clone has its own instance ID, so its own MAC addresses and
 serial number. Even if you supply no settings, the first boot makes the clone its own

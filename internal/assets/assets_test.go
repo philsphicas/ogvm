@@ -132,7 +132,8 @@ func fakeBuild(t *testing.T, store, id string) string {
 func checkMissing(t *testing.T, err error) {
 	t.Helper()
 	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), "does not have") ||
-		!strings.Contains(err.Error(), "sh container/fetch-assets.sh") || !strings.Contains(err.Error(), "unset OGVM_ASSETS") {
+		!strings.Contains(err.Error(), "sh container/fetch-assets.sh") || !strings.Contains(err.Error(), "this version's source") ||
+		!strings.Contains(err.Error(), "unset OGVM_ASSETS") {
 		t.Fatalf("missing asset: want the error and how to update or stop using an old store, got %v", err)
 	}
 }
