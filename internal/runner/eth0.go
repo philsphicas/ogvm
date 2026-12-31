@@ -5,8 +5,10 @@ import "slices"
 // eth0Firmware lists the OM2200 firmware versions that ask for the MAC address
 // of a network interface eth0 thousands of times during a VM's first boot. The
 // VM has none, so each time, the guest's kernel runs modprobe twice, which
-// makes up more than half of the time of that boot. On these versions, a VM's
-// first boot has a temporary network card of that name, which leads nowhere.
+// makes up more than half of the time of that boot. On a slow host, it can take
+// longer than the firmware allows, which then restarts and begins again. On these
+// versions, a VM's first boot has a temporary network card of that name, which
+// leads nowhere.
 //
 // They leave a network card that they do not know out of their configuration.
 // A version that did not would keep it there for good. So before adding one,
@@ -20,7 +22,7 @@ import "slices"
 //   - A golden image made with the card can be cloned.
 //
 // Tests replace it.
-var eth0Firmware = []string{"26.11.1"}
+var eth0Firmware = []string{"26.08.2", "26.11.1"}
 
 // spareMAC is the MAC address index of that network card.
 const spareMAC = 14

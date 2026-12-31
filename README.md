@@ -336,7 +336,7 @@ older refuse it (see [CM8100](#cm8100)).
 ### CPUs and memory
 
 Leave the host CPU to spare for the first boot. The firmware restarts when one of the
-services that set up its configuration takes longer than its time limit, 2 or 10 minutes,
+services that set up its configuration takes longer than its time limit, 2 to 10 minutes,
 as on a slow host or with many VMs booting at once. It may then leave its configuration
 half made, so that every boot ends the same way. ogvm starts it again. After the third
 restart in a row, it starts the first boot over once on a fresh disk, and after three
@@ -500,13 +500,14 @@ at static and DHCP addresses alike; HTTP (80) does not.
 **LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
 enabled=true` turns it on). LLDP frames pass the container's links both ways.
 
-**A temporary `eth0`.** When an OM2200 VM with firmware 26.11.1 boots for the first time, the
-guest has one more interface, `eth0`, which leads nowhere. This firmware asks for the MAC
-address of `eth0` thousands of times while it sets up its ports. If there is no such
-interface, the guest's kernel starts `modprobe` twice each time, and the first boot takes
-about twice as long. The firmware doesn't configure the interface. It stays until the VM is
-restarted or reboots; from then on, the guest only has its own ports. VMs with other firmware
-versions don't get it, and neither do clones and upgrades.
+**A temporary `eth0`.** When an OM2200 VM with firmware 26.08.2 or 26.11.1 boots for the
+first time, the guest has one more interface, `eth0`, which leads nowhere. This firmware asks
+for the MAC address of `eth0` thousands of times while it sets up its ports. If there is no
+such interface, the guest's kernel starts `modprobe` twice each time, and the first boot
+takes about twice as long, or even longer than the firmware [allows](#cpus-and-memory). The
+firmware doesn't configure the interface. It stays until the VM is restarted or reboots; from
+then on, the guest only has its own ports. VMs with other firmware versions don't get it, and
+neither do clones and upgrades.
 
 ## Startup config
 
