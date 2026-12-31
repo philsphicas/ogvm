@@ -49,7 +49,7 @@ In two more pairs of first starts where only the disk layout changed, the login 
 
 ### Before you upgrade
 
-**To continue a VM with 0.5.0, create a new container with the same mount at `/data` and the same settings.** A VM that you started without such a mount, as in the quick start, is inside its container and is deleted with it, also when `docker compose up -d` replaces the container. [Copy it out](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#keeping-a-vm) first.
+**To continue a VM with 0.5.0, create a new container with the same mounts and the same settings.** If nothing is mounted at the VM's directory (`/data`, unless you set `OGVM_DIR`), as in the quick start, the VM is inside its container and is deleted with it, also when `docker compose up -d` replaces the container. [Copy it out](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#keeping-a-vm) first.
 
 **Existing CM8100 VMs and clones get the new QEMU, CPU features and kernels at their next start.** No firmware upgrade is needed. If an ARM program you installed yourself uses `SDIV`, `UDIV` or VFPv4 instructions, it will stop with `Illegal instruction`. Use a build for the CM8148's Cortex-A9 instead.
 
@@ -59,7 +59,7 @@ If you use your own asset store (`OGVM_ASSETS`), update it with `sh container/fe
 
 **A CM8100 VM with a 29.18 GiB disk can't go back to 0.4.0 or older.** 0.5.0 creates every new CM8100 VM and golden image with that disk, and a clone always has its golden image's. The older versions refuse such a VM, with an error such as `ogvm: /data/disk.qcow2 is not the VM's 8 GiB qcow2 disk`, and 0.5.0 can still use it afterwards. All other VMs can go back to 0.4.0, even after they have run with 0.5.0. `ogvm show` tells which disk a VM has.
 
-**Back up OM2200 VMs before their first start with 0.5.0:** stop the VM and [copy its whole directory](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#the-vm-directory). They get a new QEMU. In our tests, the Opengear unlocked its disk as before, but if it ever can't, you need the backup to go back to 0.4.0. Otherwise, OM2200 VMs need no changes.
+**Back up OM2200 VMs before their first start with 0.5.0:** stop the VM and [copy its whole directory](https://github.com/philsphicas/ogvm/blob/v0.5.0/README.md#the-vm-directory). They get a new QEMU. In our tests, the Opengear unlocked its disk as before, but if it ever can't, you may need the backup to go back to 0.4.0. Otherwise, OM2200 VMs need no changes.
 
 **Coming from a version before 0.4.0?** Then please read "Before you upgrade" in the [notes of 0.4.0](https://github.com/philsphicas/ogvm/releases/tag/v0.4.0) first.
 
