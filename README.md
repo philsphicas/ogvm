@@ -872,12 +872,13 @@ the VM. That slot keeps its trial, and the next boot tries it again, unless the 
 marked the slot bad or changed the boot order.
 
 Once first-boot setup succeeds, or the first login prompt appears on a VM without
-setup, an unexplained restart before the Opengear writes to its disk stops ogvm
-with an error. If only `platypus_0` has booted, `platypus_1` is untried, both
-still have the original firmware version and the boot order and marks haven't
-changed, the next start tries `platypus_0` again. Even if this keeps happening,
-ogvm never switches to the factory system just for that. An upgrade's first boot
-still falls back as before.
+setup, an unexplained restart stops ogvm with an error if only the kernel has printed
+messages so far and the Opengear has written nothing to its disk. If only `platypus_0`
+has booted, `platypus_1` is untried, both still have the original firmware version and
+the boot order and marks haven't changed, the next start tries `platypus_0` again. Even
+if this keeps happening, ogvm never switches to the factory system just for that. A
+restart later in the boot counts as a failed boot, as on the hardware, and an upgrade's
+first boot still falls back as before.
 
 ogvm doesn't retry on its own. A container restart policy can keep trying, with
 the same error each time. If so, stop the container and check that the VM's
