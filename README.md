@@ -500,14 +500,16 @@ at static and DHCP addresses alike; HTTP (80) does not.
 **LLDP.** The firmware's LLDP service is off by default (`ogcli update services/lldp
 enabled=true` turns it on). LLDP frames pass the container's links both ways.
 
-**A temporary `eth0`.** When an OM2200 VM with firmware 26.08.2 or 26.11.1 boots for the
-first time, the guest has one more interface, `eth0`, which leads nowhere. This firmware asks
-for the MAC address of `eth0` thousands of times while it sets up its ports. If there is no
-such interface, the guest's kernel starts `modprobe` twice each time, and the first boot
-takes about twice as long, or even longer than the firmware [allows](#cpus-and-memory). The
-firmware doesn't configure the interface. It stays until the VM is restarted or reboots; from
-then on, the guest only has its own ports. VMs with other firmware versions don't get it, and
-neither do clones and upgrades.
+**A temporary `eth0`.** When an OM2200 boots firmware 26.08.2 or 26.11.1 for the first time,
+in a new VM or after an upgrade, the guest has one more interface, `eth0`, which leads
+nowhere. This firmware asks for the MAC address of `eth0` thousands of times while it sets up
+its ports. If there is no such interface, the guest's kernel starts `modprobe` twice each
+time, and that boot takes about twice as long, or even longer than the firmware
+[allows](#cpus-and-memory). After an upgrade, the Opengear would then go back to the old
+firmware. The firmware doesn't configure the interface. It stays until the VM is restarted or
+reboots; from then on, the guest only has its own ports. VMs with other firmware versions
+don't get it, and neither does a new clone, as its firmware has already booted in the golden
+image.
 
 ## Startup config
 

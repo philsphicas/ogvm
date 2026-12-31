@@ -31,8 +31,8 @@ const spareMAC = 14
 type eth0Error struct{ error }
 
 // eth0 is whether the boot of an OM2200 on firmware version has the temporary
-// network card. That a VM has never booted holds for a golden image being made
-// too, and never after an upgrade.
-func (m *machine) eth0(neverBooted bool, version string) bool {
-	return neverBooted && !m.withoutEth0 && slices.Contains(eth0Firmware, version)
+// network card: only the first of a VM, or of a golden image being made, and
+// the first after that version was installed, as by an upgrade.
+func (m *machine) eth0(first bool, version string) bool {
+	return first && !m.withoutEth0 && slices.Contains(eth0Firmware, version)
 }

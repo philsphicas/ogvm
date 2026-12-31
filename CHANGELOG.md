@@ -10,6 +10,7 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 ### Fixed
 
+- On a slow or busy host, upgrading an OM2200 to firmware 26.11.1 could fail: the new firmware ran out of time at its first start and restarted, and the Opengear went back to the old one. For that start, the VM now has the temporary `eth0`, too, so that it takes much less time.
 - The log of an OM2200's Opengear no longer fills up with a login that can't start. The hardware has a second port for a local console, over USB, and the Opengear runs a login on it. The VM lacked that port, so the login failed and started again and again, up to 4 times a second with firmware 25.11.9. Now the VM has the port, with nothing plugged in.
 
 ## 0.5.0
