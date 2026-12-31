@@ -30,7 +30,7 @@ In the folder with the firmware, run this, with your bundle's file name:
 ```sh
 docker run -d --name og1 -p 8443:443 -p 2222:22 --device /dev/kvm \
   -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
-  ghcr.io/philsphicas/ogvm:0.4.0
+  ghcr.io/philsphicas/ogvm:0.5.0
 ```
 
 ogvm checks the firmware's signature, creates an OM2248-10G from it and boots it. After
@@ -75,7 +75,7 @@ computer:
 ```sh
 docker run -d --name cm1 -p 8444:443 -p 2223:22 \
   -v ./CM81xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
-  ghcr.io/philsphicas/ogvm:0.4.0
+  ghcr.io/philsphicas/ogvm:0.5.0
 ```
 
 Then open <https://localhost:8444> or run `ssh -p 2223 root@localhost`. The rest is like
@@ -144,7 +144,7 @@ docker run -d --name og1 --device /dev/kvm \
   ghcr.io/philsphicas/ogvm:VERSION
 ```
 
-Here and below, `VERSION` is a version of ogvm, such as `0.4.0`, not of the firmware (see
+Here and below, `VERSION` is a version of ogvm, such as `0.5.0`, not of the firmware (see
 [Releases](#releases)).
 
 Without `OGVM_MODEL`, ogvm creates the largest model of the bundle's platform and says so
