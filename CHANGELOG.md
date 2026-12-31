@@ -4,6 +4,12 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.6.0
+
+### Fixed
+
+- The log of an OM2200's Opengear no longer fills up with a login that can't start. The hardware has a second port for a local console, over USB, and the Opengear runs a login on it. The VM lacked that port, so the login failed and started again and again, up to 4 times a second with firmware 25.11.9. Now the VM has the port, with nothing plugged in.
+
 ## 0.5.0
 
 **In our CM8100 tests, x86-64 programs started much faster in the Opengear's Docker containers.** Longer computations can gain much less: compressing 256 MiB took only about 3% less time. Restarting the VM and running the Opengear's own commands took about as long as before.
