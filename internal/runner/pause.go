@@ -21,15 +21,16 @@ const resumeSpace = 1 << 30
 // guest go on. Tests shorten it.
 var contAgain = time.Minute
 
-// resumed is the log line for the end of a pause of d, of a VM in dir.
+// resumed is the log line for the end of a pause of d, of a VM in dir. Under
+// TCG, as on the CM8100, the guest's clock stands still while QEMU has paused
+// it. Under KVM, so does QEMU's HPET, by which an OM2200's kernel may tell the
+// time; if it uses the CPU's TSC, its clock goes on.
 func resumed(dir string, kvm bool, d time.Duration) string {
-	line := fmt.Sprintf("there is space again on the disk that holds %s: the Opengear goes on, after a pause of %s", dir, d.Round(time.Second))
-	if !kvm {
-		// Under TCG, as on the CM8100, the guest's clock stands still
-		// while QEMU has paused it.
-		line += ". Its clock stood still meanwhile, so it is behind until NTP corrects it or the container is restarted"
+	line := fmt.Sprintf("there is space again on the disk that holds %s: the Opengear goes on, after a pause of %s. Its clock ", dir, d.Round(time.Second))
+	if kvm {
+		return line + "may have stood still meanwhile; then it is behind until NTP corrects it or the container is restarted"
 	}
-	return line
+	return line + "stood still meanwhile, so it is behind until NTP corrects it or the container is restarted"
 }
 
 // spaceCheck is how often ogvm checks the space of a paused guest's disk.

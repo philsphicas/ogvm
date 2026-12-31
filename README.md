@@ -20,8 +20,8 @@ You need:
   64 GiB (29.18 GiB on a CM8100). If the host's disk fills up, the Opengear pauses, and
   ogvm says so in its log and in `ogvm show`; once 1 GiB is free on that disk again, ogvm
   lets the Opengear go on within about a minute, and nothing it was writing to its disk is
-  lost. A CM8100's clock then lags by the length of the pause, until NTP corrects it or the
-  container is restarted.
+  lost. A CM8100's clock then lags by the length of the pause, and an OM2200's may, until NTP
+  corrects it or the container is restarted.
 - the firmware, such as `OM22xx-26.11.1-production-signed.raucb`, from Opengear's customer
   portal (which needs a login)
 
