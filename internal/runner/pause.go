@@ -13,8 +13,8 @@ import (
 // there, and then lets the guest go on, at most once every contAgain:
 // QEMU repeats the writes that failed. ogvm's QEMU finishes them before
 // the guest runs again, so that a guest whose clock went on during the
-// pause, as under KVM, has no time to give up on them. If they fail again,
-// QEMU pauses the guest again before it runs.
+// pause, as it can on an old host (see resumed), has no time to give up on
+// them. If they fail again, QEMU pauses the guest again before it runs.
 const resumeSpace = 1 << 30
 
 // contAgain is the shortest time between two attempts to let a paused
@@ -24,7 +24,8 @@ var contAgain = time.Minute
 // resumed is the log line for the end of a pause of d, of a VM in dir. Under
 // TCG, as on the CM8100, the guest's clock stands still while QEMU has paused
 // it. Under KVM, so does QEMU's HPET, by which an OM2200's kernel may tell the
-// time; if it uses the CPU's TSC, its clock goes on.
+// time. If it uses the CPU's TSC, its clock stands still too, because ogvm's
+// QEMU moves the TSC back; with Linux before 5.16 on the host, it goes on.
 func resumed(dir string, kvm bool, d time.Duration) string {
 	line := fmt.Sprintf("there is space again on the disk that holds %s: the Opengear goes on, after a pause of %s. Its clock ", dir, d.Round(time.Second))
 	if kvm {

@@ -7,8 +7,8 @@
 #   run of a VM of PLATFORM uses, installed as qemu/BUILD. Its build
 #   manifest lists the SHA256 of every file. Each platform names its build;
 #   they can be the same: then only one of the lines has the URL and SHA256s.
-qemu om2200 10.0.16-8eb58aac42da
-qemu cm8100 10.0.16-8eb58aac42da https://github.com/philsphicas/ogvm-qemu/releases/download/v8/ogvm-qemu-10.0.16-8eb58aac42da-linux-x86_64.tar.gz 40d1750c7e89b84d44197c8343814b60281ec67572a0d7208a87ca4be7674e49 e27bdb889af797411e623218b74fba07dcb56eba10010dab0ecf56094271321b
+qemu om2200 10.0.16-71b08ea5a7a0
+qemu cm8100 10.0.16-71b08ea5a7a0 https://github.com/philsphicas/ogvm-qemu/releases/download/v9/ogvm-qemu-10.0.16-71b08ea5a7a0-linux-x86_64.tar.gz 8c4d26be3310341031e116623c71863509a531eef257c85d9fdf2acf8bcfa86b e0935f6c869d31a82d8d803d0d635859eadac4bd7ecd8f04a22c9e49777d4145
 #
 # bios NAME URL SHA256
 #   An OM2200 BIOS (github.com/philsphicas/seabios-vpd), installed as
