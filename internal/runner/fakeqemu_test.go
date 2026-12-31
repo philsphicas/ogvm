@@ -1216,10 +1216,10 @@ func TestAPausePostponesTheDeadlines(t *testing.T) {
 }
 
 // After a pause, a CM8100's clock, which stood still meanwhile, is behind,
-// and the log says so. An OM2200's went on.
+// and the log says so. An OM2200's may be.
 func TestTheEndOfAPauseSaysWhetherTheClockIsBehind(t *testing.T) {
-	for _, kvm := range []bool{true, false} {
-		if line := resumed("/data", kvm, time.Hour); strings.Contains(line, "clock") == kvm {
+	for kvm, want := range map[bool]string{false: ". Its clock stood still ", true: ". Its clock may have stood still "} {
+		if line := resumed("/data", kvm, time.Hour); !strings.Contains(line, want) {
 			t.Errorf("KVM %t: %s", kvm, line)
 		}
 	}

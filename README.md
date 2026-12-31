@@ -20,8 +20,8 @@ You need:
   64 GiB (29.18 GiB on a CM8100). If the host's disk fills up, the Opengear pauses, and
   ogvm says so in its log and in `ogvm show`; once 1 GiB is free on that disk again, ogvm
   lets the Opengear go on within about a minute, and nothing it was writing to its disk is
-  lost. A CM8100's clock then lags by the length of the pause, until NTP corrects it or the
-  container is restarted.
+  lost. A CM8100's clock then lags by the length of the pause, and an OM2200's may, until NTP
+  corrects it or the container is restarted.
 - the firmware, such as `OM22xx-26.11.1-production-signed.raucb`, from Opengear's customer
   portal (which needs a login)
 
@@ -30,7 +30,7 @@ In the folder with the firmware, run this, with your bundle's file name:
 ```sh
 docker run -d --name og1 -p 8443:443 -p 2222:22 --device /dev/kvm \
   -v ./OM22xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
-  ghcr.io/philsphicas/ogvm:0.4.0
+  ghcr.io/philsphicas/ogvm:0.5.0
 ```
 
 ogvm checks the firmware's signature, creates an OM2248-10G from it and boots it. After
@@ -75,7 +75,7 @@ computer:
 ```sh
 docker run -d --name cm1 -p 8444:443 -p 2223:22 \
   -v ./CM81xx-26.11.1-production-signed.raucb:/firmware.raucb:ro \
-  ghcr.io/philsphicas/ogvm:0.4.0
+  ghcr.io/philsphicas/ogvm:0.5.0
 ```
 
 Then open <https://localhost:8444> or run `ssh -p 2223 root@localhost`. The rest is like
@@ -144,7 +144,7 @@ docker run -d --name og1 --device /dev/kvm \
   ghcr.io/philsphicas/ogvm:VERSION
 ```
 
-Here and below, `VERSION` is a version of ogvm, such as `0.4.0`, not of the firmware (see
+Here and below, `VERSION` is a version of ogvm, such as `0.5.0`, not of the firmware (see
 [Releases](#releases)).
 
 Without `OGVM_MODEL`, ogvm creates the largest model of the bundle's platform and says so
@@ -872,12 +872,13 @@ the VM. That slot keeps its trial, and the next boot tries it again, unless the 
 marked the slot bad or changed the boot order.
 
 Once first-boot setup succeeds, or the first login prompt appears on a VM without
-setup, an unexplained restart before the Opengear writes to its disk stops ogvm
-with an error. If only `platypus_0` has booted, `platypus_1` is untried, both
-still have the original firmware version and the boot order and marks haven't
-changed, the next start tries `platypus_0` again. Even if this keeps happening,
-ogvm never switches to the factory system just for that. An upgrade's first boot
-still falls back as before.
+setup, an unexplained restart stops ogvm with an error if only the kernel has printed
+messages so far and the Opengear has written nothing to its disk. If only `platypus_0`
+has booted, `platypus_1` is untried, both still have the original firmware version and
+the boot order and marks haven't changed, the next start tries `platypus_0` again. Even
+if this keeps happening, ogvm never switches to the factory system just for that. A
+restart later in the boot counts as a failed boot, as on the hardware, and an upgrade's
+first boot still falls back as before.
 
 ogvm doesn't retry on its own. A container restart policy can keep trying, with
 the same error each time. If so, stop the container and check that the VM's
