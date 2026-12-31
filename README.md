@@ -343,6 +343,12 @@ restart in a row, it starts the first boot over once on a fresh disk, and after 
 more it gives up: then give the VM more CPUs, or start fewer at the same time. Starting
 the container again starts the first boot over on a fresh disk.
 
+VMs start fastest if the host can give them their memory in huge pages, which
+`echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` on the host allows
+(`always` does, too). Some container images set this to `never` for the whole host when
+they start, so check it again afterwards. With `never`, ogvm's QEMU gets huge pages all the
+same, but only later, unless the container has `-e QEMU_HUGE_PAGES=host`.
+
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
 normalized OM2200 BIOS (see [The OM2200 BIOS](#the-om2200-bios)), every VM's were fixed at
