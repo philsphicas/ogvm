@@ -105,11 +105,13 @@ type fakeBoot struct {
 }
 
 func fakeQEMU(args []string) int {
-	var qmpPath, consolePath, tpmPath, name string
+	var qmpPath, consolePath, tpmPath, name, options string
 	for i := 0; i+1 < len(args); i++ {
 		switch v := args[i+1]; {
 		case args[i] == "-name":
 			name = v
+		case args[i] == "-append":
+			options = v
 		case args[i] == "-qmp":
 			qmpPath = strings.TrimPrefix(strings.Split(v, ",")[0], "unix:")
 		case args[i] == "-chardev" && strings.HasPrefix(v, "socket,id=serial0,"):
@@ -184,6 +186,7 @@ func fakeQEMU(args []string) int {
 	default:
 		logf("launch %d with a part of eth0", n+1)
 	}
+	logf("kernel options %s", options)
 	qmp, err := net.Listen("unix", qmpPath)
 	if err != nil {
 		logf("%v", err)

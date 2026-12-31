@@ -1101,6 +1101,30 @@ tables whole, and keep it: the image holds it for them. Their firmware sealed th
 keys against their serial number, CPUs and memory, so those are fixed at creation. This is
 compatibility, to be removed once no such VMs are left.
 
+### The OM2200's clock
+
+The firmware's kernel doesn't know that it runs in a VM. By itself, it may find the CPU's
+time stamp counter (TSC) unreliable, or fail to measure its speed. Then it tells the time by
+QEMU's HPET, which takes far longer to read and slows down everything the Opengear does. If
+the VM also gets too little CPU, its boot can stall, or even hang for good.
+
+So with firmware 25.11.9, 26.08.2 and 26.11.1, ogvm adds two kernel options: `tsc=reliable`
+has the kernel trust the TSC, and `tsc_early_khz` gives it the speed, which KVM knows. ogvm
+does so only if
+
+- the host uses the TSC for its own clock, too: its file
+  `/sys/devices/system/clocksource/clocksource0/current_clocksource` says `tsc` or, as in
+  WSL 2, `hyperv_clocksource_tsc_page`;
+- the host has Linux 5.16 or later, so that the TSC can stand still while a full disk pauses
+  the Opengear.
+
+If not, ogvm's log says why, and the kernel chooses its clock by itself. The same file in the
+Opengear's shell names its clock: `tsc` or `tsc-early`, or `hpet`.
+
+With the options, the kernel no longer notices if the TSC is wrong. If the host is a VM and
+moves to hardware whose TSC has another speed, the clocks of its Opengears can run too fast
+or too slow, also after their next start. Restarting the host corrects that.
+
 ## In containerlab
 
 An Opengear is a `linux` node. Its consoles go in the lab's `consoles` directory, shared
