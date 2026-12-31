@@ -935,8 +935,9 @@ func TestAFailureBeforeAnyBootRetriesTheSameSlot(t *testing.T) {
 }
 
 // TestTheTemporaryNetworkCard checks which boots have it: those of a new VM on a
-// firmware version that needs it, until that has marked its slot booted. A QEMU
-// that does not start with it starts without, from the same slot.
+// firmware version that needs it, until that has marked its slot booted, and the
+// first after an upgrade to one, but not the fall back from that. A QEMU that does
+// not start with it starts without, from the same slot, but only that time.
 func TestTheTemporaryNetworkCard(t *testing.T) {
 	versions := eth0Firmware
 	t.Cleanup(func() { eth0Firmware = versions })
@@ -946,11 +947,14 @@ func TestTheTemporaryNetworkCard(t *testing.T) {
 		env            map[string]string
 		boots          []fakeBoot
 		want           string
+		fallsBack      bool
 	}{
-		{"a first boot and the next", "1.0.0", fresh, []fakeBoot{{Say: "Welcome\n", MarkGood: true}, last}, "launch 1 with eth0, launch 2"},
-		{"another firmware version", "1.0.1", fresh, []fakeBoot{last}, "launch 1"},
-		{"an upgrade", "1.0.0", installed, []fakeBoot{last}, "launch 1"},
-		{"a QEMU that refuses it", "1.0.0", fresh, []fakeBoot{{RefuseEth0: true}, last}, "launch 1 with eth0, launch 2"},
+		{"a first boot and the next", "1.0.0", fresh, []fakeBoot{{Say: "Welcome\n", MarkGood: true}, last}, "launch 1 with eth0, launch 2", false},
+		{"another firmware version", "1.0.1", fresh, []fakeBoot{last}, "launch 1", false},
+		{"an upgrade and the next boot", "1.0.0", installed, []fakeBoot{{Say: "Welcome\n", MarkGood: true}, last}, "launch 1 with eth0, launch 2", false},
+		{"an upgrade that fails", "1.0.0", installed, []fakeBoot{{Say: "Welcome\n"}, last}, "launch 1 with eth0, launch 2", true},
+		{"an upgrade to another firmware version", "1.0.1", installed, []fakeBoot{last}, "launch 1", false},
+		{"a QEMU that refuses it once", "1.0.0", fresh, []fakeBoot{{RefuseEth0: true}, {Say: "Welcome\n"}, last}, "launch 1 with eth0, launch 2, launch 3 with eth0", false},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			eth0Firmware = []string{test.firmware}
@@ -961,7 +965,7 @@ func TestTheTemporaryNetworkCard(t *testing.T) {
 					launches = append(launches, strings.TrimSpace(line))
 				}
 			}
-			if got := strings.Join(launches, ", "); err != nil || got != test.want || strings.Contains(log, "booting platypus_1") {
+			if got := strings.Join(launches, ", "); err != nil || got != test.want || strings.Contains(log, "booting platypus_1") != test.fallsBack {
 				t.Errorf("%s, not %s; %v\nlog:\n%s\nQEMU:\n%s", got, test.want, err, log, qemu)
 			}
 		})

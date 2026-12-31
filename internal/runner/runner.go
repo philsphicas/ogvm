@@ -717,7 +717,8 @@ type machine struct {
 	// retried is whether the last boot's slot kept its trial: the VM had
 	// never booted, and the boot ended before the firmware marked it.
 	retried bool
-	// withoutEth0: QEMU did not start with the temporary network card.
+	// withoutEth0: QEMU did not start with the temporary network card, so it
+	// starts without it next.
 	withoutEth0 bool
 	// links follows the container's links; linksKnown: their states have
 	// come; linksLost: it stopped.
@@ -1283,7 +1284,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		if err := fsutil.WriteAtomic(machine.VPD, qemu.VPD([]byte(m.vm.Firmware.SignerCertificate)), 0o600); err != nil {
 			return 0, "", err
 		}
-		if m.eth0(neverBooted, sel.Version) {
+		if m.eth0(neverBooted || sel.New, sel.Version) {
 			// The firmware's own udev rules name the ports. Without
 			// net.ifnames=0, udev would name this card after its slot.
 			machine.SpareMAC = m.vm.MAC(spareMAC)
@@ -1356,6 +1357,7 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 		return notUp(err)
 	}
 	defer q.Close()
+	m.withoutEth0 = false
 	// QEMU has connected to the TPM, which made its state as it started;
 	// the guest has not run yet.
 	if !m.vm.TPMInitialized {

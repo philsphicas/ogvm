@@ -527,6 +527,8 @@ type Selection struct {
 	// Note says how the boot order led to this slot, if not as usual: a
 	// fall back past a slot that did not boot, or a new slot's first boot.
 	Note string
+	// New: the slot has not booted since it was installed.
+	New bool
 	// FallbackToNew: the slot picked in a fall back has not booted
 	// since it was installed.
 	FallbackToNew bool
@@ -720,7 +722,7 @@ func Prepare(ctx context.Context, diskPath, rundir string, cert *x509.Certificat
 	sel := &Selection{
 		Slot: slot, Kernel: kernel, Version: slots[slot].Version, previous: current, prepared: block,
 		Options: fields["options"] + " rauc.slot=" + slot + " console=" + console,
-		Note:    bootNote(env, slot, slots), FallbackToNew: fallbackToNew,
+		Note:    bootNote(env, slot, slots), New: slots[slot].State == SlotNew, FallbackToNew: fallbackToNew,
 	}
 	for _, name := range Slots {
 		if name != slot {

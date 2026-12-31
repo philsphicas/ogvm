@@ -5,8 +5,10 @@ import "slices"
 // eth0Firmware lists the OM2200 firmware versions that ask for the MAC address
 // of a network interface eth0 thousands of times during a VM's first boot. The
 // VM has none, so each time, the guest's kernel runs modprobe twice, which
-// makes up more than half of the time of that boot. On these versions, a VM's
-// first boot has a temporary network card of that name, which leads nowhere.
+// makes up more than half of the time of that boot. On a slow host, it can take
+// longer than the firmware allows, which then restarts and begins again. On these
+// versions, a VM's first boot has a temporary network card of that name, which
+// leads nowhere.
 //
 // They leave a network card that they do not know out of their configuration.
 // A version that did not would keep it there for good. So before adding one,
@@ -20,7 +22,7 @@ import "slices"
 //   - A golden image made with the card can be cloned.
 //
 // Tests replace it.
-var eth0Firmware = []string{"26.11.1"}
+var eth0Firmware = []string{"26.08.2", "26.11.1"}
 
 // spareMAC is the MAC address index of that network card.
 const spareMAC = 14
@@ -29,8 +31,8 @@ const spareMAC = 14
 type eth0Error struct{ error }
 
 // eth0 is whether the boot of an OM2200 on firmware version has the temporary
-// network card. That a VM has never booted holds for a golden image being made
-// too, and never after an upgrade.
-func (m *machine) eth0(neverBooted bool, version string) bool {
-	return neverBooted && !m.withoutEth0 && slices.Contains(eth0Firmware, version)
+// network card: only the first of a VM, or of a golden image being made, and
+// the first after that version was installed, as by an upgrade.
+func (m *machine) eth0(first bool, version string) bool {
+	return first && !m.withoutEth0 && slices.Contains(eth0Firmware, version)
 }
