@@ -179,6 +179,10 @@ func (m Machine) Args() ([]string, error) {
 	}
 	if m.Model.Platform == model.OM2200 {
 		args = append(args,
+			// ttyS1, the hardware's USB port for a local console, with nothing
+			// plugged in. The firmware runs a login on it. Without the port,
+			// that fails, and systemd starts it again and again.
+			"-serial", "null",
 			"-device", "ide-hd,drive=osdisk,bus=ide.1,bootindex=1",
 			"-bios", m.BIOS,
 			"-fw_cfg", "name=opt/seabios/tpm-platform-auth-handoff,string=1",

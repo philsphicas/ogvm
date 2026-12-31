@@ -76,6 +76,10 @@ func TestArgs(t *testing.T) {
 	if len(cards) != 3 || strings.Contains(strings.Join(cards, " "), "chardev") {
 		t.Fatalf("serial cards %v", cards)
 	}
+	// The console is ttyS0, and ttyS1 has nothing plugged in.
+	if ports := option(args, "-serial"); !slices.Equal(ports, []string{"chardev:serial0", "null"}) {
+		t.Fatalf("serial ports %v", ports)
+	}
 	// Each network port has a backend.
 	if len(option(args, "-netdev")) != 3 {
 		t.Fatalf("netdevs %v", option(args, "-netdev"))
