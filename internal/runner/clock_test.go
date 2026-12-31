@@ -101,11 +101,11 @@ func TestFastClock(t *testing.T) {
 	// The version of the slot that boots counts, not that of the VM's bundle.
 	// A boot has both options, or none, and then the log says why.
 	tscFirmware = []string{disktest.Version}
-	for clock, want := range map[string]string{"tsc": " tsc=reliable tsc_early_khz=2445433\n", "acpi_pm": ""} {
+	for clock, want := range map[string]string{"tsc": " tsc=reliable tsc_early_khz=2445433 no_timer_check\n", "acpi_pm": " no_timer_check\n"} {
 		setHost(clock, 2445433)
 		_, log, launches, err := fakeRun(t, booted, func(vm *vmdir.VM) { vm.Firmware.Version = "2.0.0" }, fakeBoot{Say: "Welcome\n", Poweroff: true})
-		if err != nil || !strings.Contains(launches, want) || strings.Contains(launches, " tsc") != (want != "") ||
-			strings.Contains(log, "the host's clock is acpi_pm") != (want == "") {
+		if err != nil || !strings.Contains(launches, want) || strings.Contains(launches, " tsc") != (clock == "tsc") ||
+			strings.Contains(log, "the host's clock is acpi_pm") != (clock == "acpi_pm") {
 			t.Errorf("Run with %s: %v\nlog:\n%s\nQEMU:\n%s", clock, err, log, launches)
 		}
 	}

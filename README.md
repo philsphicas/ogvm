@@ -1125,6 +1125,11 @@ With the options, the kernel no longer notices if the TSC is wrong. If the host 
 moves to hardware whose TSC has another speed, the clocks of its Opengears can run too fast
 or too slow, also after their next start. Restarting the host corrects that.
 
+With every firmware version, ogvm also adds `no_timer_check`. By itself, the kernel waits for
+a few ticks of its timer early in each boot, and panics if they come too late, as they can on
+a busy host. It does so to find a timer that is wired wrongly. The VM's isn't, and Linux
+leaves this check out if it knows that it runs under KVM.
+
 ## In containerlab
 
 An Opengear is a `linux` node. Its consoles go in the lab's `consoles` directory, shared
