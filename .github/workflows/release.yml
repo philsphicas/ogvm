@@ -170,18 +170,24 @@ jobs:
           # own if an upload failed, and a draft is never removed here.
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "ogvm $VERSION" --notes-file notes.md \
             --prerelease --latest=false "$packages" "$image" SHA256SUMS
-          # Published only if the tag still names the commit built here.
+          # This run's draft, by its ID. GitHub's list can lack a new release
+          # at first, so this asks again for up to a minute.
+          for pause in 0 1 2 4 8 15 30; do
+            sleep "$pause"
+            id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+              --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\" and .draft) | .id")
+            if [ -n "$id" ]; then break; fi
+          done
+          if ! printf '%s\n' "$id" | grep -Eqx '[0-9]+'; then
+            echo "::error::$GITHUB_REF_NAME does not have exactly one draft release; it is left as it is"
+            exit 1
+          fi
+          # Published only if the tag still names the commit built here, and
+          # only while the release is still a draft.
           tag=refs/tags/$GITHUB_REF_NAME
           commit=$(git ls-remote origin "$tag" "$tag^{}" | awk -v t="$tag" '$2 == t { c = $1 } $2 == t "^{}" { p = $1 } END { print p ? p : c }')
           if [ "$commit" != "$GITHUB_SHA" ]; then
             echo "::error::$GITHUB_REF_NAME no longer names $GITHUB_SHA; its draft release is left as it is"
-            exit 1
-          fi
-          # This run's draft, by its ID, and only while it is still a draft.
-          id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
-            --jq ".[] | select(.tag_name == \"$GITHUB_REF_NAME\" and .draft) | .id")
-          if ! printf '%s\n' "$id" | grep -Eqx '[0-9]+'; then
-            echo "::error::$GITHUB_REF_NAME does not have exactly one draft release; it is left as it is"
             exit 1
           fi
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/$id" --jq .draft)" = true
@@ -207,8 +213,13 @@ jobs:
           image=ghcr.io/${GITHUB_REPOSITORY,,}
           printf '%s\n' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
           # Published releases, not drafts; pre-releases are never
-          # candidates.
-          tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+          # candidates. The release just published gets a minute to show up
+          # in the list, too: without it, candidate would stay where it is.
+          for pause in 0 1 2 4 8 15 30; do
+            sleep "$pause"
+            tags=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[] | select(.draft | not) | .tag_name')
+            if printf '%s\n' "$tags" | grep -Fqx "$GITHUB_REF_NAME"; then break; fi
+          done
           newest=$(printf '%s\n' "$tags" | { grep -Ex 'v[0-9]+\.[0-9]+\.[0-9]+' || true; } | sort -V | tail -n 1)
           if [ -z "$newest" ]; then
             echo "no release yet: candidate is left as it is"
