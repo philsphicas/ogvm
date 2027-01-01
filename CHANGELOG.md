@@ -8,7 +8,7 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 **OM2200 VMs with firmware 25.11.9 or 26.08.2 are much faster on hosts with AMD CPUs.** There, this firmware used a slow clock, which held up everything the Opengear did. It now uses the CPU's time stamp counter (TSC). If your host doesn't allow that, ogvm says so in its log, see [The OM2200's clock](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#the-om2200s-clock).
 
-**VMs are faster on hosts that have huge pages turned off.** Some container images turn them off for the whole host when they start. ogvm's QEMU now gets huge pages all the same, which takes 2 to 4% more memory. To prevent that, start the container with `-e QEMU_HUGE_PAGES=host`. VMs still start fastest if the host has huge pages turned on, see [CPUs and memory](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#cpus-and-memory).
+**VMs are faster on hosts that have huge pages turned off.** Some container images turn them off for the whole host when they start. Some time after a VM has started, ogvm's QEMU now gets huge pages all the same, if the host has Linux 6.1 or later and doesn't merge equal memory pages (KSM). That takes 2 to 4% more memory. To prevent it, start the container with `-e QEMU_HUGE_PAGES=host`. VMs still start fastest if the host has huge pages turned on, see [CPUs and memory](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#cpus-and-memory).
 
 | On a host with huge pages turned off | 0.5.0 | 0.6.0 |
 |---|---:|---:|

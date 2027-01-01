@@ -346,8 +346,10 @@ the container again starts the first boot over on a fresh disk.
 VMs start fastest if the host can give them their memory in huge pages, which
 `echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` on the host allows
 (`always` does, too). Some container images set this to `never` for the whole host when
-they start, so check it again afterwards. With `never`, ogvm's QEMU gets huge pages all the
-same, but only later, unless the container has `-e QEMU_HUGE_PAGES=host`.
+they start, so check it again afterwards. With `never`, ogvm's QEMU still gets huge pages,
+but only some time after the VM has started. That takes Linux 6.1 or later, and doesn't
+happen while the host merges equal memory pages (KSM). To turn it off, start the container
+with `-e QEMU_HUGE_PAGES=host`.
 
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
