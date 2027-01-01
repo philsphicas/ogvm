@@ -30,7 +30,7 @@ topology:
   nodes:
     og1:
       kind: linux
-      image: ghcr.io/philsphicas/ogvm:0.5.0
+      image: ghcr.io/philsphicas/ogvm:0.6.0
       # kind linux restarts a stopped container by default, which would boot
       # an Opengear that was powered off.
       restart-policy: "no"

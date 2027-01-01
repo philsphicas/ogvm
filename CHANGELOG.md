@@ -6,12 +6,39 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 ## 0.6.0
 
+**OM2200 VMs with firmware 25.11.9 or 26.08.2 are much faster on hosts with AMD CPUs.** There, this firmware used a slow clock, which held up everything the Opengear did. It now uses the CPU's time stamp counter (TSC). If your host doesn't allow that, ogvm says so in its log, see [The OM2200's clock](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#the-om2200s-clock).
+
+**VMs are faster on hosts that have huge pages turned off.** Some container images turn them off for the whole host when they start. ogvm's QEMU now gets huge pages all the same, which takes 2 to 4% more memory. To prevent that, start the container with `-e QEMU_HUGE_PAGES=host`. VMs still start fastest if the host has huge pages turned on, see [CPUs and memory](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#cpus-and-memory).
+
+| On a host with huge pages turned off | 0.5.0 | 0.6.0 |
+|---|---:|---:|
+| OM2248-10G, firmware 25.11.9: new VM, until its setup is complete | 1,660 s | 630 s |
+| OM2248-10G, firmware 25.11.9: restart, until SSH answers | 153 s | 77 s |
+| OM2248-10G, firmware 26.11.1: new VM, until its setup is complete | 445 s | 264 s |
+| OM2248-10G, firmware 26.11.1: restart, until the login prompt | 72 s | 68 s |
+| OM2248-10G, firmware 26.11.1: eight shell commands together | 10.0 s | 5.0 s |
+| CM8148-10G, firmware 26.11.1: new VM, until its setup is complete | 242 s | 231 s |
+| CM8148-10G, firmware 26.11.1: restart, until the login prompt | 56 s | 52 s |
+| CM8148-10G, firmware 26.11.1: eight shell commands together | 4.8 s | 4.1 s |
+
+We ran the two versions side by side, on a host with an AMD EPYC 7763 and WSL 2. The times are averages of two or three pairs of VMs; those for firmware 25.11.9 come from one pair. For the restarts with firmware 26.11.1 and for new CM8148-10G VMs, they are too close together to be sure of a difference. With huge pages turned on, VMs with firmware 26.11.1 gain little.
+
+**OM2200 VMs no longer get stuck while booting on a busy host,** for example when many containers start at once. With older versions of ogvm, that could happen with any firmware: the console stayed empty, or the boot stopped until the load was gone, and sometimes for good.
+
+**After a full host disk has paused an OM2200, its clock now lags by the length of the pause,** like a CM8100's, until NTP corrects it or the container is restarted. With 0.5.0 and firmware 26.11.1, the whole pause passed at once when the Opengear went on. This needs Linux 5.16 or later on the host.
+
 **New OM2200 VMs with firmware 26.08.2 are ready sooner.** While this firmware sets up its ports, it looks thousands of times for a network interface, `eth0`, that the VM lacks. On a slow host, that could take so long that the firmware restarted and began again. Such a VM now has a temporary `eth0` during its first boot, as VMs with firmware 26.11.1 already did.
 
 ### Fixed
 
 - On a slow or busy host, upgrading an OM2200 to firmware 26.11.1 could fail: the new firmware ran out of time at its first start and restarted, and the Opengear went back to the old one. For that start, the VM now has the temporary `eth0`, too, so that it takes much less time.
 - The log of an OM2200's Opengear no longer fills up with a login that can't start. The hardware has a second port for a local console, over USB, and the Opengear runs a login on it. The VM lacked that port, so the login failed and started again and again, up to 4 times a second with firmware 25.11.9. Now the VM has the port, with nothing plugged in.
+
+### Before you upgrade
+
+**To continue a VM with 0.6.0, create a new container with the same mounts and the same settings.** If nothing is mounted at the VM's directory (`/data`, unless you set `OGVM_DIR`), as in the quick start, the VM is inside its container and is deleted with it, also when `docker compose up -d` replaces the container. [Copy it out](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#keeping-a-vm) first.
+
+Existing VMs and clones get all this, with a new QEMU, at their next start. No firmware upgrade is needed. In our tests, OM2200 VMs unlocked their disks as before, also after going back to 0.5.0.
 
 ## 0.5.0
 
