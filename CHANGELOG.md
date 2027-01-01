@@ -4,6 +4,12 @@ What changes with each version of ogvm, for those who run it. The notes of a rel
 
 <!-- Keep each paragraph and list item on one line: release notes show line breaks as they are. No comments below this one: a release stops at them. -->
 
+## 0.6.1
+
+### Fixed
+
+- Clones of a golden image keep their own HTTPS certificate and key. Until now, a clone's web server went back to the golden image's after a firmware upgrade, after an import or startup config that the firmware rolled back, and after changes of some settings. That key is the same for all clones of an image. A new clone now also saves its own certificate and key in the firmware's configuration, from which the firmware writes the files. Existing clones stay as they are: make them again, or install a certificate of their own on them.
+
 ## 0.6.0
 
 **OM2200 VMs with firmware 25.11.9 or 26.08.2 are much faster on hosts with AMD CPUs.** There, this firmware used a slow clock, which held up everything the Opengear did. It now uses the CPU's time stamp counter (TSC). If your host doesn't allow that, ogvm says so in its log, see [The OM2200's clock](https://github.com/philsphicas/ogvm/blob/v0.6.0/README.md#the-om2200s-clock).

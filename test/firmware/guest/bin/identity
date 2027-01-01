@@ -6,6 +6,13 @@ umask 077
 ca=/etc/ssh/ssh_ca
 key=/etc/ssh/ssh_host_ed25519_key
 tls=/etc/config/cert/default
+# The firmware's configuration keeps the first boot's certificate and key.
+# After an upgrade, the firmware writes the files from there.
+saved=/etc/config/saved
+save() {
+	cp "$tls.key.pem" "$saved.key.pem"
+	cp "$tls.cert.pem" "$saved.cert.pem"
+}
 case "${0##*/}" in
 	identity)
 		scripts=/etc/scripts/initialboot
@@ -20,6 +27,13 @@ case "${0##*/}" in
 		"$ssh"
 		/usr/libexec/openssh/sshd_check_keys
 		"$https"
+		if [ ! -s "$saved.version" ]; then
+			save
+		elif ! cmp -s /usr/version "$saved.version"; then
+			cp "$saved.key.pem" "$tls.key.pem"
+			cp "$saved.cert.pem" "$tls.cert.pem"
+		fi
+		cp /usr/version "$saved.version"
 		systemd-machine-id-setup
 		systemctl reload-or-restart nginx ;;
 	*.mk_ssh_files)
@@ -33,6 +47,8 @@ case "${0##*/}" in
 		[ ! -s "$tls.cert.pem" ] || exit 0
 		openssl genpkey -algorithm ED25519 -out "$tls.key.pem"
 		openssl req -config /dev/null -new -x509 -key "$tls.key.pem" -days 1 -subj /CN=fixture -out "$tls.cert.pem" ;;
+	python3)
+		case "$*" in *libogconfig*services.https*) save ;; *) exit 1 ;; esac ;;
 	systemctl)
 		test "$*" = 'reload-or-restart nginx'
 		openssl x509 -in "$tls.cert.pem" -out /tmp/active.cert ;;

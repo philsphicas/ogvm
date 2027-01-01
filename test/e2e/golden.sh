@@ -14,9 +14,11 @@
 #   addresses and serial number; and c2 runs with other CPUs than the
 #   golden image's (on OM2200, the normalized BIOS does not measure them);
 # - the clones reach each other on the segment;
-# - a clone keeps its identity when its container is stopped and started;
+# - a clone keeps its identity when its container is stopped and started, and
+#   when its firmware rolls back an import;
 # - with OGVM_UPGRADE, a newer bundle that web serves, a clone upgrades
-#   with puginstall, and the other clone is unaffected;
+#   with puginstall and keeps its identity, and the other clone is
+#   unaffected;
 # - the golden image is unchanged.
 #
 # OGVM_MODEL is OM2248-10G (the default) or CM8148-10G. Without
@@ -140,6 +142,11 @@ check_identity() {
 	[ "$(line "$1" 3)" = "$(line "$1" 4)" ] || fail "$1's web server serves another certificate than its own"
 }
 line() { sed -n "${2}p" "$work/$1.identity"; }
+# kept_identity WHEN: c1 still has the identity in $work/c1.before.
+kept_identity() {
+	check_identity c1
+	cmp -s "$work/c1.before" "$work/c1.identity" || fail "c1's identity changed $1"
+}
 show() { node "$1" ogvm show >"$work/$1.show" && cat "$work/$1.show"; }
 field() { sed -n "s/^$2  *//p" "$work/$1.show"; }
 
@@ -254,9 +261,16 @@ node web ip link set eth1 up
 wait_for 600 "c1 to boot again" booted_more c1 "$n"
 up c1
 cp "$work/c1.identity" "$work/c1.before"
-check_identity c1
-cmp -s "$work/c1.before" "$work/c1.identity" || fail "c1's identity changed across a restart"
+kept_identity "across a restart"
 unchanged
+
+# The firmware rolls back an import if one of its commands fails, but not
+# the first. It then writes its files from its configuration again.
+log "importing a config that c1's firmware refuses"
+guest c1 'printf "ogcli replace system/%s <<\047END\047\n%s=\"%s\"\nEND\n" hostname hostname refused timezone timezone Nowhere >/tmp/refused.cfg
+	nohup ogcli import /tmp/refused.cfg >/tmp/refused.log 2>&1 </dev/null &'
+wait_for 600 "the rollback" guest c1 "grep -q 'rollback successful' /tmp/refused.log"
+kept_identity "when its firmware rolled back an import"
 
 if [ -n "$upgrade" ]; then
 	other=$(guest c2 cat /etc/sw_version) || fail "no SSH to c2"
@@ -272,6 +286,12 @@ if [ -n "$upgrade" ]; then
 	grep -E '^(Boot|Other slot) ' "$work/c1.show" >&2
 	grep -q "^Boot  *platypus_1, firmware $running " "$work/c1.show" || fail "c1 did not upgrade into platypus_1"
 	[ "$running" != "$other" ] || fail "c1 still runs firmware $other"
+	# The new firmware writes its files from its configuration, too. Its
+	# service for that also reports success if it couldn't, so wait for a
+	# certificate that is newer than the boot.
+	wait_for 600 "c1's firmware to write the certificate" guest c1 \
+		'test "$(stat -c %Y /etc/config/cert/default.cert.pem)" -gt "$(($(date +%s) - $(cut -d. -f1 /proc/uptime)))"'
+	kept_identity "with the upgrade"
 	still=$(guest c2 cat /etc/sw_version) || fail "no SSH to c2 after c1's upgrade"
 	[ "$still" = "$other" ] || fail "c2 runs firmware $still, not $other"
 	log "c1 runs firmware $running; c2 still runs $other"

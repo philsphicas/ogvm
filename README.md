@@ -1297,8 +1297,9 @@ mounted read-only, on one Ethernet segment in containerlab. It checks that each 
 its own SSH keys, HTTPS certificate, machine ID and MAC addresses, which the firmware's
 services use, and its own serial number; that a clone runs with other CPUs than the golden
 image's; that the clones reach each other; and that a clone keeps its identity across a
-container restart. With `OGVM_UPGRADE`, one clone also upgrades. Throughout, it checks
-that the golden image is unchanged:
+container restart and when its firmware rolls back an import. With `OGVM_UPGRADE`, one
+clone also upgrades, and must keep its identity. Throughout, it checks that the golden
+image is unchanged:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/bundle.raucb test/e2e/golden.sh

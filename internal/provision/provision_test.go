@@ -156,17 +156,46 @@ result=complete
 }
 
 func TestHTTPSKey(t *testing.T) {
+	if err := tool.Require("python3"); err != nil {
+		t.Skip(err)
+	}
+	// It stands in for the firmware's configuration, and refuses a
+	// certificate with another key.
+	const libogconfig = `
+import json
+
+class Map(dict):
+    def set_blob(self, name, value):
+        self[name] = value.decode()
+
+class Config:
+    def __init__(self):
+        self.https = Map()
+    def get_by_path(self, path):
+        return self.https if path == "services.https" else None
+    def commit(self):
+        if self.https != {"certificate": "own certificate", "private_key": "own key"}:
+            raise ValueError("commit returned zero")
+        with open("configuration", "w") as f:
+            json.dump(self.https, f)
+
+def cfg_connect_secure(path, name):
+    return Config()
+`
 	// The firmware's script makes a clone's HTTPS key and certificate with
 	// the caller's umask. Only root may read the key, but anyone may read
 	// the certificate, and the firmware's later commands get the usual
 	// umask again. The fake makes the key 600 itself, as umask 077 would,
 	// because a default ACL on TMPDIR would override the umask.
 	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "libogconfig.py"), []byte(libogconfig), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	fakes := map[string]string{
 		"etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files": "",
 		"usr/libexec/openssh/sshd_check_keys":                                     "",
 		"etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs": "umask >key.umask && cd etc/config/cert && " +
-			": >default.key.pem && chmod 600 default.key.pem && : >default.cert.pem",
+			"printf 'own key' >default.key.pem && chmod 600 default.key.pem && printf \"$CERTIFICATE\" >default.cert.pem",
 		"bin/systemctl":                "",
 		"bin/systemd-machine-id-setup": "",
 	}
@@ -190,8 +219,14 @@ identity
 umask >umask
 result=complete
 `
+	t.Setenv("CERTIFICATE", "own certificate")
 	if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err != nil {
 		t.Fatal(err)
+	}
+	// The firmware writes the files again from its configuration.
+	const want = `{"certificate": "own certificate", "private_key": "own key"}`
+	if got, err := os.ReadFile(filepath.Join(dir, "configuration")); err != nil || string(got) != want {
+		t.Fatalf("configuration: %s, %v, not %s", got, err, want)
 	}
 	if umask, err := os.ReadFile(filepath.Join(dir, "key.umask")); err != nil || string(umask) != "0077\n" {
 		t.Fatalf("umask of the HTTPS key: %q, %v", umask, err)
@@ -205,6 +240,16 @@ result=complete
 		} else if info.Mode().Perm() != want {
 			t.Fatalf("%s: %v, not %v", name, info.Mode(), want)
 		}
+	}
+
+	// Without its own certificate there, a clone isn't set up.
+	t.Setenv("CERTIFICATE", "another certificate")
+	if _, err := tool.RunIn(t.Context(), dir, strings.NewReader(sh), 0, "sh", "-s", "apply", ""); err == nil {
+		t.Fatal("the setup went on without the certificate in the configuration")
+	}
+	const failed = "\nogvm-test failed saving the HTTPS certificate in the configuration: ValueError: commit returned zero\n"
+	if console, err := os.ReadFile(filepath.Join(dir, "console")); err != nil || !strings.HasSuffix(string(console), failed) {
+		t.Fatalf("console: %q, %v", console, err)
 	}
 }
 
