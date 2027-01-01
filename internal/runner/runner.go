@@ -1291,6 +1291,11 @@ func (r *runner) boot(ctx context.Context, m *machine, n int) (result action, sl
 			machine.Append += " net.ifnames=0"
 			r.logf("a temporary network card, eth0, shortens the first boot of firmware %s; later boots are without it", sel.Version)
 		}
+		clock, err := fastClock(sel.Version)
+		if err != nil {
+			r.logf("warning: the Opengear's kernel chooses its clock by itself, and is slow if it takes the HPET: %v", err)
+		}
+		machine.Append += clock
 	case model.CM8100:
 		if machine.Kernel, machine.Initrd, kernel, err = r.stageKernel(m, sel.Kernel); err != nil {
 			// As after an upgrade to a firmware with a new kernel.

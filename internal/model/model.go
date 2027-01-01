@@ -103,6 +103,12 @@ var specs = map[Platform]Spec{
 		DefaultMemory: 8192, MinMemory: 2048, MaxMemory: 32768,
 		DiskBytes:  64 * gib,
 		Partitions: layout(64*gib, 12505088, 3125248),
+		// Early in each boot, the kernel waits for a few ticks of its timer,
+		// and panics if they come too late, as they can on a busy host. It
+		// does so to find a timer that is wired wrongly. That of QEMU's
+		// machine isn't, and Linux leaves this check out if it knows that it
+		// runs under KVM.
+		KernelOptions: "no_timer_check",
 	},
 	// The disk is a CM8148's eMMC, partitioned as on the hardware, with
 	// 25 GiB of nvram. The firmware discards nvram as it formats it on first

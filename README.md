@@ -343,6 +343,12 @@ restart in a row, it starts the first boot over once on a fresh disk, and after 
 more it gives up: then give the VM more CPUs, or start fewer at the same time. Starting
 the container again starts the first boot over on a fresh disk.
 
+VMs start fastest if the host can give them their memory in huge pages, which
+`echo madvise | sudo tee /sys/kernel/mm/transparent_hugepage/enabled` on the host allows
+(`always` does, too). Some container images set this to `never` for the whole host when
+they start, so check it again afterwards. With `never`, ogvm's QEMU gets huge pages all the
+same, but only later, unless the container has `-e QEMU_HUGE_PAGES=host`.
+
 `OGVM_CPUS` and `OGVM_MEMORY` apply to each run; a run without them uses the values the VM
 was created with, which `vm.json` records. `ogvm show` gives both. Until ogvm adopted the
 normalized OM2200 BIOS (see [The OM2200 BIOS](#the-om2200-bios)), every VM's were fixed at
@@ -1100,6 +1106,35 @@ v0.1.0, or a later build until then) use v0.1.0's `bios-vpd.bin`, which measures
 tables whole, and keep it: the image holds it for them. Their firmware sealed their disk
 keys against their serial number, CPUs and memory, so those are fixed at creation. This is
 compatibility, to be removed once no such VMs are left.
+
+### The OM2200's clock
+
+The firmware's kernel doesn't know that it runs in a VM. By itself, it may find the CPU's
+time stamp counter (TSC) unreliable, or fail to measure its speed. Then it tells the time by
+QEMU's HPET, which takes far longer to read and slows down everything the Opengear does. If
+the VM also gets too little CPU, its boot can stall, or even hang for good.
+
+So with firmware 25.11.9, 26.08.2 and 26.11.1, ogvm adds two kernel options: `tsc=reliable`
+has the kernel trust the TSC, and `tsc_early_khz` gives it the speed, which KVM knows. ogvm
+does so only if
+
+- the host uses the TSC for its own clock, too: its file
+  `/sys/devices/system/clocksource/clocksource0/current_clocksource` says `tsc` or, as in
+  WSL 2, `hyperv_clocksource_tsc_page`;
+- the host has Linux 5.16 or later, so that the TSC can stand still while a full disk pauses
+  the Opengear.
+
+If not, ogvm's log says why, and the kernel chooses its clock by itself. The same file in the
+Opengear's shell names its clock: `tsc` or `tsc-early`, or `hpet`.
+
+With the options, the kernel no longer notices if the TSC is wrong. If the host is a VM and
+moves to hardware whose TSC has another speed, the clocks of its Opengears can run too fast
+or too slow, also after their next start. Restarting the host corrects that.
+
+With every firmware version, ogvm also adds `no_timer_check`. By itself, the kernel waits for
+a few ticks of its timer early in each boot, and panics if they come too late, as they can on
+a busy host. It does so to find a timer that is wired wrongly. The VM's isn't, and Linux
+leaves this check out if it knows that it runs under KVM.
 
 ## In containerlab
 
