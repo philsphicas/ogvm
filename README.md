@@ -1035,6 +1035,11 @@ Clones share:
   not unseal them. The normalized BIOS leaves them out of its measurements, and a CM8100
   has none.
 - The software TPM's identity, such as its endorsement key, since its state is copied.
+- root's own SSH key pair, `~/.ssh/id_rsa`. Before you let a clone's root sign in to other
+  machines with a key, run `ssh-keygen -t ed25519` on the clone, and add
+  `~/.ssh/id_ed25519.pub` to their `authorized_keys`. No other clone has this key, and the
+  firmware doesn't replace it. If they already have a clone's `id_rsa.pub` there, remove
+  it: every clone of the image can sign in with it.
 - Anything else the firmware made on its first boot and does not make again.
 
 ## In the container
