@@ -1035,6 +1035,11 @@ Clones share:
   not unseal them. The normalized BIOS leaves them out of its measurements, and a CM8100
   has none.
 - The software TPM's identity, such as its endorsement key, since its state is copied.
+- root's own SSH key pair, `~/.ssh/id_rsa`. Before you let a clone's root sign in to other
+  machines with a key, run `ssh-keygen -t ed25519` on the clone, and add
+  `~/.ssh/id_ed25519.pub` to their `authorized_keys`. No other clone has this key, and the
+  firmware doesn't replace it. If they already have a clone's `id_rsa.pub` there, remove
+  it: every clone of the image can sign in with it.
 - Anything else the firmware made on its first boot and does not make again.
 
 ## In the container
@@ -1297,8 +1302,9 @@ mounted read-only, on one Ethernet segment in containerlab. It checks that each 
 its own SSH keys, HTTPS certificate, machine ID and MAC addresses, which the firmware's
 services use, and its own serial number; that a clone runs with other CPUs than the golden
 image's; that the clones reach each other; and that a clone keeps its identity across a
-container restart. With `OGVM_UPGRADE`, one clone also upgrades. Throughout, it checks
-that the golden image is unchanged:
+container restart and when its firmware rolls back an import. With `OGVM_UPGRADE`, one
+clone also upgrades, and must keep its identity. Throughout, it checks that the golden
+image is unchanged:
 
 ```sh
 IMAGE=ogvm:dev OGVM_FIRMWARE=/path/to/bundle.raucb test/e2e/golden.sh

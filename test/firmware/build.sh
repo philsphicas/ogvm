@@ -80,6 +80,7 @@ identity_tools() {
 	ldd /usr/bin/{ssh-keygen,openssl} | awk '$3 ~ /^\// {print $3} $1 ~ /^\/lib/ {print $1}' |
 		sort -u | xargs cp -Lt "$root/lib"
 	ln -s /usr/bin/identity "$root/libexec/openssh/sshd_check_keys"
+	ln -s identity "$root/bin/python3"
 	ln -s identity "$root/bin/systemctl"
 	ln -s identity "$root/bin/systemd-machine-id-setup"
 }

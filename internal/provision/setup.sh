@@ -120,6 +120,22 @@ run() {
 	"$@" >"$work/output" 2>&1
 }
 
+# The firmware also keeps the HTTPS certificate and its key in its
+# configuration, and writes the files from there: after an upgrade, when it
+# rolls back an import, and when some settings change. On a clone, those are
+# the golden image's until this replaces them.
+configure_https() {
+	python3 -c '
+import libogconfig
+config = libogconfig.cfg_connect_secure("/tmp/ogcfgd.sock", "ogvm")
+assert config is not None, "no connection to the configuration server"
+https = config.get_by_path("services.https")
+for name, file in ("certificate", "cert"), ("private_key", "key"):
+    with open("/etc/config/cert/default." + file + ".pem", "rb") as f:
+        https.set_blob(name, f.read())
+config.commit()'
+}
+
 identity() {
 	run 'removing the shared SSH keys' rm -f /etc/ssh/ssh_ca /etc/ssh/ssh_ca.pub /etc/ssh/ssh_host_*
 	run 'making SSH keys' /etc/scripts/initialboot/initialboot-post-config-overlay.75.mk_ssh_files
@@ -131,6 +147,7 @@ identity() {
 	run 'making an HTTPS certificate' /etc/scripts/initialboot/initialboot-post-config-overlay.71.mk_ssl_certs
 	umask 022
 	run 'sharing the HTTPS certificate' chmod 644 /etc/config/cert/default.cert.pem
+	run 'saving the HTTPS certificate in the configuration' configure_https
 	run 'loading the HTTPS certificate' systemctl reload-or-restart nginx
 	run 'removing the shared machine ID' rm -f /etc/machine-id
 	run 'making a machine ID' systemd-machine-id-setup
